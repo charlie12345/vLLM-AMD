@@ -145,3 +145,58 @@ def register() -> None:
         lst = table.setdefault(PlatformEnum.ROCM, [])
         if cls not in lst:
             lst.insert(0, cls)
+
+
+# ------------------------------------------------------------------------------------------
+# FP8 MoE: vLLM's Fp8MoEMethod for prefill, strix block-FP8 decode kernel for small batches.
+from vllm.model_executor.layers.quantization import register_quantization_config  # noqa: E402
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod  # noqa: E402
+
+
+class StrixFp8MoEMethod(Fp8MoEMethod):
+    def _fast_ok(self, layer, x, shared_experts) -> bool:
+        if x.shape[0] > vllm_strix.ops.MOE_MAX_T or shared_experts is not None or not self.block_quant:
+            return False
+        if getattr(layer, "apply_router_weight_on_input", False):
+            return False
+        if getattr(layer, "w13_bias", None) is not None:
+            return False
+        if str(getattr(layer.activation, "value", layer.activation)).lower() != "silu":
+            return False
+        w13, w2 = layer.w13_weight, layer.w2_weight
+        if w13.dtype != torch.float8_e4m3fn or w2.dtype != torch.float8_e4m3fn or x.dtype not in (torch.float16, torch.bfloat16):
+            return False
+        E, I2, H = w13.shape
+        return w2.shape == (E, H, I2 // 2) and H == x.shape[1] and getattr(self, "weight_block_size", None) is not None
+
+    def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
+        if not self._fast_ok(layer, x, shared_experts):
+            return super().apply(layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input)
+        bn, bk = int(self.weight_block_size[0]), int(self.weight_block_size[1])
+        s13 = getattr(layer, "strix_s13", None)
+        if s13 is None:  # f32 contiguous copies of the block scales, once
+            layer.strix_s13 = layer.w13_weight_scale_inv.detach().float().contiguous()
+            layer.strix_s2 = layer.w2_weight_scale_inv.detach().float().contiguous()
+        return torch.ops.strix.moe_fp8(x, topk_weights, topk_ids, layer.w13_weight.view(torch.uint8), layer.strix_s13,
+                                       layer.w2_weight.view(torch.uint8), layer.strix_s2, layer.expert_map, bn, bk)
+
+
+@register_quantization_config("strix_fp8")
+class StrixFp8Config(Fp8Config):
+    @classmethod
+    def get_name(cls):
+        return "strix_fp8"
+
+    @classmethod
+    def override_quantization_method(cls, hf_quant_cfg, user_quant, hf_config=None):
+        if os.environ.get("VLLM_STRIX_QUANT", "1") == "0" or not _supported()[0]:
+            return None
+        if str(hf_quant_cfg.get("quant_method", "")).lower() == "fp8" and user_quant in (None, "fp8", "strix_fp8"):
+            return "strix_fp8"
+        return None
+
+    def get_quant_method(self, layer, prefix):
+        method = super().get_quant_method(layer, prefix)
+        if type(method) is Fp8MoEMethod:
+            method.__class__ = StrixFp8MoEMethod
+        return method

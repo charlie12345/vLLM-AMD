@@ -105,6 +105,35 @@ void bind(py::module_& m) {
     w8_dequant(P<const std::uint8_t>(w), fmt, P<const float>(scale), smode, bn, bk, P<std::uint16_t>(out), N, K, bf16,
                S(stream));
   });
+  m.def(
+      "moe_fp8",
+      [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t topk_ids, std::uintptr_t topk_w,
+         std::uintptr_t expert_map, int T, int top_k, std::uintptr_t w13, std::uintptr_t s13, std::uintptr_t w2,
+         std::uintptr_t s2, int bn, int bk, std::uintptr_t inter, std::uintptr_t out, std::int64_t out_stride, int I, int H,
+         bool bf16, std::uintptr_t stream) {
+        MoeW8 a;
+        a.x = P<const std::uint16_t>(x);
+        a.x_stride = x_stride;
+        a.topk_ids = P<const std::int32_t>(topk_ids);
+        a.topk_w = P<const float>(topk_w);
+        a.expert_map = P<const std::int32_t>(expert_map);
+        a.T = T;
+        a.top_k = top_k;
+        a.w13 = P<const std::uint8_t>(w13);
+        a.s13 = P<const float>(s13);
+        a.w2 = P<const std::uint8_t>(w2);
+        a.s2 = P<const float>(s2);
+        a.bn = bn;
+        a.bk = bk;
+        a.inter = P<std::uint16_t>(inter);
+        a.out = P<std::uint16_t>(out);
+        a.out_stride = out_stride;
+        a.I = I;
+        a.H = H;
+        a.bf16 = bf16;
+        moe_fp8(a, S(stream));
+      },
+      "FP8 block-scaled fused MoE decode.");
   m.def("w4_tune", [](int variant, std::uintptr_t x, std::uintptr_t w, std::uintptr_t s, std::uintptr_t z, std::uintptr_t out,
                       int N, int K, int G, std::uintptr_t stream) {
     w4_tune(variant, P<const std::uint16_t>(x), P<const std::uint8_t>(w), P<const std::uint16_t>(s),

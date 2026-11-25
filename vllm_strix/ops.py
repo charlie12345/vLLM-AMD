@@ -149,3 +149,40 @@ def _w8_linear_fake(x, w, fmt, scale, smode, bn, bk, bias):
 
 
 direct_register_custom_op("w8_linear", _w8_linear, fake_impl=_w8_linear_fake, target_lib=strix_lib)
+
+
+# ------------------------------------------------------------------------------------------
+def _moe_fp8(
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13: torch.Tensor,
+    s13: torch.Tensor,
+    w2: torch.Tensor,
+    s2: torch.Tensor,
+    expert_map: torch.Tensor | None,
+    bn: int,
+    bk: int,
+) -> torch.Tensor:
+    T, H = x.shape
+    top_k = topk_ids.shape[1]
+    I = w2.shape[2]
+    x = x.contiguous()
+    ids = (topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)).contiguous()
+    tw = (topk_weights if topk_weights.dtype == torch.float32 else topk_weights.float()).contiguous()
+    emap = None if expert_map is None else (expert_map if expert_map.dtype == torch.int32 else expert_map.to(torch.int32))
+    inter = torch.empty((T * top_k, I), dtype=x.dtype, device=x.device)
+    out = torch.empty((T, H), dtype=x.dtype, device=x.device)
+    if T == 0:
+        return out
+    _C.moe_fp8(x.data_ptr(), x.stride(0), ids.data_ptr(), tw.data_ptr(), _ptr(emap), T, top_k, w13.data_ptr(),
+               s13.data_ptr(), w2.data_ptr(), s2.data_ptr(), bn, bk, inter.data_ptr(), out.data_ptr(), H, I, H,
+               x.dtype == torch.bfloat16, _stream())
+    return out
+
+
+def _moe_fp8_fake(x, topk_weights, topk_ids, w13, s13, w2, s2, expert_map, bn, bk):
+    return torch.empty_like(x)
+
+
+direct_register_custom_op("moe_fp8", _moe_fp8, fake_impl=_moe_fp8_fake, target_lib=strix_lib)

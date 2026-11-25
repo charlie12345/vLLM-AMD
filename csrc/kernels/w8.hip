@@ -4,7 +4,7 @@
 // gfx1151 has neither FP8 WMMA nor FP8 conversion instructions, so weights are widened in
 // registers with exact bit tricks and fed to v_dot2_f32_{f16,bf16}:
 //   e4m3 -> f16 : sign<<15 | (exp,mant)<<7   = value * 2^-8    (subnormals included)
-//   e4m3 -> bf16: sign<<15 | (exp,mant)<<4   = value * 2^-120
+//   e4m3 -> bf16: sign<<15 | (exp,mant)<<4 with the exponent rebiased by +112 = value * 2^-8
 //   int8 -> f16 : 0x6400 | (q ^ 0x80)        = 1152 + q, minus 1152 exactly
 // The power-of-two factor is folded into the f32 scale. INT8 with bf16 activations goes through
 // f32 (bf16 cannot hold 1152+q exactly). Activations stay 16-bit: W8A8 checkpoints are served as
@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include "kernels.hpp"
 
@@ -52,8 +53,18 @@ __device__ inline void fp8_to_f16x2(std::uint32_t w, std::uint32_t& p01, std::ui
   p23 = ((w >> 8) & 0x8000u) | ((w >> 9) & 0x3F80u) | (w & 0x80000000u) | ((w & 0x7F000000u) >> 1);
 }
 __device__ inline void fp8_to_bf16x2(std::uint32_t w, std::uint32_t& p01, std::uint32_t& p23) {
-  p01 = ((w & 0x80u) << 8) | ((w & 0x7Fu) << 4) | ((w & 0x8000u) << 16) | ((w & 0x7F00u) << 12);
-  p23 = ((w >> 8) & 0x8000u) | ((w >> 12) & 0x07F0u) | (w & 0x80000000u) | ((w & 0x7F000000u) >> 4);
+  // Exponent rebias instead of a pure shift: a shift leaves bf16 values 2^-120 low, and their
+  // products with small activations are f32 denormals that v_dot2 flushes to zero. Here the
+  // e4m3 (exp, mant) bits sit at bf16 bits 4..10 and 112 is added to the exponent field of every
+  // nonzero magnitude, giving exactly value * 2^-8 for all normal e4m3 values (the same fold as
+  // the f16 path) and exact zeros. e4m3 subnormals (|w| < 2^-6) come out within 2^-7 of a
+  // weight unit, far below bf16 resolution of the result.
+  const std::uint32_t t01 = ((w & 0x7Fu) << 4) | ((w & 0x7F00u) << 12);
+  const std::uint32_t t23 = ((w >> 12) & 0x07F0u) | ((w & 0x7F000000u) >> 4);
+  const std::uint32_t f01 = (t01 + 0x07F007F0u) & 0x08000800u;
+  const std::uint32_t f23 = (t23 + 0x07F007F0u) & 0x08000800u;
+  p01 = t01 | f01 | (f01 << 1) | (f01 << 2) | ((w & 0x80u) << 8) | ((w & 0x8000u) << 16);
+  p23 = t23 | f23 | (f23 << 1) | (f23 << 2) | ((w >> 8) & 0x8000u) | (w & 0x80000000u);
 }
 __device__ inline void i8_to_f16x2(std::uint32_t w, std::uint32_t& p01, std::uint32_t& p23) {
   const std::uint32_t u = w ^ 0x80808080u;  // q + 128 as unsigned bytes
@@ -109,7 +120,7 @@ __device__ inline float dot16(const uint4 wv, const std::uint16_t* x) {
 
 template <int FMT, bool BF>
 constexpr float fold() {
-  if constexpr (FMT == 0) return BF ? 1.329228e36f /* 2^120 */ : 256.f;
+  if constexpr (FMT == 0) return 256.f;  // both widenings are value * 2^-8
   return 1.f;
 }
 
@@ -161,7 +172,9 @@ __global__ __launch_bounds__(kThreads) void w8_gemv_kernel(const std::uint16_t* 
       for (int u = 0; u < kInflight; ++u) {
         const int k0 = kb + u * kstep;
         if (k0 < K) {
-          const float bs = smode == 2 ? srow[k0 / bk] : 1.f;
+          // Block scales get the widening fold applied here, so partial sums stay normal floats
+          // (bf16 widening is 2^-120 low; scaling by small block scales first would underflow).
+          const float bs = smode == 2 ? srow[k0 / bk] * fold<FMT, BF>() : 1.f;
 #pragma unroll
           for (int m = 0; m < MT; ++m) {
             if (m >= mcount) break;
@@ -177,7 +190,7 @@ __global__ __launch_bounds__(kThreads) void w8_gemv_kernel(const std::uint16_t* 
     for (int o = 1; o < LPR; o <<= 1) acc[m] += __shfl_xor(acc[m], o, LPR);
   }
   if (n < N && lane == 0) {
-    float s = fold<FMT, BF>();
+    float s = smode == 2 ? 1.f : fold<FMT, BF>();
     if (smode == 0) s *= scale[0];
     else if (smode == 1) s *= scale[n];
     const float b = bias ? from16<BF>(bias[n]) : 0.f;
@@ -213,6 +226,103 @@ __global__ __launch_bounds__(kThreads) void w8_dequant_kernel(const std::uint8_t
     vals[j] = to16<BF>(v * s);
   }
   *reinterpret_cast<uint2*>(out + n * K + k0) = *reinterpret_cast<const uint2*>(vals);
+}
+
+// ---------------------------------------------------------------------------------------------
+// FP8 block-scaled MoE decode (DeepSeek/Qwen FP8 layout): w13 [E][2I][H], w2 [E][H][I] e4m3fn,
+// block scales f32 s13 [E][ceil(2I/bn)][ceil(H/bk)], s2 [E][ceil(H/bn)][ceil(I/bk)].
+// Same structure as the W4 MoE kernels: gate+up (+SiLU) per (token, slot) pair, then the down
+// projection fused with the weighted combine over the token's slots in ascending slot order.
+template <bool BF, int LPR>
+__device__ inline float row_dot8(const std::uint8_t* __restrict__ wr, const float* __restrict__ srow, int bk,
+                                 const std::uint16_t* __restrict__ x, int K, int lane) {
+  constexpr int kstep = LPR * kKPerLane;
+  float acc = 0.f;
+  for (int kb = lane * kKPerLane; kb < K; kb += kstep * kInflight) {
+    uint4 wv[kInflight];
+#pragma unroll
+    for (int u = 0; u < kInflight; ++u) {
+      const int k0 = kb + u * kstep;
+      if (k0 < K) wv[u] = load_nt(wr + k0);
+    }
+#pragma unroll
+    for (int u = 0; u < kInflight; ++u) {
+      const int k0 = kb + u * kstep;
+      if (k0 < K) acc += (srow[k0 / bk] * fold<0, BF>()) * dot16<0, BF>(wv[u], x + k0);
+    }
+  }
+  return acc;
+}
+
+template <int LPR>
+__device__ inline float lane_sum(float v) {
+#pragma unroll
+  for (int o = 1; o < LPR; o <<= 1) v += __shfl_xor(v, o, LPR);
+  return v;
+}
+
+template <bool BF, int LPR>
+__global__ __launch_bounds__(kThreads) void moe_fp8_gate_up_kernel(
+    const std::uint16_t* __restrict__ x, std::int64_t x_stride, const std::int32_t* __restrict__ topk_ids,
+    const std::int32_t* __restrict__ expert_map, int top_k, const std::uint8_t* __restrict__ w13,
+    const float* __restrict__ s13, int bn, int bk, std::uint16_t* __restrict__ inter, int I, int H) {
+  constexpr int rows_per_block = (kThreads / 32) * (32 / LPR);
+  const int pair = blockIdx.y;
+  int e = topk_ids[pair];
+  if (expert_map) e = e < 0 ? -1 : expert_map[e];
+  const int lane = threadIdx.x % LPR;
+  const int i = blockIdx.x * rows_per_block + threadIdx.x / LPR;
+  std::uint16_t* dst = inter + static_cast<std::int64_t>(pair) * I;
+  if (e < 0) {
+    if (i < I && lane == 0) dst[i] = 0;
+    return;
+  }
+  const std::uint16_t* xr = x + static_cast<std::int64_t>(pair / top_k) * x_stride;
+  const std::int64_t rows = 2LL * I;
+  const int kb_n = (H + bk - 1) / bk;
+  const int nb_n = static_cast<int>((rows + bn - 1) / bn);
+  const std::uint8_t* we = w13 + static_cast<std::int64_t>(e) * rows * H;
+  const float* se = s13 + static_cast<std::int64_t>(e) * nb_n * kb_n;
+  float g = 0.f, u = 0.f;
+  if (i < I) {
+    g = row_dot8<BF, LPR>(we + static_cast<std::int64_t>(i) * H, se + static_cast<std::int64_t>(i / bn) * kb_n, bk, xr, H, lane);
+    u = row_dot8<BF, LPR>(we + static_cast<std::int64_t>(i + I) * H, se + static_cast<std::int64_t>((i + I) / bn) * kb_n, bk,
+                          xr, H, lane);
+  }
+  g = lane_sum<LPR>(g);
+  u = lane_sum<LPR>(u);
+  if (i < I && lane == 0) {
+    const float gv = from16<BF>(to16<BF>(g));
+    const float uv = from16<BF>(to16<BF>(u));
+    dst[i] = to16<BF>(gv / (1.f + __expf(-gv)) * uv);
+  }
+}
+
+template <bool BF, int LPR>
+__global__ __launch_bounds__(kThreads) void moe_fp8_down_kernel(
+    const std::uint16_t* __restrict__ inter, const std::int32_t* __restrict__ topk_ids, const float* __restrict__ topk_w,
+    const std::int32_t* __restrict__ expert_map, int top_k, const std::uint8_t* __restrict__ w2,
+    const float* __restrict__ s2, int bn, int bk, std::uint16_t* __restrict__ out, std::int64_t out_stride, int I, int H) {
+  constexpr int rows_per_block = (kThreads / 32) * (32 / LPR);
+  const int t = blockIdx.y;
+  const int lane = threadIdx.x % LPR;
+  const int h = blockIdx.x * rows_per_block + threadIdx.x / LPR;
+  const int kb_n = (I + bk - 1) / bk;
+  const int nb_n = (H + bn - 1) / bn;
+  float total = 0.f;
+  for (int s = 0; s < top_k; ++s) {
+    const int pair = t * top_k + s;
+    int e = topk_ids[pair];
+    if (expert_map) e = e < 0 ? -1 : expert_map[e];
+    if (e < 0) continue;
+    if (h < H) {
+      const std::uint8_t* wr = w2 + (static_cast<std::int64_t>(e) * H + h) * I;
+      const float* sr = s2 + (static_cast<std::int64_t>(e) * nb_n + h / bn) * kb_n;
+      total += topk_w[pair] * row_dot8<BF, LPR>(wr, sr, bk, inter + static_cast<std::int64_t>(pair) * I, I, lane);
+    }
+  }
+  total = lane_sum<LPR>(total);
+  if (h < H && lane == 0) out[static_cast<std::int64_t>(t) * out_stride + h] = to16<BF>(total);
 }
 
 void check(const char* what) {
@@ -282,6 +392,47 @@ void w8_dequant(const std::uint8_t* w, int fmt, const float* scale, int smode, i
   }
 #undef D
   check("w8_dequant");
+}
+
+
+void moe_fp8(const MoeW8& a, hipStream_t s) {
+  if (a.H % kKPerLane != 0 || a.I % kKPerLane != 0 || a.bk % kKPerLane != 0)
+    throw std::invalid_argument("strix_kernels: moe_fp8 needs H, I and block k multiples of 16");
+  if (a.T <= 0) return;
+  auto gate_up = [&](auto lpr_tag, auto bf_tag) {
+    constexpr int L = decltype(lpr_tag)::value;
+    constexpr bool B = decltype(bf_tag)::value;
+    constexpr int rpb = (kThreads / 32) * (32 / L);
+    hipLaunchKernelGGL((moe_fp8_gate_up_kernel<B, L>), dim3((a.I + rpb - 1) / rpb, a.T * a.top_k), dim3(kThreads), 0, s,
+                       a.x, a.x_stride, a.topk_ids, a.expert_map, a.top_k, a.w13, a.s13, a.bn, a.bk, a.inter, a.I, a.H);
+  };
+  auto down = [&](auto lpr_tag, auto bf_tag) {
+    constexpr int L = decltype(lpr_tag)::value;
+    constexpr bool B = decltype(bf_tag)::value;
+    constexpr int rpb = (kThreads / 32) * (32 / L);
+    hipLaunchKernelGGL((moe_fp8_down_kernel<B, L>), dim3((a.H + rpb - 1) / rpb, a.T), dim3(kThreads), 0, s, a.inter,
+                       a.topk_ids, a.topk_w, a.expert_map, a.top_k, a.w2, a.s2, a.bn, a.bk, a.out, a.out_stride, a.I, a.H);
+  };
+  using L8 = std::integral_constant<int, 8>;
+  using L16 = std::integral_constant<int, 16>;
+  using L32 = std::integral_constant<int, 32>;
+  using BT = std::true_type;
+  using BFa = std::false_type;
+  auto dispatch = [&](auto fn, int K) {
+    const int l = pick_lpr(K);
+    if (a.bf16) {
+      if (l == 32) fn(L32{}, BT{});
+      else if (l == 16) fn(L16{}, BT{});
+      else fn(L8{}, BT{});
+    } else {
+      if (l == 32) fn(L32{}, BFa{});
+      else if (l == 16) fn(L16{}, BFa{});
+      else fn(L8{}, BFa{});
+    }
+  };
+  dispatch(gate_up, a.H);
+  dispatch(down, a.I);
+  check("moe_fp8");
 }
 
 }  // namespace strix_kernels

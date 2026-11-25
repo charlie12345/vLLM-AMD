@@ -53,6 +53,9 @@ for st in $STAGES; do
     w8)
       timeout 900 $VPY tests/test_w8.py --bench > "$OUT/w8.txt" 2>&1; log "w8 rc=$? $(grep -cE '^OK ' "$OUT/w8.txt") ok / $(grep -cE '^BAD' "$OUT/w8.txt") bad"
       ;;
+    tunemoe)
+      timeout 3000 $VPY tests/tune_moe.py 128 4096 768 8 > "$OUT/tunemoe.txt" 2>&1; log "tunemoe rc=$? $(tail -1 "$OUT/tunemoe.txt")"
+      ;;
     tune)
       timeout 900 $VPY tests/tune_w4.py > "$OUT/tune.txt" 2>&1; log "tune rc=$?"
       ;;
@@ -67,7 +70,7 @@ for st in $STAGES; do
       ping_streams || { log "stream ping failed after pair test"; exit 1; }
       ;;
     vllm)
-      M=/home/caf/vllm-strix/tests/models/qwen235b_awq_cfg
+      M=${MODEL:-/home/caf/vllm-strix/tests/models/qwen235b_awq_cfg}
       ARGS="--load-format dummy --max-model-len 8192 --max-num-seqs 4 --kv-cache-memory-bytes 8589934592 --trust-remote-code"
       for variant in ${VARIANTS:-stock strix}; do
         q=1; [ $variant = stock ] && q=0

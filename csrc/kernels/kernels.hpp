@@ -62,6 +62,26 @@ struct W8Gemv {
   bool bf16 = false;
 };
 
+struct MoeW8 {
+  const std::uint16_t* x = nullptr;  // [T][H]
+  std::int64_t x_stride = 0;
+  const std::int32_t* topk_ids = nullptr;
+  const float* topk_w = nullptr;
+  const std::int32_t* expert_map = nullptr;
+  int T = 0, top_k = 0;
+  const std::uint8_t* w13 = nullptr;  // [E][2I][H] e4m3fn
+  const float* s13 = nullptr;         // [E][ceil(2I/bn)][ceil(H/bk)]
+  const std::uint8_t* w2 = nullptr;   // [E][H][I]
+  const float* s2 = nullptr;          // [E][ceil(H/bn)][ceil(I/bk)]
+  int bn = 128, bk = 128;
+  std::uint16_t* inter = nullptr;     // [T*top_k][I]
+  std::uint16_t* out = nullptr;
+  std::int64_t out_stride = 0;
+  int I = 0, H = 0;
+  bool bf16 = false;
+};
+
+void moe_fp8(const MoeW8& a, hipStream_t s);
 void w4_gemv(const W4Gemv& a, hipStream_t s);
 void w8_gemv(const W8Gemv& a, hipStream_t s);
 void w8_dequant(const std::uint8_t* w, int fmt, const float* scale, int smode, int bn, int bk, std::uint16_t* out,

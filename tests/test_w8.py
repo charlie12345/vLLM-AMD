@@ -65,6 +65,32 @@ def test():
     return ok
 
 
+def test_moe_fp8():
+    ok = True
+    E, H, I, k, bn, bk = 16, 1024, 384, 4, 128, 128
+    for dtype in (torch.float16, torch.bfloat16):
+        w13 = (torch.randn(E, 2 * I, H, device=dev) * 2).to(FP8)
+        w2 = (torch.randn(E, H, I, device=dev) * 2).to(FP8)
+        s13 = torch.rand(E, (2 * I + bn - 1) // bn, (H + bk - 1) // bk, device=dev) * 0.01 + 1e-3
+        s2 = torch.rand(E, (H + bn - 1) // bn, (I + bk - 1) // bk, device=dev) * 0.01 + 1e-3
+        for T in (1, 3, 8):
+            x = (torch.randn(T, H, device=dev) * 0.5).to(dtype)
+            ids = torch.stack([torch.randperm(E, device=dev)[:k] for _ in range(T)]).int()
+            tw = torch.softmax(torch.randn(T, k, device=dev), -1)
+            want = torch.zeros(T, H, device=dev)
+            for t in range(T):
+                for j in range(k):
+                    e = int(ids[t, j])
+                    W13 = ref_deq(w13[e], 0, s13[e], 2, bn, bk)
+                    W2 = ref_deq(w2[e], 0, s2[e], 2, bn, bk)
+                    gu = (x[t].float() @ W13.t()).to(dtype).float()
+                    a = (torch.nn.functional.silu(gu[:I]) * gu[I:]).to(dtype).float()
+                    want[t] += tw[t, j] * (a @ W2.t())
+            got = torch.ops.strix.moe_fp8(x, tw, ids, w13.view(torch.uint8), s13, w2.view(torch.uint8), s2, None, bn, bk)
+            ok &= check(f"moe fp8 {dtype} T{T}", got, want, 3e-2)
+    return ok
+
+
 def bench():
     def t(fns, it=200):
         for i in range(10):
@@ -102,6 +128,19 @@ def bench():
                     w8a8_triton_block_scaled_mm = None
             print(f"  {N:6d}x{K:<6d}           {M:3d} {us:9.1f} {nbytes / us / 1e3:6.0f}  | {us_s:9.1f}")
         del ws
+    E, H, I, k = 128, 4096, 768, 8
+    w13 = (torch.randn(E, 2 * I, H, device=dev)).to(FP8)
+    w2 = (torch.randn(E, H, I, device=dev)).to(FP8)
+    s13 = torch.rand(E, 2 * I // 128, H // 128, device=dev) * 0.01
+    s2 = torch.rand(E, H // 128, I // 128, device=dev) * 0.01
+    print("\nMoE FP8 block E128 H4096 I768 top8 (TP=2 shard of Qwen3-235B-FP8)")
+    for T in (1, 2, 4, 8):
+        x = torch.randn(T, H, device=dev).bfloat16()
+        sets = [torch.stack([torch.randperm(E, device=dev)[:k] for _ in range(T)]).int() for _ in range(32)]
+        tw = torch.softmax(torch.randn(T, k, device=dev), -1)
+        us = t([lambda ids=ids: torch.ops.strix.moe_fp8(x, tw, ids, w13.view(torch.uint8), s13, w2.view(torch.uint8), s2, None, 128, 128) for ids in sets])
+        uniq = sum(len(set(i.flatten().tolist())) for i in sets) / len(sets)
+        print(f"  T{T}: {us:8.1f} us  {uniq * 3 * I * H / us / 1e3:6.0f} GB/s")
     print("\nINT8 per-channel (bf16 act) M   strix us   GB/s")
     for (N, K) in ((4096, 4096), (12288, 4096)):
         nbytes = N * K
@@ -114,6 +153,7 @@ def bench():
 
 if __name__ == "__main__":
     ok = test()
+    ok &= test_moe_fp8()
     print("ALL OK" if ok else "FAILURES")
     if "--bench" in sys.argv:
         bench()
