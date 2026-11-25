@@ -34,6 +34,11 @@ case "${1:-}" in
     mkdir -p "$LOGDIR"; ssh amd-halo "mkdir -p $LOGDIR"
     common="serve $model --distributed-executor-backend mp --nnodes 2 --master-addr $MASTER --master-port 29500 \
 --tensor-parallel-size 2 $*"
+    # segmented-attention launch autotune (persistent per shape; prefill 7K +1.7%), unless the
+    # caller passes its own --kernel-config or STRIX_SEG_AUTOTUNE=0
+    case "$*" in *--kernel-config*) ;; *)
+      [ "${STRIX_SEG_AUTOTUNE:-1}" = 1 ] && common="$common --kernel-config '{\"enable_rocm_segmented_attn_autotune\":true}'" ;;
+    esac
     ssh amd-halo "systemd-run --user --unit=vllm-strix-r1 --collect -p KillMode=mixed -p TimeoutStopSec=90 \
 $(envs 192.168.68.67) -p StandardOutput=file:$LOGDIR/$TAG-r1.log -p StandardError=file:$LOGDIR/$TAG-r1.log \
 $VPY -m vllm.entrypoints.cli.main $common --node-rank 1 --headless"
