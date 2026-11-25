@@ -279,6 +279,43 @@ __global__ __launch_bounds__(kThreads) void w4_gemv_kernel(
   }
 }
 
+// Single-token GEMV with NR rows per lane group: all NR rows' loads are issued together, so a
+// wave keeps NR x as many bytes in flight and the grid has NR x fewer waves (the MoE gate_up
+// kernel streams its gate+up row pair this way at 216 GB/s vs ~190 for one row per wave).
+template <bool BF, int LPR, int NR>
+__global__ __launch_bounds__(kThreads) void w4_gemv_nr_kernel(
+    const std::uint16_t* __restrict__ x, const std::uint8_t* __restrict__ w, const std::uint16_t* __restrict__ scales,
+    const std::uint8_t* __restrict__ zeros, int zmode, const std::uint16_t* __restrict__ bias,
+    std::uint16_t* __restrict__ out, int N, int K, int G) {
+  constexpr int groups_per_block = (kThreads / 32) * (32 / LPR);
+  const int lane = threadIdx.x % LPR;
+  const int n0 = (blockIdx.x * groups_per_block + threadIdx.x / LPR) * NR;
+  const std::uint16_t* xrow[1] = {x};
+  const std::uint8_t* wr[NR];
+  const std::uint16_t* sr[NR];
+  int nr[NR];
+#pragma unroll
+  for (int r = 0; r < NR; ++r) {
+    const int n = min(n0 + r, N - 1);  // clamp: out-of-range rows recompute row N-1, never stored
+    wr[r] = w + static_cast<std::int64_t>(n) * (K / 2);
+    sr[r] = scales + static_cast<std::int64_t>(n) * (K / G);
+    nr[r] = n;
+  }
+  float acc[NR];
+#pragma unroll
+  for (int r = 0; r < NR; ++r) acc[r] = 0.f;
+  if (n0 < N) rows_dot<BF, 1, NR, LPR>(wr, sr, zeros, zmode, 0, nr, K, G, xrow, 1, lane, acc);
+#pragma unroll
+  for (int r = 0; r < NR; ++r) acc[r] = reduce_lanes<LPR>(acc[r]);
+  if (lane == 0) {
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+      const int n = n0 + r;
+      if (n < N) out[n] = Fmt<BF>::from_f(acc[r] + (bias ? Fmt<BF>::to_f(bias[n]) : 0.f));
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Multi-token GEMV (3..MT tokens per pass). Here a lane owns a 32-element k slice of RR rows, so
 // every activation load is reused RR times (the 8-lanes-per-row kernel above reloads the
@@ -733,6 +770,38 @@ void w4_gemv(const W4Gemv& a, hipStream_t s) {
 #define STRIX_GEMV_RR(MT)                           \
   if (a.bf16) launch_gemv_rr<true, MT>(a, s);      \
   else launch_gemv_rr<false, MT>(a, s);
+  static const int nr_env = [] {
+    const char* v = std::getenv("VLLM_STRIX_W4_NR");
+    return (v && *v) ? std::atoi(v) : 1;
+  }();
+  const int nr_dyn = [] {
+    const char* v = std::getenv("VLLM_STRIX_W4_NR_DYN");  // benchmark only: re-read every call
+    return (v && *v) ? std::atoi(v) : 0;
+  }();
+  const int nr = nr_dyn ? nr_dyn : nr_env;
+  if (a.M == 1 && nr > 1 && a.x_stride >= 0 && a.out_stride >= 0) {
+    const int lpr = pick_lpr(a.K);
+#define STRIX_NR(LPRV, NRV)                                                                                     \
+  {                                                                                                             \
+    constexpr int gpb = (kThreads / 32) * (32 / LPRV);                                                         \
+    const dim3 grid((a.N + gpb * NRV - 1) / (gpb * NRV));                                                     \
+    if (a.bf16)                                                                                                 \
+      hipLaunchKernelGGL((w4_gemv_nr_kernel<true, LPRV, NRV>), grid, dim3(kThreads), 0, s, a.x, a.w, a.scales, \
+                         a.zeros, a.zmode, a.bias, a.out, a.N, a.K, a.G);                                      \
+    else                                                                                                        \
+      hipLaunchKernelGGL((w4_gemv_nr_kernel<false, LPRV, NRV>), grid, dim3(kThreads), 0, s, a.x, a.w, a.scales, \
+                         a.zeros, a.zmode, a.bias, a.out, a.N, a.K, a.G);                                      \
+  }
+    if (lpr == 32 && nr == 2) STRIX_NR(32, 2)
+    else if (lpr == 32) STRIX_NR(32, 4)
+    else if (lpr == 16 && nr == 2) STRIX_NR(16, 2)
+    else if (lpr == 16) STRIX_NR(16, 4)
+    else if (nr == 2) STRIX_NR(8, 2)
+    else STRIX_NR(8, 4)
+#undef STRIX_NR
+    check_launch("w4_gemv");
+    return;
+  }
   if (a.M == 1) {
     STRIX_GEMV(1)
   } else if (a.M == 2) {
