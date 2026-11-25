@@ -160,6 +160,7 @@ PY
             tests/clock_sampler.sh 25 > "$OUT/clocks-$variant-r0.txt" 2>&1 &
             ssh amd-halo "~/vllm-strix/tests/clock_sampler.sh 25" > "$OUT/clocks-$variant-r1.txt" 2>&1 &
           fi
+          [ "${DET:-0}" = 1 ] && { timeout 600 $VPY tests/det_client.py > "$OUT/det-$variant${DET_TAG:-}.jsonl" 2>&1; log "det: $(tr '\n' ' ' < "$OUT/det-$variant${DET_TAG:-}.jsonl" | cut -c1-600)"; }
           timeout 1200 $VPY tests/bench_client.py > "$OUT/bench-$variant.jsonl" 2>&1; log "vllm $variant bench rc=$?: $(tr '\n' ' ' < "$OUT/bench-$variant.jsonl")"
         else
           log "vllm $variant: did not come up; see $OUT/$variant-r0.log"

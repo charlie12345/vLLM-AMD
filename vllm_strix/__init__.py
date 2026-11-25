@@ -11,6 +11,9 @@ __version__ = "0.1.0"
 def register_general() -> None:
     import os
 
+    from vllm_strix import dbo
+
+    dbo.register()  # independent of the quant kernels
     cfg = os.path.join(os.path.dirname(os.path.abspath(__file__)), "configs")
     if os.path.isdir(cfg):  # gfx1151-tuned Triton fused-MoE configs (tests/tune_moe.py)
         os.environ.setdefault("VLLM_TUNED_CONFIG_FOLDER", cfg)

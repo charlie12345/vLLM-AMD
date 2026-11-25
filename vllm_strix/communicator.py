@@ -32,6 +32,9 @@ from vllm.logger import init_logger
 logger = init_logger("vllm.strix." + __name__.rsplit(".", 1)[-1])
 
 _DTYPES = {torch.bfloat16: 0, torch.float16: 1, torch.float32: 2}
+# Under vLLM dual-batch overlap (--enable-dbo) all-reduces at least this big run on the comm
+# stream while the other microbatch computes.
+_DBO_MIN_BYTES = int(os.environ.get("VLLM_STRIX_DBO_MIN_BYTES", str(1 << 20)))
 _DEFAULT_DEVICES = "/dev/tbstream0,/dev/tbstream1,/dev/tbstream2,/dev/tbstream3"
 
 _lock = threading.Lock()
@@ -185,11 +188,33 @@ class StrixCommunicator(CudaCommunicator):
         if self._usb4 is None:
             return super().all_reduce(input_)
         x = input_.contiguous()
-        out = torch.empty_like(x)
         dt = _DTYPES.get(x.dtype)
         if dt is None:
             raise TypeError(f"USB4 all_reduce: unsupported dtype {x.dtype}")
+        if x.numel() * x.element_size() >= _DBO_MIN_BYTES:
+            from vllm.v1.worker import ubatching
+
+            if ubatching.dbo_enabled():
+                return self._all_reduce_overlapped(x, dt, ubatching)
+        out = torch.empty_like(x)
         self._usb4.all_reduce(out.data_ptr(), x.data_ptr(), x.numel(), dt, self._stream())
+        return out
+
+    def _all_reduce_overlapped(self, x: torch.Tensor, dt: int, ub) -> torch.Tensor:
+        """Dual-batch overlap: issue the reduction on the comm stream (after this microbatch's
+        compute), hand the CPU to the other microbatch so its compute overlaps the USB4 transfer,
+        and make this microbatch's compute stream wait for the result when it resumes. Both ranks
+        run the same deterministic microbatch schedule, so the channel sees the same op order."""
+        logger.info_once("USB4 all-reduce overlapped with the other microbatch (dual-batch overlap)")
+        compute = torch.cuda.current_stream()
+        ub.dbo_switch_to_comm_sync()
+        comm = torch.cuda.current_stream()
+        x.record_stream(comm)
+        out = torch.empty_like(x)
+        out.record_stream(compute)
+        # one-block wait kernel: a pending reduction must not occupy the other microbatch's CUs
+        self._usb4.all_reduce(out.data_ptr(), x.data_ptr(), x.numel(), dt, comm.cuda_stream, True)
+        ub.dbo_yield_and_switch_from_comm_to_compute()
         return out
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:

@@ -34,9 +34,10 @@ PYBIND11_MODULE(_C, m) {
              return c.pair(nonce, timeout_ms);
            })
       .def("all_reduce",
-           [](Channel& c, std::uintptr_t out, std::uintptr_t in, std::size_t numel, int dtype, std::uintptr_t s) {
-             c.all_reduce(P(out), P(in), numel, dtype, S(s));
-           })
+           [](Channel& c, std::uintptr_t out, std::uintptr_t in, std::size_t numel, int dtype, std::uintptr_t s,
+              bool split_wait) { c.all_reduce(P(out), P(in), numel, dtype, S(s), split_wait); },
+           pybind11::arg("out"), pybind11::arg("in"), pybind11::arg("numel"), pybind11::arg("dtype"),
+           pybind11::arg("stream"), pybind11::arg("split_wait") = false)
       .def("swap", [](Channel& c, std::uintptr_t dst, std::uintptr_t src, std::size_t bytes,
                       std::uintptr_t s) { c.swap(P(dst), P(src), bytes, S(s)); })
       .def("send", [](Channel& c, std::uintptr_t src, std::size_t bytes, std::uintptr_t s) { c.send(P(src), bytes, S(s)); })

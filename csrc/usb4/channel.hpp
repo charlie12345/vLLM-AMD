@@ -52,7 +52,9 @@ class Channel {
   std::string pair(std::uint64_t nonce, int timeout_ms);
 
   // All launches go on `s` and are capturable.
-  void all_reduce(void* out, const void* in, std::size_t numel, int dtype, hipStream_t s);
+  // split_wait: wait for the peer in a separate one-block kernel before the sum, so a pending
+  // reduction holds one wave instead of every resident block of the sum grid (comm/compute overlap).
+  void all_reduce(void* out, const void* in, std::size_t numel, int dtype, hipStream_t s, bool split_wait = false);
   void swap(void* dst, const void* src, std::size_t bytes, hipStream_t s);
   void send(const void* src, std::size_t bytes, hipStream_t s);
   void recv(void* dst, std::size_t bytes, hipStream_t s);

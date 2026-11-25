@@ -340,7 +340,7 @@ void Channel::launch_post(const void* src, std::size_t bytes, std::uint32_t kind
   check(hipGetLastError(), "post_kernel");
 }
 
-void Channel::all_reduce(void* out, const void* in, std::size_t numel, int dtype, hipStream_t s) {
+void Channel::all_reduce(void* out, const void* in, std::size_t numel, int dtype, hipStream_t s, bool split_wait) {
   check_healthy();
   const std::size_t esize = dtype_size(dtype);
   const std::size_t per_chunk = capacity_ / esize;
@@ -348,7 +348,7 @@ void Channel::all_reduce(void* out, const void* in, std::size_t numel, int dtype
     const std::size_t n = std::min(per_chunk, numel - off);
     const auto* a = static_cast<const std::uint8_t*>(in) + off * esize;
     auto* o = static_cast<std::uint8_t*>(out) + off * esize;
-    if (n * esize <= 16384 && fused_small_) {  // decode: one fused single-block kernel
+    if (n * esize <= 16384 && fused_small_ && !split_wait) {  // decode: one fused single-block kernel
       switch (dtype) {
         case kBF16:
           hipLaunchKernelGGL(allreduce_small_kernel<BF16>, dim3(1), dim3(256), 0, s, reinterpret_cast<std::uint16_t*>(o),
@@ -369,6 +369,11 @@ void Channel::all_reduce(void* out, const void* in, std::size_t numel, int dtype
       continue;
     }
     launch_post(a, n * esize, kExchange, s);
+    if (split_wait) {
+      hipLaunchKernelGGL(finish_copy_kernel, dim3(1), dim3(64), 0, s, nullptr, rx_dev_, 0ull, ctl_dev_, st_,
+                         timeout_ticks());
+      check(hipGetLastError(), "finish_copy_kernel (wait)");
+    }
     // Decode-size messages (<= 16 KiB): one block. Above that one block reading uncached RX is slow.
     const unsigned grid = n * esize <= 16384 ? 1u : grid_for(n, 256 * 8, max_blocks_);
     switch (dtype) {
