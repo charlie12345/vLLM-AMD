@@ -36,7 +36,7 @@ def main():
         bb = b16.bfloat16()
         us = t(lambda: torch.nn.functional.linear(ab, bb))
         print(f"  hipBLASLt bf16 {us / 1e3:.2f} ms = {flops / us / 1e6:.1f} TFLOP/s")
-        for cfg in range(5):
+        for cfg in (0, 3, 6, 7, 8):
             bm = _C.moe_wmma_bm(cfg)
             sid = torch.arange(M, device=dev, dtype=torch.int32)
             eid = torch.zeros(M // bm, device=dev, dtype=torch.int32)

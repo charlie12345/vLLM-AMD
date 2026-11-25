@@ -119,7 +119,7 @@ def bench():
             flops = 2 * T * k * 3 * H * I
             it = 5
             line = f"  fmt{fmt} T{T:5d}:"
-            for cfg in (-1, 0, 1, 3, 5):
+            for cfg in (3, 6, 7, 8):
                 for _ in range(2):
                     run(fmt, p, x, tw, ids, cfg=cfg)
                 torch.cuda.synchronize()

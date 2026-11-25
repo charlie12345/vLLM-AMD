@@ -97,20 +97,40 @@ nothing.
 | W4 MoE decode, E128 H4096 I768 top-8, 1 token | 190 µs (205 GB/s) | — |
 | USB4 all-reduce, 8 KiB | 17 µs eager, ~22 µs inside the decode graph | — |
 
-End to end, Qwen3-235B-A22B-AWQ config (dummy weights), TP=2 over USB4:
+End to end, dummy Qwen3-235B-A22B, TP=2 over USB4 (single user):
 
-| Setup | Decode | Prefill (2K prompt) |
-|---|---|---|
-| stock vLLM kernels + strix USB4 | 6.8 tok/s | 476 tok/s |
-| strix kernels + strix USB4 | 25.5 tok/s | 466 tok/s |
+| Setup | Decode | Prefill 2K | Prefill 7K |
+|---|---|---|---|
+| stock vLLM 0.34 kernels + strix USB4 | 6.8 tok/s | 476 tok/s | 423 tok/s |
+| strix, AWQ | 25.5 tok/s | 714 tok/s | 594 tok/s |
+| strix, AWQ, `VLLM_STRIX_LMHEAD_W8=1` | 26.1 tok/s | 710 tok/s | 595 tok/s |
+| strix, AWQ, `--attention-backend TRITON_ATTN` | 26.0 tok/s | 716 tok/s | 556 tok/s |
+| strix, FP8 block | 12.8 tok/s | 635 tok/s | 530 tok/s |
 
-Qwen3-235B-A22B-FP8 config (block 128, dummy weights), TP=2 over USB4, strix kernels: decode
-12.6 tok/s, prefill 137 tok/s. The prefill is limited by vLLM's Triton FP8 MoE, because gfx1151
-has no FP8 hardware.
+What changed along the way, in order of effect:
 
-Tuning vLLM's Triton W4A16 MoE configs (`tests/tune_moe.py`) found nothing better than the stock
-gfx1151 entries: the kernel itself tops out around 8-12 TFLOP/s here. A WMMA grouped GEMM with
-in-register dequantisation is the next lever for MoE prefill.
+- **Decode GEMV:** the tuned W4/W8 decode GEMV (about 3.7x over stock vLLM's ROCm AWQ path).
+- **USB4 collectives:**
+  - in-graph all-reduce of about 18 us for 8 KiB;
+  - 6.8 GB/s per direction for 16 MiB, with per-stream I/O threads;
+  - one-block host polling.
+- **MoE prefill:** the WMMA grouped GEMM, 1.5x over vLLM's Triton WNA16 path and 4.6x for FP8.
+
+Measured and rejected:
+
+- staging activations in LDS (slower);
+- 2 or 4 MoE down slots in flight (register pressure);
+- split-tile MoE alignment (neutral on uniform routes, opt-in);
+- WMMA prefetch depth 2 or 6, or a 128x256 tile;
+- 8192-token prefill chunks.
+
+Remaining levers, from the Neon and Codex reviews:
+
+- speculative decoding (needs a real checkpoint);
+- a WMMA flash-attention prefill kernel for head_dim 128 (about 14% of 2K prefill, more at long context);
+- overlapping all-reduce with compute;
+- an all-reduce payload compressed with rank-consistent INT8 (lossy);
+- fusing all-reduce + residual + RMSNorm.
 
 ## Credits
 

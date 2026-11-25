@@ -31,9 +31,9 @@ namespace strix_kernels {
 namespace {
 
 // Tile configurations (all 256 threads = 8 waves, WM x WN waves, each wave FM x FN fragments).
-template <int BM_, int BN_, int BK_, int WM_>
+template <int BM_, int BN_, int BK_, int WM_, int PD_ = 4>
 struct Tile {
-  static constexpr int BM = BM_, BN = BN_, BK = BK_, WM = WM_, WN = 8 / WM_;
+  static constexpr int BM = BM_, BN = BN_, BK = BK_, WM = WM_, WN = 8 / WM_, PD = PD_;
   static constexpr int FM = BM / WM / 16, FN = BN / WN / 16;
   static constexpr int LDS = BK + 8;  // 16-bit elements per LDS row, padded against bank conflicts
   static_assert(FM >= 1 && FN >= 1 && BK % 32 == 0, "bad tile");
@@ -44,6 +44,9 @@ using T2 = Tile<128, 128, 32, 4>;
 using T3 = Tile<128, 128, 32, 2>;  // 64x32 wave tiles (128x128x64 needs 74 KB of LDS: over the 64 KB limit)
 using T4 = Tile<128, 64, 64, 4>;
 using T5 = Tile<32, 128, 64, 1>;  // small batches: few tokens per expert, less padding work
+using T6 = Tile<128, 128, 32, 2, 2>;  // prefetch-depth experiments
+using T7 = Tile<128, 128, 32, 2, 6>;
+using T8 = Tile<128, 256, 32, 4, 4>;  // wider N tile: each A tile reused by 256 columns
 constexpr int kThreads = 256;
 
 template <bool BF>
@@ -200,7 +203,7 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
 
   // Register prefetch ring: global loads for step ks+PD are issued while step ks computes, so
   // each load has ~PD-1 steps of WMMA work to land (one step is ~180 ns; DRAM latency ~0.5-1 us).
-  constexpr int PD = 4;
+  constexpr int PD = TL::PD;
   uint4 ra[PD][AC], rb[PD][BC];
   auto g_load = [&](int slot, int k0) {
 #pragma unroll
@@ -423,7 +426,7 @@ void launch_cfg(const MoeWmma& m, const Args& a, hipStream_t s) {
 }  // namespace
 
 // Tile configuration table (the host must align tokens with BLOCK_SIZE_M = moe_wmma_bm(cfg)).
-int moe_wmma_bm(int cfg) { return cfg == 5 ? 32 : (cfg >= 2 ? 128 : 64); }
+int moe_wmma_bm(int cfg) { return cfg == 5 ? 32 : (cfg >= 2 ? 128 : 64); }  // cfg 6-8: 128
 static int cfg_bk(int cfg) { return (cfg == 1 || cfg == 4 || cfg == 5) ? 64 : 32; }
 
 void moe_wmma(const MoeWmma& m, hipStream_t s) {
@@ -441,6 +444,9 @@ void moe_wmma(const MoeWmma& m, hipStream_t s) {
     case 3: launch_cfg<T3>(m, a, s); break;
     case 4: launch_cfg<T4>(m, a, s); break;
     case 5: launch_cfg<T5>(m, a, s); break;
+    case 6: launch_cfg<T6>(m, a, s); break;
+    case 7: launch_cfg<T7>(m, a, s); break;
+    case 8: launch_cfg<T8>(m, a, s); break;
     default: throw std::invalid_argument("strix_kernels: moe_wmma bad tile config");
   }
   const hipError_t e = hipGetLastError();
