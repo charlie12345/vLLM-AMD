@@ -136,8 +136,10 @@ class StrixMoeWNA16Method(MoeWNA16Method):
             self._strix_route = False  # the fused-routing kernel is int4
 
     # 3-bit experts (VLLM_STRIX_MOE_W3=1, LOSSY): the int4 experts are dequantised and requantised to
-    # 3 bits (round to nearest, per-group min/max, same group size), packed as NK3 and the int4
-    # copies freed. Decode: strix::moe_w3; prefill: moe_wmma bfmt 3. Validate quality on a real
+    # 3 bits (RTN with a clipping search, group VLLM_STRIX_W3_GROUP=64), packed as NK3 and the int4
+    # copies freed. Double rounding costs quality: on a Qwen3-4B MLP proxy int4->int3 (clipped, g64)
+    # is ppl 6.38 vs 5.35 from bf16 and 3.62 for int4 (bf16 2.81); prefer a 3-bit checkpoint
+    # quantised from the original weights (GPTQ/AWQ-style) for real use. Decode: strix::moe_w3; prefill: moe_wmma bfmt 3. Validate quality on a real
     # checkpoint before use.
     def _to_w3(self, layer) -> None:
         from vllm_strix import _C
@@ -146,7 +148,8 @@ class StrixMoeWNA16Method(MoeWNA16Method):
         qc = self.quant_config
         if qc.weight_bits != 4:
             return
-        G = qc.group_size
+        G = qc.group_size  # the int4 checkpoint's group
+        G3 = int(os.environ.get("VLLM_STRIX_W3_GROUP", "64"))  # 3-bit group (multiple of 64, divides G*)
         has_zp = qc.has_zp
         dt = layer.w13_scales.dtype
         bf16 = dt == torch.bfloat16
@@ -157,16 +160,16 @@ class StrixMoeWNA16Method(MoeWNA16Method):
             K = Kh * 2
             lo = torch.empty(E, N, K // 4, dtype=torch.uint8, device=qw.device)
             hi = torch.empty(E, N, K // 8, dtype=torch.uint8, device=qw.device)
-            s3 = torch.empty(E, N, K // G, dtype=dt, device=qw.device)
-            z3 = torch.empty(E, N, K // G, dtype=torch.uint8, device=qw.device)
-            chunk = 16
+            s3 = torch.empty(E, N, K // G3, dtype=dt, device=qw.device)
+            z3 = torch.empty(E, N, K // G3, dtype=torch.uint8, device=qw.device)
+            chunk = 8
             for e0 in range(0, E, chunk):
                 e1 = min(E, e0 + chunk)
                 deq = torch.empty(e1 - e0, N, K, dtype=dt, device=qw.device)
                 for e in range(e0, e1):
                     _C.w4_dequant(qw[e].data_ptr(), sc[e].data_ptr(), zp[e].data_ptr() if has_zp else 0,
                                   1 if has_zp else 0, deq[e - e0].data_ptr(), N, K, G, bf16, stream)
-                q, ss, zz = requant3(deq, G, dt)
+                q, ss, zz = requant3(deq, G3, dt)
                 l, h = pack_nk3(q)
                 lo[e0:e1], hi[e0:e1], s3[e0:e1], z3[e0:e1] = l, h, ss, zz
                 del deq, q, l, h
@@ -174,7 +177,7 @@ class StrixMoeWNA16Method(MoeWNA16Method):
 
         w13 = convert(layer.w13_qweight.data, layer.w13_scales.data, layer.w13_qzeros.data if has_zp else None)
         w2 = convert(layer.w2_qweight.data, layer.w2_scales.data, layer.w2_qzeros.data if has_zp else None)
-        layer.strix3 = (w13, w2, G)
+        layer.strix3 = (w13, w2, G3)
         empty = lambda t: torch.empty(0, dtype=t.dtype, device=t.device)  # noqa: E731
         for name in ("w13_qweight", "w2_qweight", "w13_scales", "w2_scales", "w13_qzeros", "w2_qzeros"):
             if hasattr(layer, name) and getattr(layer, name) is not None:

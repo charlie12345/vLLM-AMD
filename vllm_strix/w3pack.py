@@ -24,16 +24,32 @@ def pack_nk3(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return lo, hi
 
 
-def requant3(w: torch.Tensor, G: int, dtype=torch.float16):
-    """w: [..., K] float weights -> (codes 0..7 uint8, scales [..., K/G], zeros [..., K/G] uint8), RTN
-    asymmetric per group of G (min/max)."""
+SHRINK = (1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7)
+
+
+def requant3(w: torch.Tensor, G: int, dtype=torch.float16, shrink=SHRINK):
+    """w: [..., K] float weights -> (codes 0..7 uint8, scales [..., K/G], zeros [..., K/G] uint8):
+    asymmetric RTN per group of G with a clipping search (the group's min/max range shrunk by each
+    factor in `shrink`, lowest squared error kept). Perplexity proxy (Qwen3-4B MLP weights,
+    bf16 2.81): plain min/max g128 7.93, g64 5.84; clipped g128 5.64, g64 5.35."""
     K = w.shape[-1]
     wg = w.float().reshape(*w.shape[:-1], K // G, G)
-    mn = wg.amin(-1)
-    mx = wg.amax(-1)
-    s = ((mx - mn) / 7.0).clamp(min=1e-8)
-    z = torch.round(-mn / s).clamp(0, 7)
-    q = torch.round(wg / s[..., None] + z[..., None]).clamp(0, 7)
+    mn0 = wg.amin(-1)
+    mx0 = wg.amax(-1)
+    best = None
+    for f in shrink:
+        mn, mx = mn0 * f, mx0 * f
+        s = ((mx - mn) / 7.0).clamp(min=1e-8)
+        z = torch.round(-mn / s).clamp(0, 7)
+        q = torch.round(wg / s[..., None] + z[..., None]).clamp(0, 7)
+        err = ((q - z[..., None]) * s[..., None] - wg).pow(2).sum(-1)
+        if best is None:
+            best = [q, s, z, err]
+        else:
+            m = err < best[3]
+            best = [torch.where(m[..., None], q, best[0]), torch.where(m, s, best[1]), torch.where(m, z, best[2]),
+                    torch.where(m, err, best[3])]
+    q, s, z, _ = best
     return (q.reshape(w.shape).to(torch.uint8), s.to(dtype), z.to(torch.uint8))
 
 
