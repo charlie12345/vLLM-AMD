@@ -26,7 +26,10 @@ envs() {  # $1 = this node's IP
 --setenv=VLLM_STRIX_DEFAULT_ATTN=${VLLM_STRIX_DEFAULT_ATTN-ROCM_SEGMENTED_ATTN} --setenv=VLLM_STRIX_TP_DBO=${VLLM_STRIX_TP_DBO:-0} \
 --setenv=VLLM_STRIX_AR_RMS=${VLLM_STRIX_AR_RMS:-1} --setenv=VLLM_DISABLE_COMPILE_CACHE=${VLLM_DISABLE_COMPILE_CACHE:-0} \
 --setenv=VLLM_STRIX_MOE_W3=${VLLM_STRIX_MOE_W3:-0} --setenv=VLLM_STRIX_DBO_MIN_BYTES=${VLLM_STRIX_DBO_MIN_BYTES:-1048576} --setenv=VLLM_STRIX_DBO_DEBUG=${VLLM_STRIX_DBO_DEBUG:-0} \
---setenv=VLLM_STRIX_USB4_PROGRESS_CPU=${VLLM_STRIX_USB4_PROGRESS_CPU:-15}"
+--setenv=VLLM_STRIX_USB4_PROGRESS_CPU=${VLLM_STRIX_USB4_PROGRESS_CPU:-15} \
+${GPU_PINNED_MIN_XFER_SIZE:+--setenv=GPU_PINNED_MIN_XFER_SIZE=$GPU_PINNED_MIN_XFER_SIZE} \
+${VLLM_STRIX_STACK_DUMP:+--setenv=VLLM_STRIX_STACK_DUMP=$VLLM_STRIX_STACK_DUMP} \
+${VLLM_STRIX_LOAD_CLONE:+--setenv=VLLM_STRIX_LOAD_CLONE=$VLLM_STRIX_LOAD_CLONE}"
 }
 
 case "${1:-}" in
@@ -43,7 +46,10 @@ case "${1:-}" in
     ssh amd-halo "systemd-run --user --unit=vllm-strix-r1 --collect -p KillMode=mixed -p TimeoutStopSec=90 \
 $(envs 192.168.68.67) -p StandardOutput=file:$LOGDIR/$TAG-r1.log -p StandardError=file:$LOGDIR/$TAG-r1.log \
 $VPY -m vllm.entrypoints.cli.main $common --node-rank 1 --headless"
-    eval systemd-run --user --unit=vllm-strix-r0 --collect -p KillMode=mixed -p TimeoutStopSec=90 \
+    # R0_MEMMAX (e.g. 40G): cap the rank-0 unit's memory so an OOM during loading kills vLLM, not the
+    # desktop session (2026-11-25: loading over sshfs OOM-killed a Firefox tab).
+    memcap=""; [ -n "${R0_MEMMAX:-}" ] && memcap="-p MemoryMax=$R0_MEMMAX -p MemorySwapMax=0"
+    eval systemd-run --user --unit=vllm-strix-r0 --collect -p KillMode=mixed -p TimeoutStopSec=90 $memcap \
       $(envs "$MASTER") -p StandardOutput=file:$LOGDIR/$TAG-r0.log -p StandardError=file:$LOGDIR/$TAG-r0.log \
       $VPY -m vllm.entrypoints.cli.main $common --node-rank 0 --host 127.0.0.1 --port $PORT
     ;;

@@ -19,6 +19,7 @@ pstate_stop() {
   PSTATE_PID=
 }
 restore() {
+  [ -n "${MEMWD:-}" ] && kill $MEMWD 2>/dev/null
   pstate_stop
   log "restore: stopping any vLLM pair"
   TAG=x scripts/strix_pair.sh down >/dev/null 2>&1
@@ -75,6 +76,49 @@ for st in $STAGES; do
       for v in "" "HIP_FORCE_DEV_KERNARG=1" "ROC_USE_FGS_KERNARG=0" "ROC_SKIP_KERNEL_ARG_COPY=1" "DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=0" "DEBUG_HIP_GRAPH_CLASSIC_PATH=1" "DEBUG_HIP_GRAPH_BATCH_SIZE=64" "HIP_FORCE_DEV_KERNARG=1 ROC_SKIP_KERNEL_ARG_COPY=1"; do
         r=$(env $v timeout 120 $VPY tests/graph_launch.py 2>&1 | tail -1); log "launch [${v:-default}]: $r"
       done
+      ;;
+    real)
+      # REAL weights: checkpoint on amd-halo, desktop reads it over sshfs at the same path (plain options:
+      # max_read=1048576 + kernel_cache returned corrupted data with this sshfs)
+      RM=${REAL_MODEL:-/home/caf/models/Qwen3-235B-A22B-Instruct-2507-AWQ}
+      mkdir -p "$RM"
+      mountpoint -q "$RM" || sshfs -o ro,reconnect,ServerAliveInterval=15 amd-halo:"$RM" "$RM" || { log "real: sshfs mount failed"; exit 1; }
+      # eager: read each shard into RAM, then copy (mmap'd sshfs pages got pinned by amdgpu -> OOM)
+      ARGS="--max-model-len 8192 --max-num-seqs 4 --kv-cache-memory-bytes 8589934592 --safetensors-load-strategy eager ${EXTRA_ARGS:-}"
+      tag=${REAL_TAG:-real}
+      export R0_MEMMAX=${R0_MEMMAX:-40G}
+      # per-expert copies from views into the eager shard buffer grew GTT ~35 GiB per shard: clone first
+      export VLLM_STRIX_LOAD_CLONE=${VLLM_STRIX_LOAD_CLONE:-1}
+      free -g | head -2 > "$OUT/free-before-$tag.txt"
+      log "real $tag: starting pair on $RM"
+      # memory watchdog: log meminfo + GTT every 5 s; SIGKILL rank 0 if MemAvailable < 30 GiB (a graceful
+      # stop kept loading and grew GTT to 160 GiB)
+      ( while true; do
+          ma=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
+          echo "$(date +%T) avail=${ma}G $(awk '/^(MemFree|Cached|AnonPages|Shmem|Unevictable|Mlocked|Writeback|Dirty|SUnreclaim|KReclaimable):/ {printf "%s=%dG ", $1, $2/1048576}' /proc/meminfo) gtt=$(( $(gtt) / 1073741824 ))G" >> "$OUT/mem-$tag.txt"
+          if [ "$ma" -lt 30 ]; then echo "$(date +%T) WATCHDOG: MemAvailable ${ma}G, killing rank 0" >> "$OUT/mem-$tag.txt"; systemctl --user kill -s SIGKILL vllm-strix-r0; fi
+          sleep 5
+        done ) & MEMWD=$!
+      TAG=$tag LOGDIR=$OUT scripts/strix_pair.sh up $RM $ARGS
+      up=0
+      for i in $(seq 3000); do
+        curl -sf localhost:8000/health >/dev/null && { up=1; break; }
+        systemctl --user is-active -q vllm-strix-r0 || break
+        sleep 1
+      done
+      if [ $up = 1 ]; then
+        log "real $tag: up after ${i}s"
+        timeout 2400 $VPY tests/quality_client.py "$OUT/quality-$tag.json" > "$OUT/quality-$tag.txt" 2>&1; log "real $tag quality rc=$?: $(tr '\n' ' ' < "$OUT/quality-$tag.txt" | cut -c1-500)"
+        timeout 1200 $VPY tests/bench_client.py > "$OUT/bench-$tag.jsonl" 2>&1; log "real $tag bench rc=$?: $(tr '\n' ' ' < "$OUT/bench-$tag.jsonl")"
+      else
+        log "real $tag: did not come up; see $OUT/$tag-r0.log"
+      fi
+      TAG=$tag LOGDIR=$OUT scripts/strix_pair.sh down
+      kill $MEMWD 2>/dev/null
+      log "real $tag memory: $(grep -c WATCHDOG "$OUT/mem-$tag.txt") watchdog stops; min avail $(grep -o 'avail=[0-9]*' "$OUT/mem-$tag.txt" | cut -d= -f2 | sort -n | head -1)G"
+      ssh amd-halo "cat $OUT/$tag-r1.log" > "$OUT/$tag-r1.log" 2>/dev/null
+      gtt_wait; halo_gtt_wait
+      ping_streams || { log "stream ping failed after real $tag"; exit 1; }
       ;;
     tlb)
       timeout 900 $VPY tests/tlb_moe_dec.py > "$OUT/tlb.txt" 2>&1; log "tlb rc=$?"
