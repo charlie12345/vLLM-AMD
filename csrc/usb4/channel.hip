@@ -178,6 +178,132 @@ __global__ void allreduce_small_kernel(typename E::bits* __restrict__ out, const
   for (std::uint64_t i = threadIdx.x; i < n; i += blockDim.x) out[i] = E::store(E::load(a[i]) + E::load(rx[i]));
 }
 
+// Decode all-reduce fused with the residual add and RMSNorm that follow it (vLLM's native
+// fused_add_rms_norm order): s = round(a + rx) (the all-reduce result), x = f32(s) + f32(res),
+// res_out = round(x), y = round(round(x * rsqrt(mean(x^2) + eps)) * w). One block, rows <= 16 KiB.
+constexpr int kArNormMaxPer = 32;  // elements per thread per row: H <= 256 * 32 = 8192
+template <typename E>
+__global__ void allreduce_add_rmsnorm_kernel(typename E::bits* __restrict__ out, typename E::bits* __restrict__ res_out,
+                                             const typename E::bits* __restrict__ a,
+                                             const typename E::bits* __restrict__ res,
+                                             const typename E::bits* __restrict__ w, std::uint8_t* __restrict__ tx,
+                                             const typename E::bits* __restrict__ rx, int rows, int H, float eps,
+                                             HostCtl* ctl, DevState* st, std::uint64_t timeout_ticks) {
+  const std::uint64_t n = static_cast<std::uint64_t>(rows) * H;
+  const std::uint64_t bytes = n * sizeof(typename E::bits);
+  const std::uint64_t vec = bytes / 16;
+  const uint4* s4 = reinterpret_cast<const uint4*>(a);
+  uint4* d4 = reinterpret_cast<uint4*>(tx);
+  for (std::uint64_t i = threadIdx.x; i < vec; i += blockDim.x) d4[i] = s4[i];
+  const std::uint8_t* sb = reinterpret_cast<const std::uint8_t*>(a);
+  for (std::uint64_t i = vec * 16 + threadIdx.x; i < bytes; i += blockDim.x) tx[i] = sb[i];
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const std::uint64_t seq = st->seq + 1;
+    st->seq = seq;
+    ctl->desc_bytes = bytes;
+    ctl->desc_kind = kExchange;
+    __threadfence_system();
+    store_release_sys(&ctl->tx_seq, seq);
+  }
+  __syncthreads();
+  if (!wait_rx(ctl, st, timeout_ticks)) return;
+  __shared__ float red[32];
+  // Vector path: each thread owns C = H / blockDim contiguous elements, C a multiple of 8 (16 B).
+  const int C = H / static_cast<int>(blockDim.x);
+  const bool vec_ok = C * static_cast<int>(blockDim.x) == H && C % 8 == 0 && C <= kArNormMaxPer;
+  for (int r = 0; r < rows; ++r) {
+    const std::int64_t base = static_cast<std::int64_t>(r) * H;
+    float xv[kArNormMaxPer];
+    float ss = 0.f;
+    if (vec_ok) {
+      const int e0 = threadIdx.x * C;
+#pragma unroll
+      for (int q = 0; q < kArNormMaxPer / 8; ++q) {
+        if (q * 8 < C) {
+          const int e = e0 + q * 8;
+          const uint4 va = *reinterpret_cast<const uint4*>(a + base + e);
+          const uint4 vr = *reinterpret_cast<const uint4*>(rx + base + e);
+          const uint4 vs = *reinterpret_cast<const uint4*>(res + base + e);
+          const std::uint32_t wa[4] = {va.x, va.y, va.z, va.w};
+          const std::uint32_t wr[4] = {vr.x, vr.y, vr.z, vr.w};
+          const std::uint32_t ws[4] = {vs.x, vs.y, vs.z, vs.w};
+          std::uint32_t wo[4];
+#pragma unroll
+          for (int k = 0; k < 4; ++k) {
+            std::uint32_t packed = 0;
+#pragma unroll
+            for (int hlf = 0; hlf < 2; ++hlf) {
+              const auto ta = static_cast<typename E::bits>(wa[k] >> (16 * hlf));
+              const auto tr = static_cast<typename E::bits>(wr[k] >> (16 * hlf));
+              const auto ts = static_cast<typename E::bits>(ws[k] >> (16 * hlf));
+              const float x = E::load(E::store(E::load(ta) + E::load(tr))) + E::load(ts);
+              xv[q * 8 + k * 2 + hlf] = x;
+              ss += x * x;
+              packed |= static_cast<std::uint32_t>(E::store(x)) << (16 * hlf);
+            }
+            wo[k] = packed;
+          }
+          *reinterpret_cast<uint4*>(res_out + base + e) = uint4{wo[0], wo[1], wo[2], wo[3]};
+        }
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < kArNormMaxPer; ++j) {
+        const int i = threadIdx.x + j * blockDim.x;
+        if (i < H) {
+          const float x = E::load(E::store(E::load(a[base + i]) + E::load(rx[base + i]))) + E::load(res[base + i]);
+          res_out[base + i] = E::store(x);
+          xv[j] = x;
+          ss += x * x;
+        }
+      }
+    }
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor(ss, o, 32);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+      float v = threadIdx.x < (blockDim.x >> 5) ? red[threadIdx.x] : 0.f;
+      for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
+      if (threadIdx.x == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float inv = 1.0f / sqrtf(red[0] / static_cast<float>(H) + eps);
+    if (vec_ok) {
+      const int e0 = threadIdx.x * C;
+#pragma unroll
+      for (int q = 0; q < kArNormMaxPer / 8; ++q) {
+        if (q * 8 < C) {
+          const int e = e0 + q * 8;
+          const uint4 vw = *reinterpret_cast<const uint4*>(w + e);
+          const std::uint32_t ww[4] = {vw.x, vw.y, vw.z, vw.w};
+          std::uint32_t wo[4];
+#pragma unroll
+          for (int k = 0; k < 4; ++k) {
+            std::uint32_t packed = 0;
+#pragma unroll
+            for (int hlf = 0; hlf < 2; ++hlf) {
+              const auto tw = static_cast<typename E::bits>(ww[k] >> (16 * hlf));
+              const float y = E::load(E::store(xv[q * 8 + k * 2 + hlf] * inv)) * E::load(tw);
+              packed |= static_cast<std::uint32_t>(E::store(y)) << (16 * hlf);
+            }
+            wo[k] = packed;
+          }
+          *reinterpret_cast<uint4*>(out + base + e) = uint4{wo[0], wo[1], wo[2], wo[3]};
+        }
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < kArNormMaxPer; ++j) {
+        const int i = threadIdx.x + j * blockDim.x;
+        if (i < H) out[base + i] = E::store(E::load(E::store(xv[j] * inv)) * E::load(w[i]));
+      }
+    }
+    __syncthreads();  // red[] reuse by the next row
+  }
+}
+
 // dst[i] = rx[i] (recv, gather peer half). Byte copy, vectorised.
 __global__ void finish_copy_kernel(std::uint8_t* __restrict__ dst, const std::uint8_t* __restrict__ rx,
                                    std::uint64_t bytes, HostCtl* ctl, DevState* st,
@@ -397,6 +523,30 @@ void Channel::all_reduce(void* out, const void* in, std::size_t numel, int dtype
     }
     check(hipGetLastError(), "finish_sum_kernel");
   }
+}
+
+bool Channel::allreduce_add_rmsnorm(void* out, void* res_out, const void* in, const void* res, const void* weight,
+                                    int rows, int H, float eps, int dtype, hipStream_t s) {
+  check_healthy();
+  const std::size_t esize = dtype_size(dtype);
+  if (dtype == kF32 || rows <= 0 || H <= 0 || H > 256 * kArNormMaxPer ||
+      static_cast<std::size_t>(rows) * H * esize > 16384 || static_cast<std::size_t>(rows) * H * esize > capacity_)
+    return false;
+  // the kernel's vector path assumes 16-byte aligned rows
+  const auto al = [](const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0; };
+  if (!al(out) || !al(res_out) || !al(in) || !al(res) || !al(weight)) return false;
+  if (dtype == kBF16)
+    hipLaunchKernelGGL(allreduce_add_rmsnorm_kernel<BF16>, dim3(1), dim3(256), 0, s, static_cast<std::uint16_t*>(out),
+                       static_cast<std::uint16_t*>(res_out), static_cast<const std::uint16_t*>(in),
+                       static_cast<const std::uint16_t*>(res), static_cast<const std::uint16_t*>(weight), tx_dev_,
+                       reinterpret_cast<const std::uint16_t*>(rx_dev_), rows, H, eps, ctl_dev_, st_, timeout_ticks());
+  else
+    hipLaunchKernelGGL(allreduce_add_rmsnorm_kernel<F16>, dim3(1), dim3(256), 0, s, static_cast<std::uint16_t*>(out),
+                       static_cast<std::uint16_t*>(res_out), static_cast<const std::uint16_t*>(in),
+                       static_cast<const std::uint16_t*>(res), static_cast<const std::uint16_t*>(weight), tx_dev_,
+                       reinterpret_cast<const std::uint16_t*>(rx_dev_), rows, H, eps, ctl_dev_, st_, timeout_ticks());
+  check(hipGetLastError(), "allreduce_add_rmsnorm_kernel");
+  return true;
 }
 
 // Symmetric swap: send `bytes` from src, receive the peer's `bytes` into dst.

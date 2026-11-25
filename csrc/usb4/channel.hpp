@@ -55,6 +55,10 @@ class Channel {
   // split_wait: wait for the peer in a separate one-block kernel before the sum, so a pending
   // reduction holds one wave instead of every resident block of the sum grid (comm/compute overlap).
   void all_reduce(void* out, const void* in, std::size_t numel, int dtype, hipStream_t s, bool split_wait = false);
+  // Decode all-reduce + residual add + RMSNorm in one kernel (rows * H * esize <= 16 KiB, 16-bit
+  // dtypes). Returns false (nothing launched) when the shape does not qualify.
+  bool allreduce_add_rmsnorm(void* out, void* res_out, const void* in, const void* res, const void* weight, int rows,
+                             int H, float eps, int dtype, hipStream_t s);
   void swap(void* dst, const void* src, std::size_t bytes, hipStream_t s);
   void send(const void* src, std::size_t bytes, hipStream_t s);
   void recv(void* dst, std::size_t bytes, hipStream_t s);

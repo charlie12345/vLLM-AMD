@@ -42,6 +42,17 @@ class StrixRocmPlatform(RocmPlatform):
         return "vllm_strix.communicator.StrixCommunicator"
 
     @classmethod
+    def check_and_update_config(cls, vllm_config) -> None:
+        super().check_and_update_config(vllm_config)
+        # The AR+RMSNorm fusion (vllm_strix.arfuse) changes the traced graph (Qwen3-MoE all-reduce
+        # moved out of the MoE op) and adds a post-grad pass that vLLM's compile-cache key does not
+        # see; a no-op custom_ops entry (hashed, "not present, has no effect") separates the caches.
+        if os.environ.get("VLLM_STRIX_AR_RMS", "1") == "1":
+            cc = vllm_config.compilation_config
+            if "+strix_ar_rms_v1" not in cc.custom_ops:
+                cc.custom_ops.append("+strix_ar_rms_v1")
+
+    @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads=None):
         # Default attention backend when none is selected: ROCM_SEGMENTED_ATTN measured fastest on
         # gfx1151 (prefill 7K 593 -> 707 tok/s vs ROCM_ATTN, decode after 7K +6%).

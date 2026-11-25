@@ -13,7 +13,13 @@ gtt() { cat /sys/class/drm/card*/device/mem_info_gtt_used | sort -n | tail -1; }
 gtt_wait() { for i in $(seq 180); do [ "$(gtt)" -lt 8589934592 ] && return 0; sleep 1; done; log "GTT still busy: $(gtt)"; return 1; }
 halo_gtt_wait() { ssh amd-halo 'for i in $(seq 180); do g=$(cat /sys/class/drm/card*/device/mem_info_gtt_used | sort -n | tail -1); [ $g -lt 8589934592 ] && exit 0; sleep 1; done; exit 1'; }
 
+pstate_stop() {
+  [ -n "${PSTATE_PID:-}" ] && kill -TERM $PSTATE_PID 2>/dev/null
+  ssh amd-halo 'f=/tmp/strix-pstate.pid; [ -f $f ] && kill -TERM $(cat $f) 2>/dev/null; rm -f $f' 2>/dev/null
+  PSTATE_PID=
+}
 restore() {
+  pstate_stop
   log "restore: stopping any vLLM pair"
   TAG=x scripts/strix_pair.sh down >/dev/null 2>&1
   gtt_wait; halo_gtt_wait
@@ -151,6 +157,11 @@ PY
       ARGS="--load-format dummy --max-model-len 8192 --max-num-seqs 4 --kv-cache-memory-bytes 8589934592 --trust-remote-code ${EXTRA_ARGS:-}"
       for variant in ${VARIANTS:-stock strix}; do
         q=1; [ $variant = stock ] && q=0
+        if [ -n "${PSTATE:-}" ]; then
+          python3 tests/pstate_hold.py $PSTATE 3600 > "$OUT/pstate-r0.txt" 2>&1 & PSTATE_PID=$!
+          ssh amd-halo "nohup python3 ~/vllm-strix/tests/pstate_hold.py $PSTATE 3600 > /tmp/strix-pstate.log 2>&1 & echo \$! > /tmp/strix-pstate.pid"
+          sleep 1; log "pstate $PSTATE: r0 $(head -1 "$OUT/pstate-r0.txt") / r1 $(ssh amd-halo head -1 /tmp/strix-pstate.log)"
+        fi
         log "vllm $variant: starting pair"
         VLLM_STRIX_QUANT=$q TAG=$variant LOGDIR=$OUT scripts/strix_pair.sh up $M $ARGS
         up=0
@@ -171,6 +182,7 @@ PY
           log "vllm $variant: did not come up; see $OUT/$variant-r0.log"
         fi
         TAG=$variant LOGDIR=$OUT scripts/strix_pair.sh down
+        pstate_stop
         ssh amd-halo "cat $OUT/$variant-r1.log" > "$OUT/$variant-r1.log" 2>/dev/null
         gtt_wait; halo_gtt_wait
         ping_streams || { log "stream ping failed after vllm $variant"; exit 1; }
