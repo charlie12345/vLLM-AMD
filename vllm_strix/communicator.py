@@ -29,7 +29,7 @@ from vllm.distributed.device_communicators.base_device_communicator import Devic
 from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
 from vllm.logger import init_logger
 
-logger = init_logger(__name__)
+logger = init_logger("vllm.strix." + __name__.rsplit(".", 1)[-1])
 
 _DTYPES = {torch.bfloat16: 0, torch.float16: 1, torch.float32: 2}
 _DEFAULT_DEVICES = "/dev/tbstream0,/dev/tbstream1,/dev/tbstream2,/dev/tbstream3"

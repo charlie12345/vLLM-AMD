@@ -26,6 +26,7 @@ pybind11_add_module(_C MODULE
   csrc/usb4/channel.hip
   csrc/kernels/bind.cpp
   csrc/kernels/w4.hip
+  csrc/kernels/w8.hip
 )
 target_include_directories(_C PRIVATE csrc)
 target_include_directories(_C SYSTEM PRIVATE "${ROCM_SDK_DEVEL}/include")

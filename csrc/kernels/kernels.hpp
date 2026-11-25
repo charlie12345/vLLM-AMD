@@ -48,10 +48,31 @@ struct MoeW4 {
   bool bf16 = false;
 };
 
+struct W8Gemv {
+  const std::uint16_t* x = nullptr;  // [M][K]
+  std::int64_t x_stride = 0;
+  const std::uint8_t* w = nullptr;   // [N][K] fp8 e4m3fn (fmt 0) or int8 (fmt 1)
+  int fmt = 0;
+  const float* scale = nullptr;      // smode 0: [1], 1: [N], 2: [ceil(N/bn)][ceil(K/bk)]
+  int smode = 0, bn = 128, bk = 128;
+  const std::uint16_t* bias = nullptr;
+  std::uint16_t* out = nullptr;
+  std::int64_t out_stride = 0;
+  int M = 0, N = 0, K = 0;
+  bool bf16 = false;
+};
+
 void w4_gemv(const W4Gemv& a, hipStream_t s);
+void w8_gemv(const W8Gemv& a, hipStream_t s);
+void w8_dequant(const std::uint8_t* w, int fmt, const float* scale, int smode, int bn, int bk, std::uint16_t* out,
+                int N, int K, bool bf16, hipStream_t s);
 void moe_w4(const MoeW4& a, hipStream_t s);
 void w4_dequant(const std::uint8_t* w, const std::uint16_t* scales, const std::uint8_t* zeros, int zmode,
                 std::uint16_t* out, int N, int K, int G, bool bf16, hipStream_t s);
+
+void w4_tune(int variant, const std::uint16_t* x, const std::uint8_t* w, const std::uint16_t* scales,
+             const std::uint8_t* zeros, std::uint16_t* out, int N, int K, int G, hipStream_t s);
+void read_bw(const std::uint8_t* p, std::uint64_t bytes, std::uint32_t* sink, int blocks, bool nt, hipStream_t s);
 
 void bind(pybind11::module_& m);
 

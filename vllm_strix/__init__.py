@@ -18,3 +18,6 @@ def register_general() -> None:
     if not _has_gfx1151():
         return
     import vllm_strix.quant.w4  # noqa: F401  (registers strix_awq / strix_gptq)
+    from vllm_strix.quant import w8
+
+    w8.register()

@@ -2,8 +2,11 @@
 """W4A16 kernels vs a float64-free torch reference, plus a bandwidth benchmark against vLLM's
 stock ROCm paths. Run: python tests/test_w4.py [--bench]"""
 
+import os
 import sys
 import time
+
+os.environ.setdefault("VLLM_USE_TRITON_AWQ", "1")  # the ROCm wheel has no compiled AWQ ops
 
 import torch
 
@@ -108,50 +111,53 @@ def test_moe():
 
 
 def test_awq_convert():
-    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.quantization.awq_triton import awq_dequantize_triton
 
     K, N, G = 1024, 512, 128
     qw = torch.randint(-(2**31), 2**31 - 1, (K, N // 8), dtype=torch.int32, device=dev)
     qz = torch.randint(-(2**31), 2**31 - 1, (K // G, N // 8), dtype=torch.int32, device=dev)
     sc = (torch.rand(K // G, N, device=dev) * 0.01).half()
-    want = ops.awq_dequantize(qw, sc, qz, 0, 0, 0).float()  # [K, N]
+    want = awq_dequantize_triton(qw, sc, qz).float()  # [K, N]
     w, z, s = awq_to_nk4(qw, qz, sc)
     got = ref_dequant(w, s, z, 2, G).t()
     return check("awq -> nk4 conversion vs ops.awq_dequantize", got, want, 1e-3)
 
 
 def bench():
-    def t(fn, it=200):
-        for _ in range(10):
-            fn()
+    """Weights rotate through >=128 MiB of copies and MoE routing through 32 random sets, so the
+    32 MiB MALL cannot serve repeats: the GB/s figures are DRAM bandwidth."""
+
+    def t(fns, it=200):
+        n = len(fns)
+        for i in range(10):
+            fns[i % n]()
         torch.cuda.synchronize()
         a = time.perf_counter()
-        for _ in range(it):
-            fn()
+        for i in range(it):
+            fns[i % n]()
         torch.cuda.synchronize()
         return (time.perf_counter() - a) / it * 1e6
 
-    from vllm import _custom_ops as ops
+    from vllm import _custom_ops as ops  # awq_gemm dispatches to Triton on ROCm
 
     print("\nshape            M   strix us  GB/s   | vllm awq us")
     for (N, K) in ((6144, 4096), (4096, 4096), (12288, 4096), (4096, 12288), (1536, 4096)):
         G = 128
-        w, s, z = make(N, K, G, 2, torch.float16)
-        qw = torch.randint(-(2**31), 2**31 - 1, (K, N // 8), dtype=torch.int32, device=dev)
-        qz = torch.randint(-(2**31), 2**31 - 1, (K // G, N // 8), dtype=torch.int32, device=dev)
-        sc = (torch.rand(K // G, N, device=dev) * 0.01).half()
         nbytes = N * K // 2 + N * (K // G) * 3
-        for M in (1, 4, 8, 16):
+        copies = max(2, (128 << 20) // nbytes + 1)
+        ws = [make(N, K, G, 2, torch.float16) for _ in range(copies)]
+        awq = [(torch.randint(-(2**31), 2**31 - 1, (K, N // 8), dtype=torch.int32, device=dev),
+                torch.randint(-(2**31), 2**31 - 1, (K // G, N // 8), dtype=torch.int32, device=dev),
+                (torch.rand(K // G, N, device=dev) * 0.01).half()) for _ in range(copies)]
+        for M in (1, 2, 4, 8, 16, 32):
             x = torch.randn(M, K, device=dev).half()
-            us = t(lambda: torch.ops.strix.w4_linear(x, w, s, z, 2, G, None))
-
-            def stock():  # AutoAWQLinearMethod.apply on ROCm
-                if M >= 256:
-                    return x @ ops.awq_dequantize(qw, sc, qz, 0, 0, 0)
-                return ops.awq_gemm(x, qw, sc, qz, 8)
-
-            us_v = t(stock, 50)
-            print(f"{N:6d}x{K:<6d} {M:4d} {us:9.1f} {nbytes / us / 1e3:6.0f}   | {us_v:9.1f}")
+            us = t([lambda w=w: torch.ops.strix.w4_linear(x, w[0], w[1], w[2], 2, G, None) for w in ws])
+            os.environ["VLLM_STRIX_W4_RR_MIN"] = "99"
+            us_l = t([lambda w=w: torch.ops.strix.w4_linear(x, w[0], w[1], w[2], 2, G, None) for w in ws])
+            os.environ.pop("VLLM_STRIX_W4_RR_MIN")
+            us_v = t([lambda q=q: ops.awq_gemm(x, q[0], q[2], q[1], 8) for q in awq], 50)
+            print(f"{N:6d}x{K:<6d} {M:4d} {us:9.1f} {nbytes / us / 1e3:6.0f}   | {us_v:9.1f} | lpr-kernel {us_l:8.1f}")
+        del ws, awq
     # MoE: Qwen3-235B-A22B shard at TP=2 (128 experts, H 4096, I 1536/2, top-8)
     E, H, I, G, k = 128, 4096, 768, 128, 8
     w13, s13, z13 = make(2 * I, H, G, 1, torch.bfloat16, E)
@@ -159,12 +165,12 @@ def bench():
     print("\nMoE E128 H4096 I768 top8 (one TP=2 shard)")
     for T in (1, 2, 4, 8, 16):
         x = torch.randn(T, H, device=dev).bfloat16()
-        ids = torch.stack([torch.randperm(E, device=dev)[:k] for _ in range(T)]).int()
+        sets = [torch.stack([torch.randperm(E, device=dev)[:k] for _ in range(T)]).int() for _ in range(32)]
         tw = torch.softmax(torch.randn(T, k, device=dev), -1)
-        us = t(lambda: torch.ops.strix.moe_w4(x, tw, ids, w13, s13, z13, w2, s2, z2, None, 1, G, 0))
-        uniq = len(set(ids.flatten().tolist()))
+        us = t([lambda ids=ids: torch.ops.strix.moe_w4(x, tw, ids, w13, s13, z13, w2, s2, z2, None, 1, G, 0) for ids in sets])
+        uniq = sum(len(set(i.flatten().tolist())) for i in sets) / len(sets)
         nbytes = uniq * (2 * I * H // 2 + H * I // 2 + (2 * I * H + H * I) // G * 2.25)
-        print(f"T{T:3d}: {us:8.1f} us  {nbytes / us / 1e3:6.0f} GB/s (unique experts {uniq})")
+        print(f"T{T:3d}: {us:8.1f} us  {nbytes / us / 1e3:6.0f} GB/s (avg unique experts {uniq:.1f})")
 
 
 if __name__ == "__main__":

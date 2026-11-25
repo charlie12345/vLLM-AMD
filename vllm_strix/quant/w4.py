@@ -26,7 +26,7 @@ from vllm.model_executor.layers.quantization.moe_wna16 import MoeWNA16Method
 
 import vllm_strix.ops  # noqa: F401  (registers torch.ops.strix.*)
 
-logger = init_logger(__name__)
+logger = init_logger("vllm.strix." + __name__.rsplit(".", 1)[-1])
 
 _AWQ_REVERSE_ORDER = [0, 4, 1, 5, 2, 6, 3, 7]
 

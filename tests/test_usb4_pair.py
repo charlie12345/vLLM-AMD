@@ -30,9 +30,9 @@ def main():
     s = torch.cuda.current_stream()
     ok = True
 
-    def ar(x):
+    def ar(x):  # the current stream at call time: inside graph capture that is the capture stream
         o = torch.empty_like(x)
-        ch.all_reduce(o.data_ptr(), x.data_ptr(), x.numel(), DT[x.dtype], s.cuda_stream)
+        ch.all_reduce(o.data_ptr(), x.data_ptr(), x.numel(), DT[x.dtype], torch.cuda.current_stream().cuda_stream)
         return o
 
     # correctness: both ranks derive both inputs from seeds

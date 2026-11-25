@@ -16,7 +16,7 @@ strix_lib = Library("strix", "FRAGMENT")
 
 # Up to this many tokens the W4 GEMV streams the weights (several passes past 16 tokens);
 # above it the weights are dequantised once and the GEMM goes to hipBLASLt.
-GEMV_MAX_M = int(os.environ.get("VLLM_STRIX_W4_GEMV_MAX_M", "32"))
+GEMV_MAX_M = int(os.environ.get("VLLM_STRIX_W4_GEMV_MAX_M", "16"))
 # MoE decode kernel up to this many tokens; larger batches use vLLM's Triton WNA16 path.
 MOE_MAX_T = int(os.environ.get("VLLM_STRIX_MOE_MAX_T", "16"))
 
@@ -107,3 +107,45 @@ def _moe_w4_fake(x, topk_weights, topk_ids, w13, s13, z13, w2, s2, z2, expert_ma
 
 
 direct_register_custom_op("moe_w4", _moe_w4, fake_impl=_moe_w4_fake, target_lib=strix_lib)
+
+
+# ------------------------------------------------------------------------------------------
+W8_GEMV_MAX_M = int(os.environ.get("VLLM_STRIX_W8_GEMV_MAX_M", "16"))
+
+
+def _w8_linear(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    fmt: int,
+    scale: torch.Tensor,
+    smode: int,
+    bn: int,
+    bk: int,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    """y = x @ dequant(w).T (+ bias). w: [N, K] fp8 e4m3fn (fmt 0) or int8 (fmt 1); scale f32
+    per-tensor (smode 0), per-channel (1) or [ceil(N/bn), ceil(K/bk)] blocks (2)."""
+    K = x.shape[-1]
+    N = w.shape[0]
+    x2 = x.reshape(-1, K)
+    if x2.stride(-1) != 1 or x2.stride(0) % 8 != 0:
+        x2 = x2.contiguous()
+    M = x2.shape[0]
+    bf16 = x.dtype == torch.bfloat16
+    if M <= W8_GEMV_MAX_M:
+        out = torch.empty((M, N), dtype=x.dtype, device=x.device)
+        if M > 0:
+            _C.w8_gemv(x2.data_ptr(), x2.stride(0), w.data_ptr(), fmt, scale.data_ptr(), smode, bn, bk, _ptr(bias),
+                       out.data_ptr(), N, M, N, K, bf16, _stream())
+    else:
+        wd = torch.empty((N, K), dtype=x.dtype, device=x.device)
+        _C.w8_dequant(w.data_ptr(), fmt, scale.data_ptr(), smode, bn, bk, wd.data_ptr(), N, K, bf16, _stream())
+        out = torch.nn.functional.linear(x2, wd, bias)
+    return out.reshape(x.shape[:-1] + (N,))
+
+
+def _w8_linear_fake(x, w, fmt, scale, smode, bn, bk, bias):
+    return torch.empty(x.shape[:-1] + (w.shape[0],), dtype=x.dtype, device=x.device)
+
+
+direct_register_custom_op("w8_linear", _w8_linear, fake_impl=_w8_linear_fake, target_lib=strix_lib)

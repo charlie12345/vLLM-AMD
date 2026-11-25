@@ -76,6 +76,43 @@ void bind(py::module_& m) {
                    P<std::uint16_t>(out), N, K, G, bf16, S(stream));
       },
       "Dequantise NK4 weights to a dense [N][K] matrix.");
+  m.def(
+      "w8_gemv",
+      [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t w, int fmt, std::uintptr_t scale, int smode, int bn,
+         int bk, std::uintptr_t bias, std::uintptr_t out, std::int64_t out_stride, int M, int N, int K, bool bf16,
+         std::uintptr_t stream) {
+        W8Gemv a;
+        a.x = P<const std::uint16_t>(x);
+        a.x_stride = x_stride;
+        a.w = P<const std::uint8_t>(w);
+        a.fmt = fmt;
+        a.scale = P<const float>(scale);
+        a.smode = smode;
+        a.bn = bn;
+        a.bk = bk;
+        a.bias = P<const std::uint16_t>(bias);
+        a.out = P<std::uint16_t>(out);
+        a.out_stride = out_stride;
+        a.M = M;
+        a.N = N;
+        a.K = K;
+        a.bf16 = bf16;
+        w8_gemv(a, S(stream));
+      },
+      "FP8/INT8 weight GEMV for small M (decode).");
+  m.def("w8_dequant", [](std::uintptr_t w, int fmt, std::uintptr_t scale, int smode, int bn, int bk, std::uintptr_t out,
+                         int N, int K, bool bf16, std::uintptr_t stream) {
+    w8_dequant(P<const std::uint8_t>(w), fmt, P<const float>(scale), smode, bn, bk, P<std::uint16_t>(out), N, K, bf16,
+               S(stream));
+  });
+  m.def("w4_tune", [](int variant, std::uintptr_t x, std::uintptr_t w, std::uintptr_t s, std::uintptr_t z, std::uintptr_t out,
+                      int N, int K, int G, std::uintptr_t stream) {
+    w4_tune(variant, P<const std::uint16_t>(x), P<const std::uint8_t>(w), P<const std::uint16_t>(s),
+            P<const std::uint8_t>(z), P<std::uint16_t>(out), N, K, G, S(stream));
+  });
+  m.def("read_bw", [](std::uintptr_t p, std::uint64_t bytes, std::uintptr_t sink, int blocks, bool nt, std::uintptr_t stream) {
+    read_bw(P<const std::uint8_t>(p), bytes, P<std::uint32_t>(sink), blocks, nt, S(stream));
+  });
 }
 
 }  // namespace strix_kernels
