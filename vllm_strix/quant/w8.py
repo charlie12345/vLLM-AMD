@@ -204,7 +204,42 @@ class StrixFp8Config(Fp8Config):
         return None
 
     def get_quant_method(self, layer, prefix):
-        method = super().get_quant_method(layer, prefix)
+        method = maybe_lm_head(layer, super().get_quant_method(layer, prefix))
         if type(method) is Fp8MoEMethod:
             method.__class__ = StrixFp8MoEMethod
         return method
+
+
+# ------------------------------------------------------------------------------------------
+# Opt-in INT8 output head (VLLM_STRIX_LMHEAD_W8=1). The head is a pure weight stream at decode
+# (Qwen3-235B: 622 MB per TP rank at ~254 GB/s = 2.45 ms/token); per-row INT8 halves the bytes.
+# Approximate quantisation: check logits / greedy agreement on the real checkpoint before use.
+from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod  # noqa: E402
+
+
+class StrixInt8LMHeadMethod(UnquantizedEmbeddingMethod):
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+        w = layer.weight.data
+        s = w.float().abs().amax(dim=1).clamp(min=1e-12) / 127.0
+        q = torch.round(w.float() / s[:, None]).clamp(-127, 127).to(torch.int8)
+        layer.strix_w = q.contiguous()
+        layer.strix_s = s.contiguous()
+
+    def apply(self, layer, x, bias=None):
+        if not hasattr(layer, "strix_w"):
+            return super().apply(layer, x, bias)
+        if bias is not None and bias.dtype != x.dtype:
+            bias = bias.to(x.dtype)
+        return torch.ops.strix.w8_linear(x, layer.strix_w.view(torch.uint8), 1, layer.strix_s, 1, 1, 1, bias)
+
+
+def maybe_lm_head(layer, method):
+    """Swap the output head's method for the INT8 one when VLLM_STRIX_LMHEAD_W8=1 (untied heads only)."""
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    if os.environ.get("VLLM_STRIX_LMHEAD_W8", "0") != "1" or not isinstance(layer, ParallelLMHead):
+        return method
+    if method is None or type(method) is UnquantizedEmbeddingMethod:
+        return StrixInt8LMHeadMethod()
+    return method

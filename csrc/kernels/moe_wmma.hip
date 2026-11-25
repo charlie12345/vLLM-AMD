@@ -95,8 +95,14 @@ __device__ inline void widen(const uint4 rb, int z, std::uint32_t* v) {
       p[3] = (((x >> 24) & 0x0000000Fu) | ((x >> 12) & 0x000F0000u)) | magic;
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        if constexpr (BF) v[i * 4 + j] = p[j];  // 128 + q; zero removed via row sums
-        else v[i * 4 + j] = __builtin_bit_cast(std::uint32_t, __builtin_bit_cast(h2, p[j]) - __builtin_bit_cast(h2, zz));
+        if constexpr (BF) {
+          // exact bf16 of (q - z): small integers, converted through f32 (no row-sum WMMA needed)
+          const float lo = static_cast<float>(static_cast<int>(p[j] & 0xFu) - z);
+          const float hi = static_cast<float>(static_cast<int>((p[j] >> 16) & 0xFu) - z);
+          v[i * 4 + j] = (__float_as_uint(lo) >> 16) | (__float_as_uint(hi) & 0xFFFF0000u);
+        } else {
+          v[i * 4 + j] = __builtin_bit_cast(std::uint32_t, __builtin_bit_cast(h2, p[j]) - __builtin_bit_cast(h2, zz));
+        }
       }
     }
   } else {
@@ -146,7 +152,7 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
   constexpr int AC = BM * BK / 8 / kThreads;           // A chunks per thread (16 B = 8 values)
   constexpr int BTOT = BN * BK / KPC;                   // B chunks per tile
   constexpr int BC = (BTOT + kThreads - 1) / kThreads;  // B chunks per thread
-  constexpr bool kRowSums = (BFMT == 0 && BF);
+  constexpr bool kRowSums = false;  // bf16 int4 now stages exact (q - z); kept for the code paths below
   static_assert(AC * kThreads * 8 == BM * BK, "A tile must split evenly");
   __shared__ alignas(16) std::uint16_t sA[2][BM * LDS];
   __shared__ alignas(16) std::uint16_t sB[2][BN * LDS];
@@ -210,7 +216,7 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
     for (int c = 0; c < BC; ++c) {
       if (!b_act[c]) continue;
       int z = 8;
-      if constexpr (BFMT == 0 && !BF) {
+      if constexpr (BFMT == 0) {
         if (a.zmode == 1 && b_ok[c]) {
           const int groups = K / a.G;
           z = (a.zeros[(static_cast<std::int64_t>(e) * (N / 2) + (b_n[c] >> 1)) * groups + (k0 + b_kc[c]) / a.G] >>
@@ -341,6 +347,63 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
   }
 }
 
+// Split alignment for prefill: each expert's rows become full 128-row tiles (served by the
+// 128-row tile config) plus a tail padded to 32 rows (served by the 32-row config), instead of
+// padding every expert to a multiple of 128 (at 2K tokens x top-8 over 128 experts about half the
+// experts spill a few rows into a mostly empty second 128-row tile). Rows owned by another rank
+// (expert_map -1) go to tail tiles of expert -1, which the GEMM fills with zeros.
+// Single block; row order inside a tile does not affect any output (rows are independent).
+constexpr int kFullRows = 128, kTailRows = 32, kAlignThreads = 1024, kMaxBuckets = 1025;
+__global__ __launch_bounds__(kAlignThreads) void align_split_kernel(
+    const std::int32_t* __restrict__ ids, int nv, int E, const std::int32_t* __restrict__ expert_map,
+    std::int32_t* __restrict__ s_full, std::int32_t* __restrict__ e_full, std::int32_t* __restrict__ ntp_full,
+    std::int32_t* __restrict__ s_tail, std::int32_t* __restrict__ e_tail, std::int32_t* __restrict__ ntp_tail,
+    int cap_tail_rows, int cap_full_rows) {
+  __shared__ int count[kMaxBuckets], full_off[kMaxBuckets], tail_off[kMaxBuckets], cursor[kMaxBuckets],
+      count_full[kMaxBuckets];
+  const int B = E + 1;  // bucket E: rows of experts that are not on this rank
+  for (int e = threadIdx.x; e < B; e += kAlignThreads) count[e] = cursor[e] = 0;
+  for (int r = threadIdx.x; r < cap_tail_rows; r += kAlignThreads) s_tail[r] = nv;  // padding sentinel
+  for (int r = threadIdx.x; r < cap_full_rows; r += kAlignThreads) s_full[r] = nv;
+  __syncthreads();
+  auto bucket = [&](int i) {
+    int e = ids[i];
+    if (expert_map) e = e < 0 ? -1 : expert_map[e];
+    return (e < 0 || e >= E) ? E : e;
+  };
+  for (int i = threadIdx.x; i < nv; i += kAlignThreads) atomicAdd(&count[bucket(i)], 1);
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int fo = 0, to = 0;
+    for (int e = 0; e < B; ++e) {
+      // A remainder of >= 64 rows costs about the same in one padded 128-row tile as in 32-row
+      // tiles (measured 18 vs 13 TFLOP/s): give it a full tile; shorter remainders go to tails.
+      int full_rows = e == E ? 0 : (count[e] / kFullRows) * kFullRows;
+      int tail = count[e] - full_rows;
+      int full_tiles = full_rows / kFullRows;
+      if (e != E && tail >= 64) { ++full_tiles; full_rows += tail; tail = 0; }
+      full_off[e] = fo;
+      tail_off[e] = to;
+      count_full[e] = full_rows;
+      for (int b = 0; b < full_tiles; ++b) e_full[fo / kFullRows + b] = e;
+      const int tb = (tail + kTailRows - 1) / kTailRows;
+      for (int b = 0; b < tb; ++b) e_tail[to / kTailRows + b] = e == E ? -1 : e;
+      fo += full_tiles * kFullRows;
+      to += tb * kTailRows;
+    }
+    *ntp_full = fo;
+    *ntp_tail = to;
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < nv; i += kAlignThreads) {
+    const int e = bucket(i);
+    const int full = count_full[e];
+    const int pos = atomicAdd(&cursor[e], 1);
+    if (pos < full) s_full[full_off[e] + pos] = i;
+    else s_tail[tail_off[e] + pos - full] = i;
+  }
+}
+
 template <class TL>
 void launch_cfg(const MoeWmma& m, const Args& a, hipStream_t s) {
   const dim3 grid((m.N + TL::BN - 1) / TL::BN, m.em_blocks);
@@ -382,6 +445,17 @@ void moe_wmma(const MoeWmma& m, hipStream_t s) {
   }
   const hipError_t e = hipGetLastError();
   if (e != hipSuccess) throw std::runtime_error(std::string("strix_kernels: moe_wmma: ") + hipGetErrorString(e));
+}
+
+
+void moe_align_split(const std::int32_t* ids, int nv, int E, const std::int32_t* expert_map, std::int32_t* s_full,
+                     std::int32_t* e_full, std::int32_t* ntp_full, std::int32_t* s_tail, std::int32_t* e_tail,
+                     std::int32_t* ntp_tail, int cap_tail_rows, int cap_full_rows, hipStream_t s) {
+  if (E + 1 > kMaxBuckets) throw std::invalid_argument("strix_kernels: moe_align_split supports up to 1024 experts");
+  hipLaunchKernelGGL(align_split_kernel, dim3(1), dim3(kAlignThreads), 0, s, ids, nv, E, expert_map, s_full, e_full,
+                     ntp_full, s_tail, e_tail, ntp_tail, cap_tail_rows, cap_full_rows);
+  const hipError_t e = hipGetLastError();
+  if (e != hipSuccess) throw std::runtime_error(std::string("strix_kernels: moe_align_split: ") + hipGetErrorString(e));
 }
 
 }  // namespace strix_kernels

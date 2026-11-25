@@ -78,21 +78,37 @@ __global__ void post_kernel(const std::uint8_t* __restrict__ src, std::uint64_t 
 }
 
 // Block until the progress thread finished op st->seq (or failed). Returns false on failure.
+// Only block 0 polls the coherent host page; it then opens a device-memory gate the other blocks
+// spin on in L2. Many blocks hammering host memory slowed the CPU-side transfer ~2.5x.
 __device__ inline bool wait_rx(HostCtl* ctl, DevState* st, std::uint64_t timeout_ticks) {
   __shared__ int ok;
   if (threadIdx.x == 0) {
     const std::uint64_t seq = st->seq;
-    const std::uint64_t t0 = wall_clock64();
     int good = 1;
-    while (load_acquire_sys(&ctl->rx_seq) < seq) {
-      if (load_acquire_sys(&ctl->abort) != 0) { good = 0; break; }
-      if (wall_clock64() - t0 > timeout_ticks) {
-        st->error = 1;
-        store_release_sys(&ctl->gpu_timeout, 1);
-        good = 0;
-        break;
+    if (blockIdx.x == 0) {
+      const std::uint64_t t0 = wall_clock64();
+      unsigned polls = 0;
+      while (load_acquire_sys(&ctl->rx_seq) < seq) {
+        // abort word and realtime clock every 256 polls: reading the clock (s_sendmsg_rtn) on every
+        // iteration stalls the scalar unit in the hot spin
+        if ((++polls & 255u) == 0u) {
+          if (load_acquire_sys(&ctl->abort) != 0) { good = 0; break; }
+          if (wall_clock64() - t0 > timeout_ticks) {
+            st->error = 1;
+            store_release_sys(&ctl->gpu_timeout, 1);
+            good = 0;
+            break;
+          }
+        }
+        __builtin_amdgcn_s_sleep(2);
       }
-      __builtin_amdgcn_s_sleep(2);
+      __hip_atomic_store(&st->gate, good ? seq : ~0ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    } else {
+      std::uint64_t g;
+      while ((g = __hip_atomic_load(&st->gate, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) < seq)
+        __builtin_amdgcn_s_sleep(1);
+      good = g == ~0ull ? 0 : 1;
+      if (good) __atomic_thread_fence(__ATOMIC_ACQUIRE);  // rx data was released system-wide before rx_seq
     }
     ok = good;
   }
@@ -132,6 +148,34 @@ __global__ void finish_sum_kernel(typename E::bits* __restrict__ out, const type
   const std::uint64_t tid = blockIdx.x * static_cast<std::uint64_t>(blockDim.x) + threadIdx.x;
   const std::uint64_t stride = static_cast<std::uint64_t>(gridDim.x) * blockDim.x;
   for (std::uint64_t i = tid; i < n; i += stride) out[i] = E::store(E::load(a[i]) + E::load(rx[i]));
+}
+
+// Decode-size all-reduce in ONE single-block kernel: copy to TX, publish, wait, sum. Saves the
+// second launch (and its gap) of the post + finish pair for the 188 per-token decode reductions.
+template <typename E>
+__global__ void allreduce_small_kernel(typename E::bits* __restrict__ out, const typename E::bits* __restrict__ a,
+                                       std::uint8_t* __restrict__ tx, const typename E::bits* __restrict__ rx,
+                                       std::uint64_t n, HostCtl* ctl, DevState* st, std::uint64_t timeout_ticks) {
+  const std::uint64_t bytes = n * sizeof(typename E::bits);
+  const std::uint64_t vec = bytes / 16;
+  const uint4* s4 = reinterpret_cast<const uint4*>(a);
+  uint4* d4 = reinterpret_cast<uint4*>(tx);
+  for (std::uint64_t i = threadIdx.x; i < vec; i += blockDim.x) d4[i] = s4[i];
+  const std::uint8_t* sb = reinterpret_cast<const std::uint8_t*>(a);
+  for (std::uint64_t i = vec * 16 + threadIdx.x; i < bytes; i += blockDim.x) tx[i] = sb[i];
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const std::uint64_t seq = st->seq + 1;
+    st->seq = seq;
+    ctl->desc_bytes = bytes;
+    ctl->desc_kind = kExchange;
+    __threadfence_system();
+    store_release_sys(&ctl->tx_seq, seq);
+  }
+  __syncthreads();
+  if (!wait_rx(ctl, st, timeout_ticks)) return;
+  for (std::uint64_t i = threadIdx.x; i < n; i += blockDim.x) out[i] = E::store(E::load(a[i]) + E::load(rx[i]));
 }
 
 // dst[i] = rx[i] (recv, gather peer half). Byte copy, vectorised.
@@ -177,6 +221,7 @@ void Channel::init_buffers() {
   idle_spin_us_ = env_int("VLLM_STRIX_USB4_IDLE_SPIN_US", 20000);
   progress_cpu_ = env_int("VLLM_STRIX_USB4_PROGRESS_CPU", -1);
   max_blocks_ = static_cast<unsigned>(env_int("VLLM_STRIX_USB4_MAX_BLOCKS", 80));
+  fused_small_ = env_int("VLLM_STRIX_USB4_FUSED_SMALL", 1) != 0;
   const unsigned coherent = hipHostMallocMapped | hipHostMallocCoherent;
   check(hipHostMalloc(reinterpret_cast<void**>(&ctl_), sizeof(HostCtl), coherent), "hipHostMalloc ctl");
   std::memset(ctl_, 0, sizeof(HostCtl));
@@ -303,8 +348,29 @@ void Channel::all_reduce(void* out, const void* in, std::size_t numel, int dtype
     const std::size_t n = std::min(per_chunk, numel - off);
     const auto* a = static_cast<const std::uint8_t*>(in) + off * esize;
     auto* o = static_cast<std::uint8_t*>(out) + off * esize;
+    if (n * esize <= 16384 && fused_small_) {  // decode: one fused single-block kernel
+      switch (dtype) {
+        case kBF16:
+          hipLaunchKernelGGL(allreduce_small_kernel<BF16>, dim3(1), dim3(256), 0, s, reinterpret_cast<std::uint16_t*>(o),
+                             reinterpret_cast<const std::uint16_t*>(a), tx_dev_, reinterpret_cast<const std::uint16_t*>(rx_dev_),
+                             static_cast<std::uint64_t>(n), ctl_dev_, st_, timeout_ticks());
+          break;
+        case kF16:
+          hipLaunchKernelGGL(allreduce_small_kernel<F16>, dim3(1), dim3(256), 0, s, reinterpret_cast<std::uint16_t*>(o),
+                             reinterpret_cast<const std::uint16_t*>(a), tx_dev_, reinterpret_cast<const std::uint16_t*>(rx_dev_),
+                             static_cast<std::uint64_t>(n), ctl_dev_, st_, timeout_ticks());
+          break;
+        default:
+          hipLaunchKernelGGL(allreduce_small_kernel<F32>, dim3(1), dim3(256), 0, s, reinterpret_cast<float*>(o),
+                             reinterpret_cast<const float*>(a), tx_dev_, reinterpret_cast<const float*>(rx_dev_),
+                             static_cast<std::uint64_t>(n), ctl_dev_, st_, timeout_ticks());
+      }
+      check(hipGetLastError(), "allreduce_small_kernel");
+      continue;
+    }
     launch_post(a, n * esize, kExchange, s);
-    const unsigned grid = grid_for(n, 256 * 8, max_blocks_);
+    // Decode-size messages (<= 16 KiB): one block. Above that one block reading uncached RX is slow.
+    const unsigned grid = n * esize <= 16384 ? 1u : grid_for(n, 256 * 8, max_blocks_);
     switch (dtype) {
       case kBF16:
         hipLaunchKernelGGL(finish_sum_kernel<BF16>, dim3(grid), dim3(256), 0, s, reinterpret_cast<std::uint16_t*>(o),

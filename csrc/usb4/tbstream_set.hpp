@@ -61,17 +61,21 @@ class TbStreamSet {
   const StreamStats& stats() const { return stats_; }
 
   // Tunables (env: VLLM_STRIX_USB4_MIN_PART, VLLM_STRIX_USB4_SPIN_US, VLLM_STRIX_USB4_CRC).
-  std::size_t min_part = 2048;  // smallest per-stream part when striping
+  std::size_t min_part = 8192;  // smallest per-stream part when striping
   int spin_us = 2000;           // busy-poll this long without progress before falling to poll()
   bool crc = false;             // CRC-32C over every part's payload
+  std::size_t thread_min = 262144;  // exchanges at least this big run one thread per stream
 
  private:
   struct Part;
   bool run(std::vector<Part>& parts, int timeout_ms);
+  bool run_range(Part* parts, std::size_t n, int timeout_ms, std::string& err, std::uint64_t& polls) const;
   void plan(std::size_t bytes, std::uint64_t seq, std::vector<std::pair<std::size_t, std::size_t>>& out) const;
 
   std::vector<int> fds_;
   std::vector<std::string> paths_;
+  std::vector<Part> scratch_parts_;                              // reused: no allocation per op
+  std::vector<std::pair<std::size_t, std::size_t>> scratch_plan_;
   int rank_;
   std::string error_;
   StreamStats stats_;

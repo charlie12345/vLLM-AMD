@@ -152,11 +152,11 @@ def bench():
         for M in (1, 2, 4, 8, 16, 32):
             x = torch.randn(M, K, device=dev).half()
             us = t([lambda w=w: torch.ops.strix.w4_linear(x, w[0], w[1], w[2], 2, G, None) for w in ws])
-            os.environ["VLLM_STRIX_W4_RR_MIN"] = "99"
+            os.environ["VLLM_STRIX_W4_XLDS"] = "0"
             us_l = t([lambda w=w: torch.ops.strix.w4_linear(x, w[0], w[1], w[2], 2, G, None) for w in ws])
-            os.environ.pop("VLLM_STRIX_W4_RR_MIN")
+            os.environ.pop("VLLM_STRIX_W4_XLDS")
             us_v = t([lambda q=q: ops.awq_gemm(x, q[0], q[2], q[1], 8) for q in awq], 50)
-            print(f"{N:6d}x{K:<6d} {M:4d} {us:9.1f} {nbytes / us / 1e3:6.0f}   | {us_v:9.1f} | lpr-kernel {us_l:8.1f}")
+            print(f"{N:6d}x{K:<6d} {M:4d} {us:9.1f} {nbytes / us / 1e3:6.0f}   | {us_v:9.1f} | x-global {us_l:8.1f}")
         del ws, awq
     # MoE: Qwen3-235B-A22B shard at TP=2 (128 experts, H 4096, I 1536/2, top-8)
     E, H, I, G, k = 128, 4096, 768, 128, 8
@@ -167,6 +167,10 @@ def bench():
         x = torch.randn(T, H, device=dev).bfloat16()
         sets = [torch.stack([torch.randperm(E, device=dev)[:k] for _ in range(T)]).int() for _ in range(32)]
         tw = torch.softmax(torch.randn(T, k, device=dev), -1)
+        os.environ["VLLM_STRIX_W4_XLDS"] = "0"
+        us0 = t([lambda ids=ids: torch.ops.strix.moe_w4(x, tw, ids, w13, s13, z13, w2, s2, z2, None, 1, G, 0) for ids in sets])
+        os.environ.pop("VLLM_STRIX_W4_XLDS")
+        print(f"  (activation from global: {us0:.1f} us)")
         us = t([lambda ids=ids: torch.ops.strix.moe_w4(x, tw, ids, w13, s13, z13, w2, s2, z2, None, 1, G, 0) for ids in sets])
         uniq = sum(len(set(i.flatten().tolist())) for i in sets) / len(sets)
         nbytes = uniq * (2 * I * H // 2 + H * I // 2 + (2 * I * H + H * I) // G * 2.25)

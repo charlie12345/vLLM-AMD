@@ -105,6 +105,9 @@ struct MoeWmma {
 };
 void moe_wmma(const MoeWmma& m, hipStream_t s);
 int moe_wmma_bm(int cfg);
+void moe_align_split(const std::int32_t* ids, int nv, int E, const std::int32_t* expert_map, std::int32_t* s_full,
+                     std::int32_t* e_full, std::int32_t* ntp_full, std::int32_t* s_tail, std::int32_t* e_tail,
+                     std::int32_t* ntp_tail, int cap_tail_rows, int cap_full_rows, hipStream_t s);
 void w4_gemv(const W4Gemv& a, hipStream_t s);
 void w8_gemv(const W8Gemv& a, hipStream_t s);
 void w8_dequant(const std::uint8_t* w, int fmt, const float* scale, int smode, int bn, int bk, std::uint16_t* out,

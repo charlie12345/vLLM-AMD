@@ -59,6 +59,61 @@ for st in $STAGES; do
     ceiling)
       timeout 900 $VPY tests/ceiling_wmma.py > "$OUT/ceiling.txt" 2>&1; log "ceiling rc=$?"
       ;;
+    hy4prof)
+      R101=/home/caf/rocm101/lib/python3.12/site-packages/_rocm_sdk_devel
+      G=/home/caf/models/Hy4-flash-GGUF
+      LD_LIBRARY_PATH=$R101/lib timeout 1500 $R101/bin/rocprofv3 --kernel-trace --output-format csv -d $OUT/hy4prof -- \
+        /home/caf/inference-lab/hy4/bin/strix-hy4-rows $G/Hy4-flash-Q4_K_M-00001-of-00002.gguf $G/Hy4-flash-Q4_K_M-00002-of-00002.gguf \
+        --ids-file /home/caf/inference-lab/hy4/spec_code.ids --context 4096 --reps 5 > "$OUT/hy4prof.txt" 2>&1
+      log "hy4prof rc=$? $(grep -E 'step median' "$OUT/hy4prof.txt")"
+      python3 tests/hy4_prof_summary.py $OUT/hy4prof > "$OUT/hy4prof-summary.txt" 2>&1
+      ;;
+    hy4pre)
+      R101=/home/caf/rocm101/lib/python3.12/site-packages/_rocm_sdk_devel
+      G=/home/caf/models/Hy4-flash-GGUF
+      LD_LIBRARY_PATH=$R101/lib timeout 1500 $R101/bin/rocprofv3 --kernel-trace --output-format csv -d $OUT/hy4pre -- \
+        /home/caf/inference-lab/hy4/bin/strix-hy4-rows $G/Hy4-flash-Q4_K_M-00001-of-00002.gguf $G/Hy4-flash-Q4_K_M-00002-of-00002.gguf \
+        --content long=/home/caf/vllm-strix/tests/models/hy4_long6k.ids --prompt-rows 2048 --context 8192 --spec 8 > "$OUT/hy4pre.txt" 2>&1
+      log "hy4pre rc=$? $(grep -E 'PRIME|PLAIN|prefill' "$OUT/hy4pre.txt" | head -3 | tr '\n' ' ')"
+      python3 tests/hy4_prof_summary.py $OUT/hy4pre > "$OUT/hy4pre-summary.txt" 2>&1
+      ;;
+    inkprof)
+      R101=/home/caf/rocm101/lib/python3.12/site-packages/_rocm_sdk_devel
+      IB=/home/caf/inference-lab/inkling-pair-serve-20261123g/bin/strix-inkling2-mini-serve
+      IM=/home/caf/models/inkling-2-mini
+      ssh amd-halo 'systemctl --user start gorgon-inkling-pair-abl'
+      env STRIX_INK_DSPARK=${INK_DSPARK:-3} STRIX_INK_DSPARK_ADAPT=1 STRIX_INK_DSPARK_MAX_CONTEXT=262144 STRIX_INK_DSPARK_VOCAB=$IM/dspark-vocab16k.bin \
+        STRIX_INK_TP_RANK=0 STRIX_INK_SERVE_PEER=192.168.68.67:18450 STRIX_INK_SERVE_PAIR_APPEND=1 \
+        STRIX_INK_ABLATE=$IM/abliteration/inkling-2-mini-abliterated.safetensors LD_LIBRARY_PATH=$R101/lib \
+        $R101/bin/rocprofv3 --kernel-trace --output-format csv -d $OUT/inkprof -- \
+        $IB $IM/hf/model-00001-of-00001.safetensors --host 127.0.0.1 --port 8081 --alias ink --ctx 32768 --reasoning-budget 4096 --temperature 0.7 \
+        > "$OUT/inkprof.txt" 2>&1 &
+      IPID=$!
+      up=0; for i in $(seq 600); do curl -sf localhost:8081/health | grep -q '"status":"ok"' && { up=1; break; }; kill -0 $IPID 2>/dev/null || break; sleep 1; done
+      if [ $up = 1 ]; then
+        $VPY - > "$OUT/inkprof-req.txt" 2>&1 <<'PY'
+import requests, time, json
+b = {"model": "ink", "messages": [{"role": "user", "content": "Write a long, detailed essay about the history of the printing press."}],
+     "max_tokens": 256, "temperature": 0}
+t = time.perf_counter(); r = requests.post("http://127.0.0.1:8081/v1/chat/completions", json=b, timeout=600).json()
+print(json.dumps(r.get("usage")), round(time.perf_counter() - t, 2), "s")
+PY
+        log "inkprof request: $(cat "$OUT/inkprof-req.txt" | tail -1)"
+      else
+        log "inkprof: rank 0 did not come up"
+      fi
+      kill -TERM $IPID 2>/dev/null; for i in $(seq 120); do kill -0 $IPID 2>/dev/null || break; sleep 1; done
+      ssh amd-halo 'systemctl --user stop gorgon-inkling-pair-abl'
+      python3 tests/hy4_prof_summary.py $OUT/inkprof > "$OUT/inkprof-summary.txt" 2>&1
+      ;;
+    pairsweep)
+      for mp in 2048 4096 8192; do
+        ssh amd-halo "cd ~/vllm-strix && VLLM_STRIX_USB4_MIN_PART=$mp GLOO_SOCKET_IFNAME=enp191s0 timeout 300 $VPY tests/test_usb4_pair.py 1 192.168.68.68" > "$OUT/pair$mp-r1.txt" 2>&1 &
+        VLLM_STRIX_USB4_MIN_PART=$mp GLOO_SOCKET_IFNAME=enp191s0 timeout 300 $VPY tests/test_usb4_pair.py 0 192.168.68.68 > "$OUT/pair$mp-r0.txt" 2>&1
+        wait; log "min_part $mp: $(grep -E 'eager +(8192|14336|65536|16777216) B|graph:|ALL' "$OUT/pair$mp-r0.txt" | tr -s ' ' | tr '\n' ' ')"
+      done
+      ping_streams || { log "stream ping failed after pairsweep"; exit 1; }
+      ;;
     tunemoe)
       timeout 3000 $VPY tests/tune_moe.py 128 4096 768 8 > "$OUT/tunemoe.txt" 2>&1; log "tunemoe rc=$? $(tail -1 "$OUT/tunemoe.txt")"
       ;;
@@ -77,7 +132,7 @@ for st in $STAGES; do
       ;;
     vllm)
       M=${MODEL:-/home/caf/vllm-strix/tests/models/qwen235b_awq_cfg}
-      ARGS="--load-format dummy --max-model-len 8192 --max-num-seqs 4 --kv-cache-memory-bytes 8589934592 --trust-remote-code"
+      ARGS="--load-format dummy --max-model-len 8192 --max-num-seqs 4 --kv-cache-memory-bytes 8589934592 --trust-remote-code ${EXTRA_ARGS:-}"
       for variant in ${VARIANTS:-stock strix}; do
         q=1; [ $variant = stock ] && q=0
         log "vllm $variant: starting pair"

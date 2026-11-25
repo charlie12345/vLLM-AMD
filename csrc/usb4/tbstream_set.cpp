@@ -2,6 +2,8 @@
 #include "tbstream_set.hpp"
 
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
 #include <poll.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -13,6 +15,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 namespace strix_usb4 {
 namespace {
@@ -95,9 +98,10 @@ struct TbStreamSet::Part {
 TbStreamSet::TbStreamSet(std::vector<std::string> paths, int rank, int open_timeout_ms)
     : paths_(std::move(paths)), rank_(rank) {
   if (paths_.empty()) throw std::invalid_argument("strix_usb4: no tbstream devices given");
-  min_part = static_cast<std::size_t>(env_int("VLLM_STRIX_USB4_MIN_PART", 2048));
+  min_part = static_cast<std::size_t>(env_int("VLLM_STRIX_USB4_MIN_PART", 8192));  // measured: 8 KiB parts give the lowest small-message latency
   spin_us = env_int("VLLM_STRIX_USB4_SPIN_US", 2000);
   crc = env_int("VLLM_STRIX_USB4_CRC", 0) != 0;
+  thread_min = static_cast<std::size_t>(env_int("VLLM_STRIX_USB4_THREAD_MIN", 262144));
   const auto deadline = Clock::now() + std::chrono::milliseconds(open_timeout_ms);
   for (const auto& path : paths_) {
     int fd = -1;
@@ -119,9 +123,10 @@ TbStreamSet::TbStreamSet(std::vector<std::string> paths, int rank, int open_time
 }
 
 TbStreamSet::TbStreamSet(std::vector<int> fds, int rank) : fds_(std::move(fds)), rank_(rank) {
-  min_part = static_cast<std::size_t>(env_int("VLLM_STRIX_USB4_MIN_PART", 2048));
+  min_part = static_cast<std::size_t>(env_int("VLLM_STRIX_USB4_MIN_PART", 8192));  // measured: 8 KiB parts give the lowest small-message latency
   spin_us = env_int("VLLM_STRIX_USB4_SPIN_US", 2000);
   crc = env_int("VLLM_STRIX_USB4_CRC", 0) != 0;
+  thread_min = static_cast<std::size_t>(env_int("VLLM_STRIX_USB4_THREAD_MIN", 262144));
   for (std::size_t i = 0; i < fds_.size(); ++i) {
     paths_.push_back("fd" + std::to_string(fds_[i]));
     ::fcntl(fds_[i], F_SETFL, ::fcntl(fds_[i], F_GETFL) | O_NONBLOCK);
@@ -207,10 +212,10 @@ void TbStreamSet::plan(std::size_t bytes, std::uint64_t seq,
 bool TbStreamSet::exchange(const void* tx, void* rx, std::size_t bytes, std::uint64_t seq,
                            int timeout_ms) {
   if (failed()) return false;
-  std::vector<std::pair<std::size_t, std::size_t>> layout;
+  auto& layout = scratch_plan_;
   plan(bytes, seq, layout);
-  std::vector<Part> parts;
-  parts.reserve(layout.size() * 2);
+  auto& parts = scratch_parts_;
+  parts.clear();
   std::size_t off = 0;
   for (auto [stream, len] : layout) {
     Part s;
@@ -228,7 +233,35 @@ bool TbStreamSet::exchange(const void* tx, void* rx, std::size_t bytes, std::uin
     parts.push_back(r);
     off += len;
   }
-  if (!run(parts, timeout_ms)) return false;
+  // Large messages: one thread per stream, so the kernel-side copies of the four streams run on
+  // separate cores instead of one thread interleaving them (the host path was CPU-copy bound).
+  // parts holds (send, recv) pairs per stream, adjacent.
+  if (bytes >= thread_min && layout.size() > 1) {
+    const std::size_t groups = layout.size();
+    std::vector<std::string> errs(groups);
+    std::vector<std::uint64_t> polls(groups, 0);
+    std::vector<std::thread> threads;
+    threads.reserve(groups - 1);
+    for (std::size_t g = 1; g < groups; ++g)
+      threads.emplace_back([&, g] {
+        // Threads inherit the progress thread's pinning (one core); spread the copies instead.
+        cpu_set_t all;
+        CPU_ZERO(&all);
+        const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        for (long c = 0; c < ncpu && c < CPU_SETSIZE; ++c) CPU_SET(c, &all);
+        pthread_setaffinity_np(pthread_self(), sizeof(all), &all);
+        run_range(parts.data() + 2 * g, 2, timeout_ms, errs[g], polls[g]);
+      });
+    run_range(parts.data(), 2, timeout_ms, errs[0], polls[0]);
+    for (auto& th : threads) th.join();
+    for (std::size_t g = 0; g < groups; ++g) {
+      stats_.polls += polls[g];
+      if (!errs[g].empty() && error_.empty()) error_ = errs[g];
+    }
+    if (!error_.empty()) return false;
+  } else if (!run(parts, timeout_ms)) {
+    return false;
+  }
   for (const Part& p : parts) {
     if (p.sending) continue;
     if (p.hdr.magic != kPartMagic || p.hdr.seq != static_cast<std::uint32_t>(seq) || p.hdr.len != p.len) {
@@ -250,9 +283,10 @@ bool TbStreamSet::exchange(const void* tx, void* rx, std::size_t bytes, std::uin
 
 bool TbStreamSet::send(const void* tx, std::size_t bytes, std::uint64_t seq, int timeout_ms) {
   if (failed()) return false;
-  std::vector<std::pair<std::size_t, std::size_t>> layout;
+  auto& layout = scratch_plan_;
   plan(bytes, seq, layout);
-  std::vector<Part> parts;
+  auto& parts = scratch_parts_;
+  parts.clear();
   std::size_t off = 0;
   for (auto [stream, len] : layout) {
     Part s;
@@ -273,9 +307,10 @@ bool TbStreamSet::send(const void* tx, std::size_t bytes, std::uint64_t seq, int
 
 bool TbStreamSet::recv(void* rx, std::size_t bytes, std::uint64_t seq, int timeout_ms) {
   if (failed()) return false;
-  std::vector<std::pair<std::size_t, std::size_t>> layout;
+  auto& layout = scratch_plan_;
   plan(bytes, seq, layout);
-  std::vector<Part> parts;
+  auto& parts = scratch_parts_;
+  parts.clear();
   std::size_t off = 0;
   for (auto [stream, len] : layout) {
     Part r;
@@ -335,6 +370,11 @@ bool TbStreamSet::goodbye(int timeout_ms) {
 // ranks that both send first can never deadlock. Busy-polls for spin_us after the last progress
 // (the driver's interrupt wake-up after idle costs ~0.6 ms), then sleeps in poll() in 1 ms slices.
 bool TbStreamSet::run(std::vector<Part>& parts, int timeout_ms) {
+  return run_range(parts.data(), parts.size(), timeout_ms, error_, stats_.polls);
+}
+
+bool TbStreamSet::run_range(Part* parts_begin, std::size_t n_parts, int timeout_ms, std::string& err,
+                            std::uint64_t& polls) const {
   auto last_progress = Clock::now();
   const auto spin = std::chrono::microseconds(spin_us);
   const auto timeout = std::chrono::milliseconds(timeout_ms);
@@ -342,7 +382,8 @@ bool TbStreamSet::run(std::vector<Part>& parts, int timeout_ms) {
   for (;;) {
     bool all_done = true;
     bool progressed = false;
-    for (Part& p : parts) {
+    for (std::size_t pi = 0; pi < n_parts; ++pi) {
+      Part& p = parts_begin[pi];
       while (!p.finished()) {
         iovec iov[2];
         int cnt = 0;
@@ -360,12 +401,12 @@ bool TbStreamSet::run(std::vector<Part>& parts, int timeout_ms) {
           continue;
         }
         if (r == 0 && !p.sending) {
-          error_ = "peer closed the stream";
+          err = "peer closed the stream";
           return false;
         }
         if (r < 0 && errno == EINTR) continue;
         if (r < 0 && (errno == EAGAIN || errno == ENOBUFS)) break;
-        error_ = std::string(p.sending ? "write: " : "read: ") + std::strerror(r < 0 ? errno : EIO);
+        err = std::string(p.sending ? "write: " : "read: ") + std::strerror(r < 0 ? errno : EIO);
         return false;
       }
       if (!p.finished()) all_done = false;
@@ -377,17 +418,19 @@ bool TbStreamSet::run(std::vector<Part>& parts, int timeout_ms) {
       continue;
     }
     if (now - last_progress > timeout) {
-      error_ = "no progress within " + std::to_string(timeout_ms) + " ms";
+      err = "no progress within " + std::to_string(timeout_ms) + " ms";
       return false;
     }
     if (now - last_progress < spin) continue;
     pfds.clear();
-    for (const Part& p : parts)
+    for (std::size_t pi = 0; pi < n_parts; ++pi) {
+      const Part& p = parts_begin[pi];
       if (!p.finished()) pfds.push_back({p.fd, static_cast<short>(p.sending ? POLLOUT : POLLIN), 0});
-    ++stats_.polls;
+    }
+    ++polls;
     const int pr = ::poll(pfds.data(), pfds.size(), 1);
     if (pr < 0 && errno != EINTR) {
-      error_ = std::string("poll: ") + std::strerror(errno);
+      err = std::string("poll: ") + std::strerror(errno);
       return false;
     }
     // POLLERR is also what busy_poll mode always reports; the next read/write tells the truth.

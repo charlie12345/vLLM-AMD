@@ -161,7 +161,9 @@ class StrixAWQConfig(AutoAWQConfig):
         return None
 
     def get_quant_method(self, layer, prefix):
-        method = super().get_quant_method(layer, prefix)
+        from vllm_strix.quant.w8 import maybe_lm_head
+
+        method = maybe_lm_head(layer, super().get_quant_method(layer, prefix))
         if isinstance(layer, LinearBase) and type(method).__name__ == "AutoAWQLinearMethod":
             k = getattr(layer, "input_size_per_partition", None)
             if k is None or _layer_fits(k, self.group_size):
@@ -189,4 +191,6 @@ class StrixGPTQConfig(AutoGPTQConfig):
         return None
 
     def get_quant_method(self, layer, prefix):
-        return _upgrade_moe(super().get_quant_method(layer, prefix))
+        from vllm_strix.quant.w8 import maybe_lm_head
+
+        return _upgrade_moe(maybe_lm_head(layer, super().get_quant_method(layer, prefix)))

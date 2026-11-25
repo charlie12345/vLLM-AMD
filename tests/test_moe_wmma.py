@@ -91,12 +91,12 @@ def test():
         for zmode in zmodes:
             for dtype in (torch.float16, torch.bfloat16):
                 p, W13, W2 = make(fmt, E, H, I, dtype, zmode)
-                for T in (17, 300):
+                for T in (17, 300, 600):
                     x = (torch.randn(T, H, device=dev) * 0.5).to(dtype)
                     ids = torch.stack([torch.randperm(E, device=dev)[:k] for _ in range(T)]).int()
                     tw = torch.softmax(torch.randn(T, k, device=dev), -1)
                     want = ref_moe(x, tw, ids, W13, W2)
-                    for cfg in range(6):
+                    for cfg in ((-1,) if T == 600 else range(6)):  # 600 tokens: the split (full + tail) path
                         got = run(fmt, p, x, tw, ids, zmode, cfg=cfg)
                         ok &= check(f"moe_wmma cfg{cfg} fmt{fmt} z{zmode} {dtype} T{T}", got, want, 2e-2)
     return ok
@@ -119,7 +119,7 @@ def bench():
             flops = 2 * T * k * 3 * H * I
             it = 5
             line = f"  fmt{fmt} T{T:5d}:"
-            for cfg in range(6):
+            for cfg in (-1, 0, 1, 3, 5):
                 for _ in range(2):
                     run(fmt, p, x, tw, ids, cfg=cfg)
                 torch.cuda.synchronize()
@@ -128,7 +128,7 @@ def bench():
                     run(fmt, p, x, tw, ids, cfg=cfg)
                 torch.cuda.synchronize()
                 us = (time.perf_counter() - a) / it * 1e6
-                line += f" c{cfg} {us / 1e3:6.2f}ms/{flops / us / 1e6:4.1f}TF"
+                line += f" {'auto' if cfg < 0 else 'c%d' % cfg} {us / 1e3:6.2f}ms/{flops / us / 1e6:4.1f}TF"
             if fmt == 0:  # stock: vLLM Triton WNA16 with its gfx1151 config
                 w13, s13, z13, w2, s2, z2 = p
                 cfg = try_get_optimal_moe_config(w13.shape, w2.shape, k, "int4_w4a16", T, block_shape=[0, G])

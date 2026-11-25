@@ -168,6 +168,13 @@ void bind(py::module_& m) {
       },
       "Grouped MoE GEMM (WMMA, in-register dequant) for prefill.");
   m.def("moe_wmma_bm", &moe_wmma_bm);
+  m.def("moe_align_split", [](std::uintptr_t ids, int nv, int E, std::uintptr_t emap, std::uintptr_t s_full,
+                              std::uintptr_t e_full, std::uintptr_t ntp_full, std::uintptr_t s_tail, std::uintptr_t e_tail,
+                              std::uintptr_t ntp_tail, int cap_tail_rows, int cap_full_rows, std::uintptr_t stream) {
+    moe_align_split(P<const std::int32_t>(ids), nv, E, P<const std::int32_t>(emap), P<std::int32_t>(s_full),
+                    P<std::int32_t>(e_full), P<std::int32_t>(ntp_full), P<std::int32_t>(s_tail), P<std::int32_t>(e_tail),
+                    P<std::int32_t>(ntp_tail), cap_tail_rows, cap_full_rows, S(stream));
+  });
   m.def("w4_tune", [](int variant, std::uintptr_t x, std::uintptr_t w, std::uintptr_t s, std::uintptr_t z, std::uintptr_t out,
                       int N, int K, int G, std::uintptr_t stream) {
     w4_tune(variant, P<const std::uint16_t>(x), P<const std::uint8_t>(w), P<const std::uint16_t>(s),

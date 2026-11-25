@@ -192,6 +192,7 @@ direct_register_custom_op("moe_fp8", _moe_fp8, fake_impl=_moe_fp8_fake, target_l
 # Grouped MoE prefill: WMMA with in-register dequant (csrc/kernels/moe_wmma.hip).
 MOE_WMMA_CFG = int(os.environ.get("VLLM_STRIX_MOE_WMMA_CFG", "-1"))
 MOE_WMMA = os.environ.get("VLLM_STRIX_MOE_WMMA", "1") != "0"
+MOE_SPLIT = os.environ.get("VLLM_STRIX_MOE_SPLIT", "0") == "1"  # neutral on uniform routes (17.10 vs 17.16 ms at 2K)
 
 
 def moe_wmma_cfg(T: int, top_k: int, num_experts: int, kgran: int) -> int:
@@ -235,30 +236,50 @@ def _moe_wmma(
     x = x.contiguous()
     bf16 = x.dtype == torch.bfloat16
     num_align = E if expert_map is None else global_num_experts
-    if cfg < 0:
-        kgran = group if bfmt == 0 else (bk if bfmt == 1 else 64)
-        if H % 64 or I % 64:
-            kgran = 32
-        cfg = moe_wmma_cfg(T, top_k, num_align, kgran)
-    bm = _C.moe_wmma_bm(cfg)
-    sorted_ids, expert_ids, ntp = moe_align_block_size(topk_ids, bm, num_align, expert_map)
-    sorted_ids = sorted_ids.to(torch.int32) if sorted_ids.dtype != torch.int32 else sorted_ids
-    expert_ids = expert_ids.to(torch.int32) if expert_ids.dtype != torch.int32 else expert_ids
-    ntp = ntp.to(torch.int32) if ntp.dtype != torch.int32 else ntp
-    em_blocks = sorted_ids.numel() // bm
+    kgran = group if bfmt == 0 else (bk if bfmt == 1 else 64)
+    if H % 64 or I % 64:
+        kgran = 32
     nv = T * top_k
     s = _stream()
+    bf16 = x.dtype == torch.bfloat16
     c1 = torch.empty((nv, N13), dtype=x.dtype, device=x.device)
-    _C.moe_wmma(x.data_ptr(), x.stride(0), sorted_ids.data_ptr(), expert_ids.data_ptr(), ntp.data_ptr(), em_blocks, nv,
-                top_k, w13.data_ptr(), s13.data_ptr(), _ptr(z13), bfmt, zmode, group, bn, bk, 0, c1.data_ptr(),
-                c1.stride(0), N13, H, bf16, cfg, s)
     inter = torch.empty((nv, I), dtype=x.dtype, device=x.device)
-    torch.ops._C.silu_and_mul(inter, c1)
     tw = (topk_weights if topk_weights.dtype == torch.float32 else topk_weights.float()).contiguous()
     c3 = torch.empty((nv, H), dtype=x.dtype, device=x.device)
-    _C.moe_wmma(inter.data_ptr(), inter.stride(0), sorted_ids.data_ptr(), expert_ids.data_ptr(), ntp.data_ptr(), em_blocks,
-                nv, 1, w2.data_ptr(), s2.data_ptr(), _ptr(z2), bfmt, zmode, group, bn, bk, tw.data_ptr(), c3.data_ptr(),
-                c3.stride(0), H, I, bf16, cfg, s)
+    ids32 = topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)
+    ids32 = ids32.contiguous()
+    use_split = cfg < 0 and MOE_WMMA_CFG < 0 and MOE_SPLIT and kgran % 64 == 0 and nv >= 96 * num_align
+    if use_split:
+        # full 128-row tiles (cfg 3) + 32-row tails (cfg 5): no expert pays for a nearly empty 128-row tile
+        emap = None if expert_map is None else (expert_map if expert_map.dtype == torch.int32 else expert_map.to(torch.int32))
+        cap_tail = E * 64 + nv + 32
+        cap_full = nv + E * 128
+        s_full = torch.empty(cap_full, dtype=torch.int32, device=x.device)
+        e_full = torch.empty(cap_full // 128 + 1, dtype=torch.int32, device=x.device)
+        s_tail = torch.empty(cap_tail, dtype=torch.int32, device=x.device)
+        e_tail = torch.empty(cap_tail // 32 + 1, dtype=torch.int32, device=x.device)
+        ntps = torch.empty(2, dtype=torch.int32, device=x.device)
+        _C.moe_align_split(ids32.data_ptr(), nv, E, _ptr(emap), s_full.data_ptr(), e_full.data_ptr(), ntps.data_ptr(),
+                           s_tail.data_ptr(), e_tail.data_ptr(), ntps.data_ptr() + 4, cap_tail, cap_full, s)
+        plans = ((s_full, e_full, ntps.data_ptr(), cap_full // 128, 3), (s_tail, e_tail, ntps.data_ptr() + 4, cap_tail // 32, 5))
+    else:
+        if cfg < 0:
+            cfg = moe_wmma_cfg(T, top_k, num_align, kgran)
+        bm = _C.moe_wmma_bm(cfg)
+        sorted_ids, expert_ids, ntp = moe_align_block_size(topk_ids, bm, num_align, expert_map)
+        sorted_ids = sorted_ids.to(torch.int32) if sorted_ids.dtype != torch.int32 else sorted_ids
+        expert_ids = expert_ids.to(torch.int32) if expert_ids.dtype != torch.int32 else expert_ids
+        ntp = ntp.to(torch.int32) if ntp.dtype != torch.int32 else ntp
+        plans = ((sorted_ids, expert_ids, ntp.data_ptr(), sorted_ids.numel() // bm, cfg),)
+    for sid, eid, ntp_ptr, blocks, c in plans:
+        _C.moe_wmma(x.data_ptr(), x.stride(0), sid.data_ptr(), eid.data_ptr(), ntp_ptr, blocks, nv, top_k,
+                    w13.data_ptr(), s13.data_ptr(), _ptr(z13), bfmt, zmode, group, bn, bk, 0, c1.data_ptr(),
+                    c1.stride(0), N13, H, bf16, c, s)
+    torch.ops._C.silu_and_mul(inter, c1)
+    for sid, eid, ntp_ptr, blocks, c in plans:
+        _C.moe_wmma(inter.data_ptr(), inter.stride(0), sid.data_ptr(), eid.data_ptr(), ntp_ptr, blocks, nv, 1,
+                    w2.data_ptr(), s2.data_ptr(), _ptr(z2), bfmt, zmode, group, bn, bk, tw.data_ptr(), c3.data_ptr(),
+                    c3.stride(0), H, I, bf16, c, s)
     return c3.view(T, top_k, H).sum(dim=1, dtype=torch.float32).to(x.dtype)
 
 

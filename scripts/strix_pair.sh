@@ -22,6 +22,7 @@ envs() {  # $1 = this node's IP
 --setenv=VLLM_STRIX_QUANT=${VLLM_STRIX_QUANT:-1} --setenv=VLLM_STRIX_USB4=${VLLM_STRIX_USB4:-1} \
 --setenv=VLLM_STRIX_PLATFORM=${VLLM_STRIX_PLATFORM:-1} \
 --setenv=VLLM_TUNED_CONFIG_FOLDER=/home/caf/vllm-strix/vllm_strix/configs \
+--setenv=VLLM_STRIX_LMHEAD_W8=${VLLM_STRIX_LMHEAD_W8:-0} \
 --setenv=VLLM_STRIX_USB4_PROGRESS_CPU=${VLLM_STRIX_USB4_PROGRESS_CPU:-15}"
 }
 

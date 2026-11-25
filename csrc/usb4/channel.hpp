@@ -37,6 +37,7 @@ struct DevState {             // device memory, advanced only by kernels (graph-
   std::uint64_t seq;
   std::uint32_t blocks_done;
   std::uint32_t error;
+  std::uint64_t gate;         // last op block 0 saw complete; other blocks wait on this (L2), not host memory
 };
 
 std::size_t dtype_size(int dtype);
@@ -80,6 +81,7 @@ class Channel {
   int idle_spin_us_ = 20000;
   int progress_cpu_ = -1;
   unsigned max_blocks_ = 80;
+  bool fused_small_ = true;
   std::uint64_t wall_khz_ = 100000;
 
   HostCtl* ctl_ = nullptr;
