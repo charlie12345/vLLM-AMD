@@ -211,9 +211,10 @@ class StrixFp8Config(Fp8Config):
 
 
 # ------------------------------------------------------------------------------------------
-# Opt-in INT8 output head (VLLM_STRIX_LMHEAD_W8=1). The head is a pure weight stream at decode
-# (Qwen3-235B: 622 MB per TP rank at ~254 GB/s = 2.45 ms/token); per-row INT8 halves the bytes.
-# Approximate quantisation: check logits / greedy agreement on the real checkpoint before use.
+# INT8 output head (VLLM_STRIX_LMHEAD_W8, default on; =0 keeps the 16-bit head). The head is a pure
+# weight stream at decode (Qwen3-235B: 622 MB per TP rank at ~254 GB/s = 2.45 ms/token); per-row
+# symmetric INT8 halves the bytes (+2.4% decode measured). Approximate: logits change slightly, so
+# check greedy agreement on a real checkpoint and set VLLM_STRIX_LMHEAD_W8=0 for exact logits.
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod  # noqa: E402
 
 
@@ -235,10 +236,10 @@ class StrixInt8LMHeadMethod(UnquantizedEmbeddingMethod):
 
 
 def maybe_lm_head(layer, method):
-    """Swap the output head's method for the INT8 one when VLLM_STRIX_LMHEAD_W8=1 (untied heads only)."""
+    """Swap the output head's method for the INT8 one unless VLLM_STRIX_LMHEAD_W8=0 (untied heads only)."""
     from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
-    if os.environ.get("VLLM_STRIX_LMHEAD_W8", "0") != "1" or not isinstance(layer, ParallelLMHead):
+    if os.environ.get("VLLM_STRIX_LMHEAD_W8", "1") != "1" or not isinstance(layer, ParallelLMHead):
         return method
     if method is None or type(method) is UnquantizedEmbeddingMethod:
         return StrixInt8LMHeadMethod()
