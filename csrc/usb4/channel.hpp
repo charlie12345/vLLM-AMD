@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <hip/hip_runtime.h>
+
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "tbstream_set.hpp"
+
+namespace strix_usb4 {
+
+enum DType : int { kBF16 = 0, kF16 = 1, kF32 = 2 };
+enum OpKind : std::uint32_t { kExchange = 1, kSend = 2, kRecv = 3 };
+
+// Coherent host page shared by the GPU kernels and the progress thread. Each word the two
+// sides write sits on its own cache line.
+struct alignas(64) HostCtl {
+  std::uint64_t tx_seq;        // GPU -> CPU: last published op
+  std::uint64_t pad0[7];
+  std::uint64_t rx_seq;        // CPU -> GPU: last finished op
+  std::uint64_t pad1[7];
+  std::uint64_t desc_bytes;    // GPU -> CPU: op payload size
+  std::uint64_t desc_kind;     // GPU -> CPU: OpKind
+  std::uint64_t pad2[6];
+  std::uint64_t abort;         // CPU -> GPU: transport failed, release every waiter
+  std::uint64_t pad3[7];
+  std::uint64_t gpu_timeout;   // GPU -> CPU: a finish kernel gave up waiting
+  std::uint64_t pad4[7];
+};
+
+struct DevState {             // device memory, advanced only by kernels (graph-replay safe)
+  std::uint64_t seq;
+  std::uint32_t blocks_done;
+  std::uint32_t error;
+};
+
+std::size_t dtype_size(int dtype);
+
+class Channel {
+ public:
+  Channel(std::vector<std::string> paths, int rank, std::size_t capacity, int open_timeout_ms);
+  Channel(std::vector<int> fds, int rank, std::size_t capacity);  // test form (socketpairs)
+  ~Channel();
+
+  // After both ranks opened (control-plane barrier): pair the streams, start the progress thread.
+  std::string pair(std::uint64_t nonce, int timeout_ms);
+
+  // All launches go on `s` and are capturable.
+  void all_reduce(void* out, const void* in, std::size_t numel, int dtype, hipStream_t s);
+  void swap(void* dst, const void* src, std::size_t bytes, hipStream_t s);
+  void send(const void* src, std::size_t bytes, hipStream_t s);
+  void recv(void* dst, std::size_t bytes, hipStream_t s);
+
+  bool quiesce(int timeout_ms);
+  bool goodbye(int timeout_ms);  // stops the progress thread, then the stream goodbye barrier
+  void close();
+  std::string error() const;
+  void check_healthy() const;
+  std::string stats() const;
+  int rank() const { return rank_; }
+
+ private:
+  void init_buffers();
+  void start_progress();
+  void stop_progress();
+  void progress_loop();
+  void fail(const std::string& why);
+  void launch_post(const void* src, std::size_t bytes, std::uint32_t kind, hipStream_t s);
+  std::uint64_t timeout_ticks() const;
+
+  TbStreamSet streams_;
+  int rank_;
+  std::size_t capacity_;
+  int timeout_ms_ = 600000;
+  int idle_spin_us_ = 20000;
+  int progress_cpu_ = -1;
+  unsigned max_blocks_ = 80;
+  std::uint64_t wall_khz_ = 100000;
+
+  HostCtl* ctl_ = nullptr;
+  HostCtl* ctl_dev_ = nullptr;
+  std::uint8_t* tx_ = nullptr;
+  std::uint8_t* rx_ = nullptr;
+  std::uint8_t* tx_dev_ = nullptr;
+  std::uint8_t* rx_dev_ = nullptr;
+  DevState* st_ = nullptr;
+
+  std::thread progress_;
+  std::atomic<bool> stop_{false};
+  mutable std::mutex err_mu_;
+  std::string error_;
+};
+
+}  // namespace strix_usb4

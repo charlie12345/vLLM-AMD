@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Start or stop a vLLM tensor-parallel pair over USB4: rank 0 on caf-desktop2 (API server),
+# rank 1 headless on amd-halo. Both run as transient user units so they stop with SIGTERM,
+# which lets vLLM tear down its process groups and the USB4 channel close with its goodbye.
+#
+#   strix_pair.sh up <model> [extra vllm args...]
+#   strix_pair.sh down
+set -euo pipefail
+
+VPY=/home/caf/vllm-usb4/venv/bin/python
+ROCM=/home/caf/rocm10.2/lib/python3.12/site-packages/_rocm_sdk_devel
+MASTER=${MASTER:-192.168.68.68}
+PORT=${PORT:-8000}
+LOGDIR=${LOGDIR:-/home/caf/vllm-strix/bench/logs}
+TAG=${TAG:-run}
+
+envs() {  # $1 = this node's IP
+  echo "--setenv=ROCM_PATH=$ROCM --setenv=HIP_PATH=$ROCM --setenv=PATH=$ROCM/bin:$ROCM/lib/llvm/bin:/usr/local/bin:/usr/bin:/bin \
+--setenv=PYTORCH_ROCM_ARCH=gfx1151 --setenv=HIP_DEVICE_LIB_PATH=$ROCM/lib/llvm/amdgcn/bitcode \
+--setenv=VLLM_ROCM_USE_AITER=${VLLM_ROCM_USE_AITER:-0} --setenv=VLLM_NO_USAGE_STATS=1 \
+--setenv=GLOO_SOCKET_IFNAME=enp191s0 --setenv=VLLM_HOST_IP=$1 \
+--setenv=VLLM_STRIX_QUANT=${VLLM_STRIX_QUANT:-1} --setenv=VLLM_STRIX_USB4=${VLLM_STRIX_USB4:-1} \
+--setenv=VLLM_STRIX_PLATFORM=${VLLM_STRIX_PLATFORM:-1} \
+--setenv=VLLM_STRIX_USB4_PROGRESS_CPU=${VLLM_STRIX_USB4_PROGRESS_CPU:-15}"
+}
+
+case "${1:-}" in
+  up)
+    model=$2; shift 2
+    mkdir -p "$LOGDIR"; ssh amd-halo "mkdir -p $LOGDIR"
+    common="serve $model --distributed-executor-backend mp --nnodes 2 --master-addr $MASTER --master-port 29500 \
+--tensor-parallel-size 2 $*"
+    ssh amd-halo "systemd-run --user --unit=vllm-strix-r1 --collect -p KillMode=mixed -p TimeoutStopSec=90 \
+$(envs 192.168.68.67) -p StandardOutput=file:$LOGDIR/$TAG-r1.log -p StandardError=file:$LOGDIR/$TAG-r1.log \
+$VPY -m vllm.entrypoints.cli.main $common --node-rank 1 --headless"
+    eval systemd-run --user --unit=vllm-strix-r0 --collect -p KillMode=mixed -p TimeoutStopSec=90 \
+      $(envs "$MASTER") -p StandardOutput=file:$LOGDIR/$TAG-r0.log -p StandardError=file:$LOGDIR/$TAG-r0.log \
+      $VPY -m vllm.entrypoints.cli.main $common --node-rank 0 --host 127.0.0.1 --port $PORT
+    ;;
+  down)
+    # Rank 0 first: its shutdown tells the headless rank to stop; then make sure rank 1 is gone.
+    systemctl --user stop vllm-strix-r0 2>/dev/null || true
+    for i in $(seq 60); do ssh amd-halo 'systemctl --user is-active -q vllm-strix-r1' || break; sleep 1; done
+    ssh amd-halo 'systemctl --user stop vllm-strix-r1 2>/dev/null || true'
+    ;;
+  *) echo "usage: $0 up <model> [vllm args] | down" >&2; exit 2 ;;
+esac

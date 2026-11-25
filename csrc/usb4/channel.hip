@@ -1,0 +1,408 @@
+// SPDX-License-Identifier: Apache-2.0
+// GPU <-> USB4 channel for a two-rank tensor-parallel pair, safe to record into HIP graphs.
+//
+// Every collective is two kernels on the caller's stream plus work on a persistent CPU
+// progress thread:
+//
+//   post kernel     copies the local operand into a pinned TX buffer, takes the next sequence
+//                   number from a device-resident counter, writes the op descriptor and
+//                   publishes tx_seq (system-scope release) in a coherent host page.
+//   progress thread spins on tx_seq, moves the bytes over the tbstreams (TbStreamSet) and
+//                   publishes rx_seq.
+//   finish kernel   spins until rx_seq reaches its sequence number, then combines the peer's
+//                   bytes from the pinned RX buffer (sum, copy or gather) into the output.
+//
+// Nothing a replayed graph needs is baked in at capture time: the sequence number lives in
+// device memory and advances on every replay, and the progress thread is driven only by what
+// the kernels publish. One TX and one RX buffer suffice: ops on the pair are serialised on one
+// stream, the progress thread starts op n+1 only after the GPU published it (so after the
+// finish kernel of op n consumed RX), and write() copies TX out before it returns.
+#include "channel.hpp"
+
+#include <hip/hip_runtime.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <thread>
+
+namespace strix_usb4 {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+void check(hipError_t e, const char* what) {
+  if (e != hipSuccess) throw std::runtime_error(std::string("strix_usb4: ") + what + ": " + hipGetErrorString(e));
+}
+
+int env_int(const char* name, int fallback) {
+  const char* v = std::getenv(name);
+  return (v && *v) ? std::atoi(v) : fallback;
+}
+
+__device__ inline void store_release_sys(volatile std::uint64_t* p, std::uint64_t v) {
+  __hip_atomic_store(const_cast<std::uint64_t*>(p), v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+__device__ inline std::uint64_t load_acquire_sys(volatile std::uint64_t* p) {
+  return __hip_atomic_load(const_cast<std::uint64_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+// Copy `bytes` (multiple of 16 when aligned, any size otherwise) then publish the op.
+__global__ void post_kernel(const std::uint8_t* __restrict__ src, std::uint64_t bytes,
+                            std::uint8_t* __restrict__ tx, HostCtl* ctl, DevState* st,
+                            std::uint32_t kind) {
+  const std::uint64_t tid = blockIdx.x * static_cast<std::uint64_t>(blockDim.x) + threadIdx.x;
+  const std::uint64_t stride = static_cast<std::uint64_t>(gridDim.x) * blockDim.x;
+  if (src) {
+    const std::uint64_t vec = bytes / 16;
+    const uint4* s4 = reinterpret_cast<const uint4*>(src);
+    uint4* d4 = reinterpret_cast<uint4*>(tx);
+    for (std::uint64_t i = tid; i < vec; i += stride) d4[i] = s4[i];
+    for (std::uint64_t i = vec * 16 + tid; i < bytes; i += stride) tx[i] = src[i];
+  }
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x != 0) return;
+  const std::uint32_t done = atomicAdd(&st->blocks_done, 1u) + 1u;
+  if (done != gridDim.x) return;
+  // Last block: every block's copy is visible system-wide. Publish.
+  st->blocks_done = 0;
+  const std::uint64_t seq = st->seq + 1;
+  st->seq = seq;
+  ctl->desc_bytes = bytes;
+  ctl->desc_kind = kind;
+  __threadfence_system();
+  store_release_sys(&ctl->tx_seq, seq);
+}
+
+// Block until the progress thread finished op st->seq (or failed). Returns false on failure.
+__device__ inline bool wait_rx(HostCtl* ctl, DevState* st, std::uint64_t timeout_ticks) {
+  __shared__ int ok;
+  if (threadIdx.x == 0) {
+    const std::uint64_t seq = st->seq;
+    const std::uint64_t t0 = wall_clock64();
+    int good = 1;
+    while (load_acquire_sys(&ctl->rx_seq) < seq) {
+      if (load_acquire_sys(&ctl->abort) != 0) { good = 0; break; }
+      if (wall_clock64() - t0 > timeout_ticks) {
+        st->error = 1;
+        store_release_sys(&ctl->gpu_timeout, 1);
+        good = 0;
+        break;
+      }
+      __builtin_amdgcn_s_sleep(2);
+    }
+    ok = good;
+  }
+  __syncthreads();
+  return ok != 0;
+}
+
+// 16-bit element types on raw bits (no dependence on the HIP bf16/half headers).
+struct BF16 {
+  using bits = std::uint16_t;
+  __device__ static inline float load(bits v) { return __uint_as_float(static_cast<std::uint32_t>(v) << 16); }
+  __device__ static inline bits store(float f) {
+    std::uint32_t u = __float_as_uint(f);
+    if ((u & 0x7F800000u) == 0x7F800000u) return static_cast<bits>((u >> 16) | ((u & 0xFFFFu) ? 0x40u : 0u));
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<bits>(u >> 16);
+  }
+};
+struct F16 {
+  using bits = std::uint16_t;
+  __device__ static inline float load(bits v) { return static_cast<float>(__builtin_bit_cast(_Float16, v)); }
+  __device__ static inline bits store(float f) { return __builtin_bit_cast(bits, static_cast<_Float16>(f)); }
+};
+struct F32 {
+  using bits = float;
+  __device__ static inline float load(bits v) { return v; }
+  __device__ static inline bits store(float f) { return f; }
+};
+
+// out[i] = a[i] + rx[i], computed in f32 and rounded once. Both ranks compute the same sum
+// (addition is commutative), so the two halves of the pair stay bit-identical.
+template <typename E>
+__global__ void finish_sum_kernel(typename E::bits* __restrict__ out, const typename E::bits* __restrict__ a,
+                                  const typename E::bits* __restrict__ rx, std::uint64_t n, HostCtl* ctl,
+                                  DevState* st, std::uint64_t timeout_ticks) {
+  if (!wait_rx(ctl, st, timeout_ticks)) return;
+  const std::uint64_t tid = blockIdx.x * static_cast<std::uint64_t>(blockDim.x) + threadIdx.x;
+  const std::uint64_t stride = static_cast<std::uint64_t>(gridDim.x) * blockDim.x;
+  for (std::uint64_t i = tid; i < n; i += stride) out[i] = E::store(E::load(a[i]) + E::load(rx[i]));
+}
+
+// dst[i] = rx[i] (recv, gather peer half). Byte copy, vectorised.
+__global__ void finish_copy_kernel(std::uint8_t* __restrict__ dst, const std::uint8_t* __restrict__ rx,
+                                   std::uint64_t bytes, HostCtl* ctl, DevState* st,
+                                   std::uint64_t timeout_ticks) {
+  if (!wait_rx(ctl, st, timeout_ticks)) return;
+  if (!dst) return;
+  const std::uint64_t tid = blockIdx.x * static_cast<std::uint64_t>(blockDim.x) + threadIdx.x;
+  const std::uint64_t stride = static_cast<std::uint64_t>(gridDim.x) * blockDim.x;
+  const std::uint64_t vec = bytes / 16;
+  if ((reinterpret_cast<std::uintptr_t>(dst) | reinterpret_cast<std::uintptr_t>(rx)) % 16 == 0) {
+    const uint4* s4 = reinterpret_cast<const uint4*>(rx);
+    uint4* d4 = reinterpret_cast<uint4*>(dst);
+    for (std::uint64_t i = tid; i < vec; i += stride) d4[i] = s4[i];
+    for (std::uint64_t i = vec * 16 + tid; i < bytes; i += stride) dst[i] = rx[i];
+  } else {
+    for (std::uint64_t i = tid; i < bytes; i += stride) dst[i] = rx[i];
+  }
+}
+
+unsigned grid_for(std::uint64_t work, unsigned per_block, unsigned max_blocks) {
+  std::uint64_t g = (work + per_block - 1) / per_block;
+  if (g < 1) g = 1;
+  if (g > max_blocks) g = max_blocks;
+  return static_cast<unsigned>(g);
+}
+
+}  // namespace
+
+Channel::Channel(std::vector<std::string> paths, int rank, std::size_t capacity, int open_timeout_ms)
+    : streams_(std::move(paths), rank, open_timeout_ms), rank_(rank), capacity_(capacity) {
+  init_buffers();
+}
+
+Channel::Channel(std::vector<int> fds, int rank, std::size_t capacity)
+    : streams_(std::move(fds), rank), rank_(rank), capacity_(capacity) {
+  init_buffers();
+}
+
+void Channel::init_buffers() {
+  timeout_ms_ = env_int("VLLM_STRIX_USB4_TIMEOUT_MS", 600000);
+  idle_spin_us_ = env_int("VLLM_STRIX_USB4_IDLE_SPIN_US", 20000);
+  progress_cpu_ = env_int("VLLM_STRIX_USB4_PROGRESS_CPU", -1);
+  max_blocks_ = static_cast<unsigned>(env_int("VLLM_STRIX_USB4_MAX_BLOCKS", 80));
+  const unsigned coherent = hipHostMallocMapped | hipHostMallocCoherent;
+  check(hipHostMalloc(reinterpret_cast<void**>(&ctl_), sizeof(HostCtl), coherent), "hipHostMalloc ctl");
+  std::memset(ctl_, 0, sizeof(HostCtl));
+  check(hipHostMalloc(reinterpret_cast<void**>(&tx_), capacity_, coherent), "hipHostMalloc tx");
+  check(hipHostMalloc(reinterpret_cast<void**>(&rx_), capacity_, coherent), "hipHostMalloc rx");
+  check(hipHostGetDevicePointer(reinterpret_cast<void**>(&ctl_dev_), ctl_, 0), "device ptr ctl");
+  check(hipHostGetDevicePointer(reinterpret_cast<void**>(&tx_dev_), tx_, 0), "device ptr tx");
+  check(hipHostGetDevicePointer(reinterpret_cast<void**>(&rx_dev_), rx_, 0), "device ptr rx");
+  check(hipMalloc(reinterpret_cast<void**>(&st_), sizeof(DevState)), "hipMalloc state");
+  check(hipMemset(st_, 0, sizeof(DevState)), "hipMemset state");
+  int dev = 0, khz = 0;
+  check(hipGetDevice(&dev), "hipGetDevice");
+  check(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev), "wall clock rate");
+  wall_khz_ = khz > 0 ? static_cast<std::uint64_t>(khz) : 100000ull;
+  check(hipDeviceSynchronize(), "sync");
+}
+
+Channel::~Channel() {
+  stop_progress();
+  // The descriptors are closed by streams_' destructor. If the pair failed we never reach a
+  // clean goodbye; the caller is expected to keep the process (and so the fds) alive until the
+  // peer has also stopped, see vllm_strix.communicator.
+  if (st_) (void)hipFree(st_);
+  if (rx_) (void)hipHostFree(rx_);
+  if (tx_) (void)hipHostFree(tx_);
+  if (ctl_) (void)hipHostFree(ctl_);
+}
+
+std::string Channel::pair(std::uint64_t nonce, int timeout_ms) {
+  std::string desc = streams_.pair(nonce, timeout_ms);
+  start_progress();
+  return desc;
+}
+
+void Channel::start_progress() {
+  if (progress_.joinable()) return;
+  stop_.store(false);
+  progress_ = std::thread([this] { progress_loop(); });
+}
+
+void Channel::stop_progress() {
+  stop_.store(true);
+  if (progress_.joinable()) progress_.join();
+}
+
+void Channel::progress_loop() {
+  if (progress_cpu_ >= 0) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(progress_cpu_, &set);
+    pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+  }
+  std::uint64_t done = 0;
+  auto last_work = Clock::now();
+  while (!stop_.load(std::memory_order_relaxed)) {
+    const std::uint64_t seq = __atomic_load_n(&ctl_->tx_seq, __ATOMIC_ACQUIRE);
+    if (seq == done) {
+      if (Clock::now() - last_work > std::chrono::microseconds(idle_spin_us_))
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+      else
+        __builtin_ia32_pause();
+      continue;
+    }
+    if (seq != done + 1) {
+      fail("sequence jumped from " + std::to_string(done) + " to " + std::to_string(seq) +
+           " (ops posted from two streams?)");
+      return;
+    }
+    const std::uint64_t bytes = ctl_->desc_bytes;
+    const std::uint64_t kind = ctl_->desc_kind;
+    bool ok = false;
+    switch (kind) {
+      case kExchange: ok = streams_.exchange(tx_, rx_, bytes, seq, timeout_ms_); break;
+      case kSend: ok = streams_.send(tx_, bytes, seq, timeout_ms_); break;
+      case kRecv: ok = streams_.recv(rx_, bytes, seq, timeout_ms_); break;
+      default: ok = false;
+    }
+    if (!ok) {
+      fail(streams_.failed() ? streams_.error() : "unknown op kind " + std::to_string(kind));
+      return;
+    }
+    done = seq;
+    __atomic_store_n(&ctl_->rx_seq, seq, __ATOMIC_RELEASE);
+    last_work = Clock::now();
+  }
+}
+
+void Channel::fail(const std::string& why) {
+  {
+    std::lock_guard<std::mutex> lk(err_mu_);
+    error_ = why;
+  }
+  __atomic_store_n(&ctl_->abort, 1, __ATOMIC_RELEASE);
+}
+
+std::string Channel::error() const {
+  std::lock_guard<std::mutex> lk(err_mu_);
+  if (!error_.empty()) return error_;
+  if (__atomic_load_n(&ctl_->gpu_timeout, __ATOMIC_ACQUIRE)) return "GPU wait timed out";
+  return {};
+}
+
+void Channel::check_healthy() const {
+  if (__atomic_load_n(&ctl_->abort, __ATOMIC_ACQUIRE) || __atomic_load_n(&ctl_->gpu_timeout, __ATOMIC_ACQUIRE))
+    throw std::runtime_error("strix_usb4: channel failed: " + error());
+}
+
+std::uint64_t Channel::timeout_ticks() const {
+  return static_cast<std::uint64_t>(timeout_ms_ + 30000) * wall_khz_;  // wall_clock64 ticks
+}
+
+void Channel::launch_post(const void* src, std::size_t bytes, std::uint32_t kind, hipStream_t s) {
+  const unsigned grid = src ? grid_for(bytes, 256 * 16 * 4, max_blocks_) : 1;
+  hipLaunchKernelGGL(post_kernel, dim3(grid), dim3(256), 0, s, static_cast<const std::uint8_t*>(src),
+                     static_cast<std::uint64_t>(bytes), tx_dev_, ctl_dev_, st_, kind);
+  check(hipGetLastError(), "post_kernel");
+}
+
+void Channel::all_reduce(void* out, const void* in, std::size_t numel, int dtype, hipStream_t s) {
+  check_healthy();
+  const std::size_t esize = dtype_size(dtype);
+  const std::size_t per_chunk = capacity_ / esize;
+  for (std::size_t off = 0; off < numel; off += per_chunk) {
+    const std::size_t n = std::min(per_chunk, numel - off);
+    const auto* a = static_cast<const std::uint8_t*>(in) + off * esize;
+    auto* o = static_cast<std::uint8_t*>(out) + off * esize;
+    launch_post(a, n * esize, kExchange, s);
+    const unsigned grid = grid_for(n, 256 * 8, max_blocks_);
+    switch (dtype) {
+      case kBF16:
+        hipLaunchKernelGGL(finish_sum_kernel<BF16>, dim3(grid), dim3(256), 0, s, reinterpret_cast<std::uint16_t*>(o),
+                           reinterpret_cast<const std::uint16_t*>(a), reinterpret_cast<const std::uint16_t*>(rx_dev_),
+                           static_cast<std::uint64_t>(n), ctl_dev_, st_, timeout_ticks());
+        break;
+      case kF16:
+        hipLaunchKernelGGL(finish_sum_kernel<F16>, dim3(grid), dim3(256), 0, s, reinterpret_cast<std::uint16_t*>(o),
+                           reinterpret_cast<const std::uint16_t*>(a), reinterpret_cast<const std::uint16_t*>(rx_dev_),
+                           static_cast<std::uint64_t>(n), ctl_dev_, st_, timeout_ticks());
+        break;
+      case kF32:
+        hipLaunchKernelGGL(finish_sum_kernel<F32>, dim3(grid), dim3(256), 0, s, reinterpret_cast<float*>(o),
+                           reinterpret_cast<const float*>(a), reinterpret_cast<const float*>(rx_dev_),
+                           static_cast<std::uint64_t>(n), ctl_dev_, st_, timeout_ticks());
+        break;
+      default:
+        throw std::invalid_argument("strix_usb4: all_reduce dtype must be bf16, f16 or f32");
+    }
+    check(hipGetLastError(), "finish_sum_kernel");
+  }
+}
+
+// Symmetric swap: send `bytes` from src, receive the peer's `bytes` into dst.
+void Channel::swap(void* dst, const void* src, std::size_t bytes, hipStream_t s) {
+  check_healthy();
+  for (std::size_t off = 0; off < bytes; off += capacity_) {
+    const std::size_t n = std::min(capacity_, bytes - off);
+    launch_post(static_cast<const std::uint8_t*>(src) + off, n, kExchange, s);
+    hipLaunchKernelGGL(finish_copy_kernel, dim3(grid_for(n, 256 * 16 * 4, max_blocks_)), dim3(256), 0, s,
+                       static_cast<std::uint8_t*>(dst) + off, rx_dev_, static_cast<std::uint64_t>(n), ctl_dev_,
+                       st_, timeout_ticks());
+    check(hipGetLastError(), "finish_copy_kernel");
+  }
+}
+
+void Channel::send(const void* src, std::size_t bytes, hipStream_t s) {
+  check_healthy();
+  for (std::size_t off = 0; off < bytes; off += capacity_) {
+    const std::size_t n = std::min(capacity_, bytes - off);
+    launch_post(static_cast<const std::uint8_t*>(src) + off, n, kSend, s);
+    // Wait for completion too, so TX is not overwritten by the next op before write() copied it.
+    hipLaunchKernelGGL(finish_copy_kernel, dim3(1), dim3(64), 0, s, nullptr, rx_dev_, 0ull, ctl_dev_, st_,
+                       timeout_ticks());
+    check(hipGetLastError(), "finish_copy_kernel");
+  }
+}
+
+void Channel::recv(void* dst, std::size_t bytes, hipStream_t s) {
+  check_healthy();
+  for (std::size_t off = 0; off < bytes; off += capacity_) {
+    const std::size_t n = std::min(capacity_, bytes - off);
+    launch_post(nullptr, n, kRecv, s);
+    hipLaunchKernelGGL(finish_copy_kernel, dim3(grid_for(n, 256 * 16 * 4, max_blocks_)), dim3(256), 0, s,
+                       static_cast<std::uint8_t*>(dst) + off, rx_dev_, static_cast<std::uint64_t>(n), ctl_dev_,
+                       st_, timeout_ticks());
+    check(hipGetLastError(), "finish_copy_kernel");
+  }
+}
+
+// Wait until the progress thread has finished everything the GPU published.
+bool Channel::quiesce(int timeout_ms) {
+  const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+  for (;;) {
+    if (__atomic_load_n(&ctl_->abort, __ATOMIC_ACQUIRE)) return false;
+    const auto tx = __atomic_load_n(&ctl_->tx_seq, __ATOMIC_ACQUIRE);
+    const auto rx = __atomic_load_n(&ctl_->rx_seq, __ATOMIC_ACQUIRE);
+    if (tx == rx) return true;
+    if (Clock::now() > deadline) return false;
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
+  }
+}
+
+bool Channel::goodbye(int timeout_ms) {
+  stop_progress();
+  if (__atomic_load_n(&ctl_->abort, __ATOMIC_ACQUIRE)) return false;
+  return streams_.goodbye(timeout_ms);
+}
+
+void Channel::close() {
+  stop_progress();
+  streams_.close();
+}
+
+std::string Channel::stats() const {
+  const auto& s = streams_.stats();
+  return "messages=" + std::to_string(s.messages) + " out=" + std::to_string(s.bytes_out) +
+         " in=" + std::to_string(s.bytes_in) + " polls=" + std::to_string(s.polls) +
+         " streams=" + std::to_string(streams_.num_streams());
+}
+
+std::size_t dtype_size(int dtype) {
+  switch (dtype) {
+    case kBF16:
+    case kF16: return 2;
+    case kF32: return 4;
+    default: throw std::invalid_argument("strix_usb4: unsupported dtype");
+  }
+}
+
+}  // namespace strix_usb4

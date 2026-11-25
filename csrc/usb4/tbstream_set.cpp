@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "tbstream_set.hpp"
+
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <thread>
+
+namespace strix_usb4 {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+constexpr std::uint32_t kPartMagic = 0x34425355u;   // "USB4"
+constexpr std::uint32_t kHelloMagic = 0x4f4c4548u;  // "HELO"
+constexpr std::uint32_t kByeMagic = 0x20455942u;    // "BYE "
+
+// 16-byte header in front of every part on the wire. Both ranks derive the part sizes from
+// (bytes, seq), so the header is only a desync check, never needed to parse the stream.
+struct PartHeader {
+  std::uint32_t magic;
+  std::uint32_t seq;   // low 32 bits of the message sequence
+  std::uint32_t len;   // payload bytes of this part
+  std::uint32_t crc;   // CRC-32C of the payload, or 0 when CRC is off
+};
+static_assert(sizeof(PartHeader) == 16);
+
+struct Hello {
+  std::uint32_t magic;
+  std::uint32_t rank;
+  std::uint32_t index;   // position of this stream in the sender's device list
+  std::uint32_t count;   // number of streams the sender opened
+  std::uint64_t nonce;   // shared by both ranks for this pairing (from the control plane)
+  std::uint64_t pad;
+};
+static_assert(sizeof(Hello) == 32);
+
+int env_int(const char* name, int fallback) {
+  const char* v = std::getenv(name);
+  return (v && *v) ? std::atoi(v) : fallback;
+}
+
+std::uint32_t crc_table[8][256];
+bool crc_ready = [] {
+  for (std::uint32_t i = 0; i < 256; ++i) {
+    std::uint32_t c = i;
+    for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0x82F63B78u & (0u - (c & 1u)));
+    crc_table[0][i] = c;
+  }
+  for (std::uint32_t i = 0; i < 256; ++i)
+    for (int t = 1; t < 8; ++t)
+      crc_table[t][i] = (crc_table[t - 1][i] >> 8) ^ crc_table[0][crc_table[t - 1][i] & 0xFF];
+  return true;
+}();
+
+}  // namespace
+
+std::uint32_t crc32c(const void* data, std::size_t n, std::uint32_t crc) {
+  const auto* p = static_cast<const std::uint8_t*>(data);
+  crc = ~crc;
+  while (n >= 8) {
+    std::uint64_t v;
+    std::memcpy(&v, p, 8);
+    v ^= crc;
+    crc = crc_table[7][v & 0xFF] ^ crc_table[6][(v >> 8) & 0xFF] ^ crc_table[5][(v >> 16) & 0xFF] ^
+          crc_table[4][(v >> 24) & 0xFF] ^ crc_table[3][(v >> 32) & 0xFF] ^
+          crc_table[2][(v >> 40) & 0xFF] ^ crc_table[1][(v >> 48) & 0xFF] ^ crc_table[0][v >> 56];
+    p += 8;
+    n -= 8;
+  }
+  while (n--) crc = (crc >> 8) ^ crc_table[0][(crc ^ *p++) & 0xFF];
+  return ~crc;
+}
+
+// One direction of one stream: a header followed by a payload, moved with nonblocking I/O.
+struct TbStreamSet::Part {
+  int fd = -1;
+  bool sending = false;
+  PartHeader hdr{};
+  std::uint8_t* payload = nullptr;
+  std::size_t len = 0;   // payload length
+  std::size_t done = 0;  // bytes moved, header included
+  std::size_t total() const { return sizeof(PartHeader) + len; }
+  bool finished() const { return done == total(); }
+};
+
+TbStreamSet::TbStreamSet(std::vector<std::string> paths, int rank, int open_timeout_ms)
+    : paths_(std::move(paths)), rank_(rank) {
+  if (paths_.empty()) throw std::invalid_argument("strix_usb4: no tbstream devices given");
+  min_part = static_cast<std::size_t>(env_int("VLLM_STRIX_USB4_MIN_PART", 2048));
+  spin_us = env_int("VLLM_STRIX_USB4_SPIN_US", 2000);
+  crc = env_int("VLLM_STRIX_USB4_CRC", 0) != 0;
+  const auto deadline = Clock::now() + std::chrono::milliseconds(open_timeout_ms);
+  for (const auto& path : paths_) {
+    int fd = -1;
+    for (;;) {
+      fd = ::open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+      if (fd >= 0) break;
+      // EAGAIN: the peer's stream service is not attached yet. Anything else is fatal, but the
+      // devices opened so far have written nothing, so closing them is safe.
+      if (errno != EAGAIN || Clock::now() > deadline) {
+        const int err = errno;
+        for (int f : fds_) ::close(f);
+        fds_.clear();
+        throw std::runtime_error("strix_usb4: open " + path + ": " + std::strerror(err));
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    fds_.push_back(fd);
+  }
+}
+
+TbStreamSet::TbStreamSet(std::vector<int> fds, int rank) : fds_(std::move(fds)), rank_(rank) {
+  min_part = static_cast<std::size_t>(env_int("VLLM_STRIX_USB4_MIN_PART", 2048));
+  spin_us = env_int("VLLM_STRIX_USB4_SPIN_US", 2000);
+  crc = env_int("VLLM_STRIX_USB4_CRC", 0) != 0;
+  for (std::size_t i = 0; i < fds_.size(); ++i) {
+    paths_.push_back("fd" + std::to_string(fds_[i]));
+    ::fcntl(fds_[i], F_SETFL, ::fcntl(fds_[i], F_GETFL) | O_NONBLOCK);
+  }
+}
+
+TbStreamSet::~TbStreamSet() { close(); }
+
+void TbStreamSet::close() {
+  for (int fd : fds_) ::close(fd);
+  fds_.clear();
+}
+
+std::string TbStreamSet::pair(std::uint64_t nonce, int timeout_ms) {
+  const std::size_t n = fds_.size();
+  std::vector<Hello> mine(n), theirs(n);
+  std::vector<Part> parts;
+  parts.reserve(2 * n);
+  // Hellos travel as the payload of a normal part so the same I/O loop moves them.
+  for (std::size_t i = 0; i < n; ++i) {
+    mine[i] = Hello{kHelloMagic, static_cast<std::uint32_t>(rank_), static_cast<std::uint32_t>(i),
+                    static_cast<std::uint32_t>(n), nonce, 0};
+    Part tx;
+    tx.fd = fds_[i];
+    tx.sending = true;
+    tx.hdr = PartHeader{kHelloMagic, 0, sizeof(Hello), 0};
+    tx.payload = reinterpret_cast<std::uint8_t*>(&mine[i]);
+    tx.len = sizeof(Hello);
+    Part rx;
+    rx.fd = fds_[i];
+    rx.payload = reinterpret_cast<std::uint8_t*>(&theirs[i]);
+    rx.len = sizeof(Hello);
+    parts.push_back(tx);
+    parts.push_back(rx);
+  }
+  if (!run(parts, timeout_ms)) throw std::runtime_error("strix_usb4: pairing failed: " + error_);
+
+  std::vector<int> remap(n, -1);
+  std::string desc;
+  for (std::size_t i = 0; i < n; ++i) {
+    const Hello& h = theirs[i];
+    if (h.magic != kHelloMagic || h.nonce != nonce || h.count != n ||
+        h.rank == static_cast<std::uint32_t>(rank_) || h.index >= n) {
+      error_ = "unexpected hello on " + paths_[i] + " (stale data or a peer from another run)";
+      throw std::runtime_error("strix_usb4: " + error_);
+    }
+    remap[h.index] = static_cast<int>(i);
+    desc += paths_[i] + "<->peer#" + std::to_string(h.index) + (i + 1 < n ? ", " : "");
+  }
+  // Rank 0's numbering is the reference: rank 1 reorders its descriptors so that position i
+  // on both ranks is the same physical stream (handles crossed cables or renumbered devices).
+  if (rank_ == 1) {
+    std::vector<int> fds(n);
+    std::vector<std::string> paths(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      if (remap[i] < 0) throw std::runtime_error("strix_usb4: peer stream index missing");
+      fds[i] = fds_[remap[i]];
+      paths[i] = paths_[remap[i]];
+    }
+    fds_.swap(fds);
+    paths_.swap(paths);
+  }
+  return desc;
+}
+
+// Split `bytes` over the streams: parts of at least min_part bytes (64-byte aligned), placed on
+// consecutive streams starting at a seq-rotated stream so small messages spread across cables.
+void TbStreamSet::plan(std::size_t bytes, std::uint64_t seq,
+                       std::vector<std::pair<std::size_t, std::size_t>>& out) const {
+  out.clear();
+  const std::size_t n = fds_.size();
+  std::size_t parts = std::max<std::size_t>(1, std::min(n, (bytes + min_part - 1) / std::max<std::size_t>(min_part, 1)));
+  std::size_t chunk = ((bytes + parts - 1) / parts + 63) & ~std::size_t{63};
+  const std::size_t first = parts == n ? 0 : static_cast<std::size_t>(seq % n);
+  std::size_t off = 0;
+  for (std::size_t p = 0; p < parts; ++p) {
+    const std::size_t len = std::min(chunk, bytes - off);
+    out.emplace_back((first + p) % n, len);
+    off += len;
+  }
+}
+
+bool TbStreamSet::exchange(const void* tx, void* rx, std::size_t bytes, std::uint64_t seq,
+                           int timeout_ms) {
+  if (failed()) return false;
+  std::vector<std::pair<std::size_t, std::size_t>> layout;
+  plan(bytes, seq, layout);
+  std::vector<Part> parts;
+  parts.reserve(layout.size() * 2);
+  std::size_t off = 0;
+  for (auto [stream, len] : layout) {
+    Part s;
+    s.fd = fds_[stream];
+    s.sending = true;
+    s.payload = const_cast<std::uint8_t*>(static_cast<const std::uint8_t*>(tx)) + off;
+    s.len = len;
+    s.hdr = PartHeader{kPartMagic, static_cast<std::uint32_t>(seq), static_cast<std::uint32_t>(len),
+                       crc ? crc32c(s.payload, len) : 0u};
+    Part r;
+    r.fd = fds_[stream];
+    r.payload = static_cast<std::uint8_t*>(rx) + off;
+    r.len = len;
+    parts.push_back(s);
+    parts.push_back(r);
+    off += len;
+  }
+  if (!run(parts, timeout_ms)) return false;
+  for (const Part& p : parts) {
+    if (p.sending) continue;
+    if (p.hdr.magic != kPartMagic || p.hdr.seq != static_cast<std::uint32_t>(seq) || p.hdr.len != p.len) {
+      error_ = "desync: expected seq " + std::to_string(static_cast<std::uint32_t>(seq)) + " len " +
+               std::to_string(p.len) + ", got magic " + std::to_string(p.hdr.magic) + " seq " +
+               std::to_string(p.hdr.seq) + " len " + std::to_string(p.hdr.len);
+      return false;
+    }
+    if (crc && p.hdr.crc != crc32c(p.payload, p.len)) {
+      error_ = "crc mismatch at seq " + std::to_string(seq);
+      return false;
+    }
+  }
+  ++stats_.messages;
+  stats_.bytes_out += bytes;
+  stats_.bytes_in += bytes;
+  return true;
+}
+
+bool TbStreamSet::send(const void* tx, std::size_t bytes, std::uint64_t seq, int timeout_ms) {
+  if (failed()) return false;
+  std::vector<std::pair<std::size_t, std::size_t>> layout;
+  plan(bytes, seq, layout);
+  std::vector<Part> parts;
+  std::size_t off = 0;
+  for (auto [stream, len] : layout) {
+    Part s;
+    s.fd = fds_[stream];
+    s.sending = true;
+    s.payload = const_cast<std::uint8_t*>(static_cast<const std::uint8_t*>(tx)) + off;
+    s.len = len;
+    s.hdr = PartHeader{kPartMagic, static_cast<std::uint32_t>(seq), static_cast<std::uint32_t>(len),
+                       crc ? crc32c(s.payload, len) : 0u};
+    parts.push_back(s);
+    off += len;
+  }
+  if (!run(parts, timeout_ms)) return false;
+  ++stats_.messages;
+  stats_.bytes_out += bytes;
+  return true;
+}
+
+bool TbStreamSet::recv(void* rx, std::size_t bytes, std::uint64_t seq, int timeout_ms) {
+  if (failed()) return false;
+  std::vector<std::pair<std::size_t, std::size_t>> layout;
+  plan(bytes, seq, layout);
+  std::vector<Part> parts;
+  std::size_t off = 0;
+  for (auto [stream, len] : layout) {
+    Part r;
+    r.fd = fds_[stream];
+    r.payload = static_cast<std::uint8_t*>(rx) + off;
+    r.len = len;
+    parts.push_back(r);
+    off += len;
+  }
+  if (!run(parts, timeout_ms)) return false;
+  for (const Part& p : parts) {
+    if (p.hdr.magic != kPartMagic || p.hdr.seq != static_cast<std::uint32_t>(seq) || p.hdr.len != p.len) {
+      error_ = "desync on recv at seq " + std::to_string(seq);
+      return false;
+    }
+    if (crc && p.hdr.crc != crc32c(p.payload, p.len)) {
+      error_ = "crc mismatch at seq " + std::to_string(seq);
+      return false;
+    }
+  }
+  ++stats_.messages;
+  stats_.bytes_in += bytes;
+  return true;
+}
+
+bool TbStreamSet::goodbye(int timeout_ms) {
+  if (said_goodbye_ || fds_.empty()) return true;
+  said_goodbye_ = true;
+  if (failed()) return false;  // a desynced stream cannot be drained reliably
+  const std::size_t n = fds_.size();
+  std::vector<std::uint64_t> bye(n, kByeMagic), peer(n, 0);
+  std::vector<Part> parts;
+  for (std::size_t i = 0; i < n; ++i) {
+    Part s;
+    s.fd = fds_[i];
+    s.sending = true;
+    s.hdr = PartHeader{kByeMagic, 0, 8, 0};
+    s.payload = reinterpret_cast<std::uint8_t*>(&bye[i]);
+    s.len = 8;
+    Part r;
+    r.fd = fds_[i];
+    r.payload = reinterpret_cast<std::uint8_t*>(&peer[i]);
+    r.len = 8;
+    parts.push_back(s);
+    parts.push_back(r);
+  }
+  if (!run(parts, timeout_ms)) return false;
+  for (std::size_t i = 0; i < n; ++i)
+    if (peer[i] != kByeMagic) {
+      error_ = "bad goodbye on " + paths_[i];
+      return false;
+    }
+  return true;
+}
+
+// Moves every part to completion with nonblocking writev/readv, interleaving directions so two
+// ranks that both send first can never deadlock. Busy-polls for spin_us after the last progress
+// (the driver's interrupt wake-up after idle costs ~0.6 ms), then sleeps in poll() in 1 ms slices.
+bool TbStreamSet::run(std::vector<Part>& parts, int timeout_ms) {
+  auto last_progress = Clock::now();
+  const auto spin = std::chrono::microseconds(spin_us);
+  const auto timeout = std::chrono::milliseconds(timeout_ms);
+  std::vector<pollfd> pfds;
+  for (;;) {
+    bool all_done = true;
+    bool progressed = false;
+    for (Part& p : parts) {
+      while (!p.finished()) {
+        iovec iov[2];
+        int cnt = 0;
+        auto* hdr = reinterpret_cast<std::uint8_t*>(&p.hdr);
+        if (p.done < sizeof(PartHeader)) {
+          iov[cnt++] = {hdr + p.done, sizeof(PartHeader) - p.done};
+          if (p.len) iov[cnt++] = {p.payload, p.len};
+        } else {
+          iov[cnt++] = {p.payload + (p.done - sizeof(PartHeader)), p.total() - p.done};
+        }
+        const ssize_t r = p.sending ? ::writev(p.fd, iov, cnt) : ::readv(p.fd, iov, cnt);
+        if (r > 0) {
+          p.done += static_cast<std::size_t>(r);
+          progressed = true;
+          continue;
+        }
+        if (r == 0 && !p.sending) {
+          error_ = "peer closed the stream";
+          return false;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && (errno == EAGAIN || errno == ENOBUFS)) break;
+        error_ = std::string(p.sending ? "write: " : "read: ") + std::strerror(r < 0 ? errno : EIO);
+        return false;
+      }
+      if (!p.finished()) all_done = false;
+    }
+    if (all_done) return true;
+    const auto now = Clock::now();
+    if (progressed) {
+      last_progress = now;
+      continue;
+    }
+    if (now - last_progress > timeout) {
+      error_ = "no progress within " + std::to_string(timeout_ms) + " ms";
+      return false;
+    }
+    if (now - last_progress < spin) continue;
+    pfds.clear();
+    for (const Part& p : parts)
+      if (!p.finished()) pfds.push_back({p.fd, static_cast<short>(p.sending ? POLLOUT : POLLIN), 0});
+    ++stats_.polls;
+    const int pr = ::poll(pfds.data(), pfds.size(), 1);
+    if (pr < 0 && errno != EINTR) {
+      error_ = std::string("poll: ") + std::strerror(errno);
+      return false;
+    }
+    // POLLERR is also what busy_poll mode always reports; the next read/write tells the truth.
+  }
+}
+
+}  // namespace strix_usb4

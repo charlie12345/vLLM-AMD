@@ -1,0 +1,28 @@
+-- The CXX compiler identification is Clang 24.0.0
+-- The HIP compiler identification is Clang 24.0.0
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /home/caf/rocm10.2/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin/clang++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Detecting HIP compiler ABI info
+-- Detecting HIP compiler ABI info - done
+-- Check for working HIP compiler: /home/caf/rocm10.2/lib/python3.12/site-packages/_rocm_sdk_devel/lib/llvm/bin/clang++ - skipped
+-- Detecting HIP compile features
+-- Detecting HIP compile features - done
+-- Found Python3: /home/caf/vllm-usb4/venv/bin/python (found version "3.12.14") found components: Interpreter Development.Module
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Success
+-- Found Threads: TRUE
+-- HIP: Using hipcc from relative path: /home/caf/rocm10.2/lib/python3.12/site-packages/_rocm_sdk_devel/bin/hipcc
+-- HIP_PLATFORM using hip_HIPCONFIG_EXECUTABLE: amd
+-- Performing Test HIP_CLANG_SUPPORTS_PARALLEL_JOBS
+-- Performing Test HIP_CLANG_SUPPORTS_PARALLEL_JOBS - Success
+-- Performing Test HAS_FLTO_THIN
+-- Performing Test HAS_FLTO_THIN - Success
+-- Performing Test HAS_FLTO
+-- Performing Test HAS_FLTO - Success
+-- Found pybind11: /home/caf/vllm-usb4/venv/lib/python3.12/site-packages/pybind11/include (found version "3.1.0")
+-- Configuring done (1.1s)
+-- Generating done (0.0s)
+-- Build files have been written to: /home/caf/vllm-strix/build

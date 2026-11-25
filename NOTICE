@@ -1,0 +1,17 @@
+vllm-strix
+Copyright 2026 charlie12345
+
+This product includes software developed by third parties under the Apache License 2.0:
+
+radiance (https://github.com/hcharbonnier/radiance-rdna3, imported at commit
+f3e4893f71e6892e693501080afada9afe3769aa)
+  Copyright 2026 Deadcode and the radiance contributors.
+  Files under csrc/third_party/radiance/ are copied or derived from radiance's libhalo
+  (the Strix Halo gfx1151 kernel library). Each file keeps its original header and states
+  any change made here. See csrc/third_party/radiance/NOTICE for the upstream NOTICE and its
+  contributor list.
+
+GORGON Engine 2 / strix-halo-engine-lab (https://github.com/hyukudan/strix-halo-engine-lab,
+consulted at commit f621ac403ed97de615ef619dd7b582671b062367)
+  The USB4 tbstream wire contract used by csrc/usb4/ was learned from its usb4_host transport.
+  Files that copy code from it say so in their header.

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-strix"
+version = "0.1.0"
+description = "vLLM plugin for AMD Strix Halo (gfx1151): dual-USB4 tensor parallelism and int4/int8/fp8 kernels"
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+
+[project.entry-points."vllm.platform_plugins"]
+strix = "vllm_strix.platform:register"
+
+[project.entry-points."vllm.general_plugins"]
+strix_quant = "vllm_strix:register_general"
+
+[tool.setuptools]
+packages = ["vllm_strix", "vllm_strix.quant"]
+
+[tool.setuptools.package-data]
+vllm_strix = ["*.so"]

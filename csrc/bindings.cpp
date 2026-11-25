@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: Apache-2.0
+// Python bindings. Everything takes raw device pointers and a hipStream_t as integers, so the
+// module has no torch C++ ABI dependency; the Python layer passes tensor.data_ptr() and
+// torch.cuda.current_stream().cuda_stream.
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+
+#include "kernels/kernels.hpp"
+#include "usb4/channel.hpp"
+
+namespace py = pybind11;
+using strix_usb4::Channel;
+
+namespace {
+inline void* P(std::uintptr_t p) { return reinterpret_cast<void*>(p); }
+inline hipStream_t S(std::uintptr_t s) { return reinterpret_cast<hipStream_t>(s); }
+}  // namespace
+
+PYBIND11_MODULE(_C, m) {
+  m.doc() = "vllm-strix native ops (USB4 channel, gfx1151 kernels)";
+
+  py::class_<Channel>(m, "Channel")
+      .def(py::init([](std::vector<std::string> paths, int rank, std::size_t capacity, int open_timeout_ms) {
+             py::gil_scoped_release nogil;
+             return new Channel(std::move(paths), rank, capacity, open_timeout_ms);
+           }),
+           py::arg("paths"), py::arg("rank"), py::arg("capacity"), py::arg("open_timeout_ms") = 30000)
+      .def_static("from_fds",
+                  [](std::vector<int> fds, int rank, std::size_t capacity) { return new Channel(std::move(fds), rank, capacity); },
+                  py::arg("fds"), py::arg("rank"), py::arg("capacity"))
+      .def("pair",
+           [](Channel& c, std::uint64_t nonce, int timeout_ms) {
+             py::gil_scoped_release nogil;
+             return c.pair(nonce, timeout_ms);
+           })
+      .def("all_reduce",
+           [](Channel& c, std::uintptr_t out, std::uintptr_t in, std::size_t numel, int dtype, std::uintptr_t s) {
+             c.all_reduce(P(out), P(in), numel, dtype, S(s));
+           })
+      .def("swap", [](Channel& c, std::uintptr_t dst, std::uintptr_t src, std::size_t bytes,
+                      std::uintptr_t s) { c.swap(P(dst), P(src), bytes, S(s)); })
+      .def("send", [](Channel& c, std::uintptr_t src, std::size_t bytes, std::uintptr_t s) { c.send(P(src), bytes, S(s)); })
+      .def("recv", [](Channel& c, std::uintptr_t dst, std::size_t bytes, std::uintptr_t s) { c.recv(P(dst), bytes, S(s)); })
+      .def("quiesce",
+           [](Channel& c, int timeout_ms) {
+             py::gil_scoped_release nogil;
+             return c.quiesce(timeout_ms);
+           })
+      .def("goodbye",
+           [](Channel& c, int timeout_ms) {
+             py::gil_scoped_release nogil;
+             return c.goodbye(timeout_ms);
+           })
+      .def("close", &Channel::close)
+      .def("error", &Channel::error)
+      .def("check_healthy", &Channel::check_healthy)
+      .def("stats", &Channel::stats)
+      .def_property_readonly("rank", &Channel::rank);
+
+  strix_kernels::bind(m);
+}
