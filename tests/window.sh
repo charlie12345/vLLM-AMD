@@ -56,6 +56,13 @@ for st in $STAGES; do
     moewmma)
       timeout 1200 $VPY tests/test_moe_wmma.py --bench > "$OUT/moewmma.txt" 2>&1; log "moewmma rc=$? $(grep -cE '^OK ' "$OUT/moewmma.txt") ok / $(grep -cE '^BAD' "$OUT/moewmma.txt") bad"
       ;;
+    tlb)
+      timeout 900 $VPY tests/tlb_moe_dec.py > "$OUT/tlb.txt" 2>&1; log "tlb rc=$?"
+      ;;
+    moedec)
+      [ "${CLOCKS:-0}" = 1 ] && { tests/clock_sampler.sh 8 > "$OUT/clocks-moedec.txt" 2>&1 & }
+      timeout 900 $VPY tests/tune_moe_dec.py > "$OUT/moedec.txt" 2>&1; log "moedec rc=$? $(grep -c BAD "$OUT/moedec.txt") bad"
+      ;;
     ceiling)
       timeout 900 $VPY tests/ceiling_wmma.py > "$OUT/ceiling.txt" 2>&1; log "ceiling rc=$?"
       ;;
@@ -114,6 +121,10 @@ PY
       done
       ping_streams || { log "stream ping failed after pairsweep"; exit 1; }
       ;;
+    attn)
+      timeout 900 $VPY tests/test_attn.py > "$OUT/attn.txt" 2>&1; log "attn rc=$? $(grep -cE '^OK ' "$OUT/attn.txt") ok / $(grep -cE '^BAD' "$OUT/attn.txt") bad"
+      timeout 900 $VPY tests/test_attn_seg.py > "$OUT/attn_seg.txt" 2>&1; log "attn_seg rc=$? $(grep -cE '^OK ' "$OUT/attn_seg.txt") ok / $(grep -cE '^BAD' "$OUT/attn_seg.txt") bad"
+      ;;
     tunemoe)
       timeout 3000 $VPY tests/tune_moe.py 128 4096 768 8 > "$OUT/tunemoe.txt" 2>&1; log "tunemoe rc=$? $(tail -1 "$OUT/tunemoe.txt")"
       ;;
@@ -145,6 +156,10 @@ PY
         done
         if [ $up = 1 ]; then
           log "vllm $variant: up after ${i}s"
+          if [ "${CLOCKS:-0}" = 1 ]; then
+            tests/clock_sampler.sh 25 > "$OUT/clocks-$variant-r0.txt" 2>&1 &
+            ssh amd-halo "~/vllm-strix/tests/clock_sampler.sh 25" > "$OUT/clocks-$variant-r1.txt" 2>&1 &
+          fi
           timeout 1200 $VPY tests/bench_client.py > "$OUT/bench-$variant.jsonl" 2>&1; log "vllm $variant bench rc=$?: $(tr '\n' ' ' < "$OUT/bench-$variant.jsonl")"
         else
           log "vllm $variant: did not come up; see $OUT/$variant-r0.log"
@@ -166,7 +181,7 @@ PY
       if [ $up = 1 ]; then
         timeout 900 $VPY tests/bench_client.py > "$OUT/bench-profile-run.jsonl" 2>&1
         timeout 900 $VPY tests/profile_client.py $PD 64 > "$OUT/profile.txt" 2>&1; log "profile rc=$?: $(head -3 "$OUT/profile.txt" | tr '\n' ' ')"
-        rm -rf $PD/*; timeout 900 $VPY tests/profile_client.py $PD 2048 prefill > "$OUT/profile-prefill.txt" 2>&1; log "prefill profile rc=$?"
+        timeout 900 $VPY tests/profile_client.py $PD ${PREFILL_TOKENS:-2048} prefill > "$OUT/profile-prefill.txt" 2>&1; log "prefill profile rc=$?"
       else
         log "profile: did not come up"
       fi

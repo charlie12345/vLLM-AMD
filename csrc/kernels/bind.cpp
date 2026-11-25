@@ -175,6 +175,52 @@ void bind(py::module_& m) {
                     P<std::int32_t>(e_full), P<std::int32_t>(ntp_full), P<std::int32_t>(s_tail), P<std::int32_t>(e_tail),
                     P<std::int32_t>(ntp_tail), cap_tail_rows, cap_full_rows, S(stream));
   });
+  m.def(
+      "attn_prefill",
+      [](std::uintptr_t q, std::int64_t q_tok, std::int64_t q_head, std::uintptr_t kc, std::uintptr_t vc,
+         std::int64_t kc_block, std::int64_t kc_head, std::int64_t vc_block, std::int64_t vc_head,
+         std::uintptr_t block_table, int bt_stride, std::uintptr_t q_start, std::uintptr_t seq_lens, std::uintptr_t o,
+         std::int64_t o_tok, std::int64_t o_head, int hq, int hkv, int head_dim, int block_size, int num_seqs,
+         int max_query_len, float sm_scale, bool bf16, std::uintptr_t stream, int layout, std::int64_t kc_tok,
+         std::int64_t vc_tok) {
+        AttnPrefill p;
+        p.layout = layout;
+        p.kc_tok = kc_tok;
+        p.vc_tok = vc_tok;
+        p.q = P<const std::uint16_t>(q);
+        p.q_tok = q_tok;
+        p.q_head = q_head;
+        p.kc = P<const std::uint16_t>(kc);
+        p.vc = P<const std::uint16_t>(vc);
+        p.kc_block = kc_block;
+        p.kc_head = kc_head;
+        p.vc_block = vc_block;
+        p.vc_head = vc_head;
+        p.block_table = P<const std::int32_t>(block_table);
+        p.bt_stride = bt_stride;
+        p.q_start = P<const std::int32_t>(q_start);
+        p.seq_lens = P<const std::int32_t>(seq_lens);
+        p.o = P<std::uint16_t>(o);
+        p.o_tok = o_tok;
+        p.o_head = o_head;
+        p.hq = hq;
+        p.hkv = hkv;
+        p.head_dim = head_dim;
+        p.block_size = block_size;
+        p.num_seqs = num_seqs;
+        p.max_query_len = max_query_len;
+        p.sm_scale = sm_scale;
+        p.bf16 = bf16;
+        attn_prefill(p, S(stream));
+      },
+      "Causal prefill attention over the paged KV cache (WMMA).", pybind11::arg("q"), pybind11::arg("q_tok"),
+      pybind11::arg("q_head"), pybind11::arg("kc"), pybind11::arg("vc"), pybind11::arg("kc_block"),
+      pybind11::arg("kc_head"), pybind11::arg("vc_block"), pybind11::arg("vc_head"), pybind11::arg("block_table"),
+      pybind11::arg("bt_stride"), pybind11::arg("q_start"), pybind11::arg("seq_lens"), pybind11::arg("o"),
+      pybind11::arg("o_tok"), pybind11::arg("o_head"), pybind11::arg("hq"), pybind11::arg("hkv"),
+      pybind11::arg("head_dim"), pybind11::arg("block_size"), pybind11::arg("num_seqs"),
+      pybind11::arg("max_query_len"), pybind11::arg("sm_scale"), pybind11::arg("bf16"), pybind11::arg("stream"),
+      pybind11::arg("layout") = 0, pybind11::arg("kc_tok") = 0, pybind11::arg("vc_tok") = 0);
   m.def("w4_tune", [](int variant, std::uintptr_t x, std::uintptr_t w, std::uintptr_t s, std::uintptr_t z, std::uintptr_t out,
                       int N, int K, int G, std::uintptr_t stream) {
     w4_tune(variant, P<const std::uint16_t>(x), P<const std::uint8_t>(w), P<const std::uint16_t>(s),

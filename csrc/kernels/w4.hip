@@ -465,6 +465,52 @@ __global__ __launch_bounds__(kThreads) void moe_w4_down_kernel(
   if (h < H && lane == 0) out[static_cast<std::int64_t>(t) * out_stride + h] = Fmt<BF>::from_f(total);
 }
 
+// MoE down, slot-parallel: each wave of a block takes slots w, w+8, ... for the SAME rows, so all
+// slots' weight streams are in flight at once (one latency round per wave instead of top_k serial
+// rounds). Per-wave partials combine through LDS in ascending slot order (deterministic).
+template <bool BF, int LPR>
+__global__ __launch_bounds__(kThreads) void moe_w4_down_spw_kernel(
+    const std::uint16_t* __restrict__ inter, const std::int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_w, const std::int32_t* __restrict__ expert_map, int top_k,
+    const std::uint8_t* __restrict__ w2, const std::uint16_t* __restrict__ s2, const std::uint8_t* __restrict__ z2,
+    int zmode, std::uint16_t* __restrict__ out, std::int64_t out_stride, int I, int H, int G) {
+  constexpr int kW = kThreads / 32;
+  constexpr int rpw = 32 / LPR;  // rows per wave == rows per block
+  __shared__ float part[kW][rpw];
+  const int t = blockIdx.y;
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x % LPR;
+  const int r = (threadIdx.x & 31) / LPR;
+  const int h = blockIdx.x * rpw + r;
+  const int hh = h < H ? h : 0;
+  const std::int64_t groups = I / G;
+  float total = 0.f;
+  for (int s = wave; s < top_k; s += kW) {
+    const int pair = t * top_k + s;
+    int e = topk_ids[pair];
+    if (expert_map) e = e < 0 ? -1 : expert_map[e];
+    if (e < 0) continue;
+    const std::uint8_t* wr[1] = {w2 + static_cast<std::int64_t>(e) * H * (I / 2) + static_cast<std::int64_t>(hh) * (I / 2)};
+    const std::uint16_t* sr[1] = {s2 + static_cast<std::int64_t>(e) * H * groups + hh * groups};
+    const std::uint16_t* xr[1] = {inter + static_cast<std::int64_t>(pair) * I};
+    const std::int64_t ze[1] = {zmode == 1 ? static_cast<std::int64_t>(e) * (H / 2) * groups
+                                           : static_cast<std::int64_t>(e) * H * groups};
+    const int nn[1] = {hh};
+    float acc[1] = {0.f};
+    rows_dot_x<BF, 1, LPR>(wr, sr, z2, zmode, ze, nn, I, G, xr, lane, acc);
+    total += reduce_lanes<LPR>(acc[0]) * topk_w[pair];
+  }
+  if (lane == 0) part[wave][r] = total;
+  __syncthreads();
+  if (threadIdx.x < rpw) {
+    const int hr = blockIdx.x * rpw + threadIdx.x;
+    float v = 0.f;
+#pragma unroll
+    for (int w = 0; w < kW; ++w) v += part[w][threadIdx.x];
+    if (hr < H) out[static_cast<std::int64_t>(t) * out_stride + hr] = Fmt<BF>::from_f(v);
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Dequantise NK4 weights of one expert to a dense [N][K] 16-bit matrix (prefill path).
 template <bool BF>
@@ -614,16 +660,47 @@ void launch_down(const MoeW4& a, hipStream_t s) {
                      a.expert_map, a.top_k, a.w2, a.s2, a.z2, a.zmode, a.out, a.out_stride, a.I, a.H, a.G);
 }
 
+template <bool BF, int LPR>
+void launch_down_spw(const MoeW4& a, hipStream_t s) {
+  const dim3 g((a.H + 32 / LPR - 1) / (32 / LPR), a.T);
+  hipLaunchKernelGGL((moe_w4_down_spw_kernel<BF, LPR>), g, dim3(kThreads), 0, s, a.inter, a.topk_ids, a.topk_w,
+                     a.expert_map, a.top_k, a.w2, a.s2, a.z2, a.zmode, a.out, a.out_stride, a.I, a.H, a.G);
+}
+
+int env_int(const char* name, int dflt) {
+  const char* v = std::getenv(name);
+  return (v && *v) ? std::atoi(v) : dflt;
+}
+
+// Tuning knobs (read at launch, i.e. once per graph capture):
+//   VLLM_STRIX_MOE_GU_LPR  gate_up lanes per row (0 = by K)
+//   VLLM_STRIX_MOE_DN      down variant: 0 = default, 4/8/16/32 = serial-slot kernel with that LPR,
+//                          104/108/116/132 = slot-parallel kernel with LPR = value - 100
+//   VLLM_STRIX_MOE_PHASE   benchmark only: 1 = gate_up only, 2 = down only
 template <bool BF>
 void launch_moe(const MoeW4& a, hipStream_t s) {
-  switch (pick_lpr(a.H)) {
-    case 32: launch_gate_up<BF, 32>(a, s); break;
-    case 16: launch_gate_up<BF, 16>(a, s); break;
-    default: launch_gate_up<BF, 8>(a, s); break;
+  const int phase = env_int("VLLM_STRIX_MOE_PHASE", 0);
+  if (phase != 2) {
+    int gl = env_int("VLLM_STRIX_MOE_GU_LPR", 0);
+    if (gl == 0) gl = pick_lpr(a.H);
+    switch (gl) {
+      case 32: launch_gate_up<BF, 32>(a, s); break;
+      case 16: launch_gate_up<BF, 16>(a, s); break;
+      case 4: launch_gate_up<BF, 4>(a, s); break;
+      default: launch_gate_up<BF, 8>(a, s); break;
+    }
   }
-  switch (pick_lpr(a.I)) {
+  if (phase == 1) return;
+  int dn = env_int("VLLM_STRIX_MOE_DN", 0);
+  if (dn == 0) dn = pick_lpr(a.I);
+  switch (dn) {
     case 32: launch_down<BF, 32>(a, s); break;
     case 16: launch_down<BF, 16>(a, s); break;
+    case 4: launch_down<BF, 4>(a, s); break;
+    case 104: launch_down_spw<BF, 4>(a, s); break;
+    case 108: launch_down_spw<BF, 8>(a, s); break;
+    case 116: launch_down_spw<BF, 16>(a, s); break;
+    case 132: launch_down_spw<BF, 32>(a, s); break;
     default: launch_down<BF, 8>(a, s); break;
   }
 }

@@ -24,3 +24,6 @@ def register_general() -> None:
     from vllm_strix.quant import w8
 
     w8.register()
+    from vllm_strix import attn
+
+    attn.register()

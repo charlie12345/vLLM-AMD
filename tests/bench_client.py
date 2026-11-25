@@ -42,6 +42,7 @@ def main():
         ttft, dec, n = run(ids(32), 256)
         print(json.dumps({"test": "decode", "prompt": 32, "tokens": n, "ttft_s": round(ttft, 3), "decode_tok_s": round(dec, 2)}), flush=True)
     for plen in (2048, 7000):
+        run(ids(plen), 1)  # first run of a length can include one-time kernel autotuning
         ttft, _, _ = run(ids(plen), 1)
         print(json.dumps({"test": "prefill", "prompt": plen, "ttft_s": round(ttft, 3), "prefill_tok_s": round(plen / ttft, 1)}), flush=True)
     ttft, dec, n = run(ids(7000), 128)

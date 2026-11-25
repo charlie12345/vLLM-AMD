@@ -120,6 +120,26 @@ void w4_tune(int variant, const std::uint16_t* x, const std::uint8_t* w, const s
              const std::uint8_t* zeros, std::uint16_t* out, int N, int K, int G, hipStream_t s);
 void read_bw(const std::uint8_t* p, std::uint64_t bytes, std::uint32_t* sink, int blocks, bool nt, hipStream_t s);
 
+struct AttnPrefill {
+  const std::uint16_t* q = nullptr;
+  std::int64_t q_tok = 0, q_head = 0;
+  const std::uint16_t* kc = nullptr;
+  const std::uint16_t* vc = nullptr;
+  std::int64_t kc_block = 0, kc_head = 0, vc_block = 0, vc_head = 0;
+  std::int64_t kc_tok = 0, vc_tok = 0;  // layout 1 only: stride between the tokens of a block
+  int layout = 0;  // 0: ROCM_ATTN (K [blk][H][HD/8][16][8], V [blk][H][HD][16]); 1: token-major [blk][16][H][HD]
+  const std::int32_t* block_table = nullptr;
+  int bt_stride = 0;
+  const std::int32_t* q_start = nullptr;
+  const std::int32_t* seq_lens = nullptr;
+  std::uint16_t* o = nullptr;
+  std::int64_t o_tok = 0, o_head = 0;
+  int hq = 0, hkv = 0, head_dim = 128, block_size = 16, num_seqs = 0, max_query_len = 0;
+  float sm_scale = 1.f;
+  bool bf16 = false;
+};
+void attn_prefill(const AttnPrefill& p, hipStream_t s);
+
 void bind(pybind11::module_& m);
 
 }  // namespace strix_kernels

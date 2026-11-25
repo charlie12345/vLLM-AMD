@@ -40,3 +40,24 @@ class StrixRocmPlatform(RocmPlatform):
     @classmethod
     def get_device_communicator_cls(cls) -> str:
         return "vllm_strix.communicator.StrixCommunicator"
+
+    @classmethod
+    def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads=None):
+        # Default attention backend when none is selected: ROCM_SEGMENTED_ATTN measured fastest on
+        # gfx1151 (prefill 7K 593 -> 707 tok/s vs ROCM_ATTN, decode after 7K +6%).
+        # VLLM_STRIX_DEFAULT_ATTN=<backend name> picks another, an empty value keeps vLLM's choice.
+        name = os.environ.get("VLLM_STRIX_DEFAULT_ATTN", "ROCM_SEGMENTED_ATTN")
+        if selected_backend is None and name:
+            from vllm.platforms import rocm
+            from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+            try:
+                backend = AttentionBackendEnum[name]
+                reasons = rocm._get_invalid_reasons(backend.get_class(), cls.get_device_capability(),
+                                                    attn_selector_config, is_turboquant_run=False,
+                                                    is_ultraquant_run=False)
+            except Exception as e:  # unknown name, import error
+                reasons = [repr(e)]
+            if not reasons:
+                return backend.get_path()
+        return super().get_attn_backend_cls(selected_backend, attn_selector_config, num_heads)
