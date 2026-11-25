@@ -16,22 +16,36 @@ def model_id():
     return requests.get(f"{URL}/v1/models", timeout=10).json()["data"][0]["id"]
 
 
-def run(prompt_ids, max_tokens):
-    body = {"model": model_id(), "prompt": prompt_ids, "max_tokens": max_tokens, "temperature": 0,
-            "ignore_eos": True, "stream": True}
+def run(prompt_ids, max_tokens, chat=None):
+    """Returns (ttft, decode tok/s, tokens). Tokens come from the usage report, so a chunk carrying
+    several tokens (speculative decoding) is counted correctly; decode rate excludes the first token."""
+    if chat is None:
+        body = {"model": model_id(), "prompt": prompt_ids, "max_tokens": max_tokens, "temperature": 0,
+                "ignore_eos": True, "stream": True, "stream_options": {"include_usage": True}}
+        path = "/v1/completions"
+    else:
+        body = {"model": model_id(), "messages": [{"role": "user", "content": chat}], "max_tokens": max_tokens,
+                "temperature": 0, "ignore_eos": True, "stream": True, "stream_options": {"include_usage": True}}
+        path = "/v1/chat/completions"
     t0 = time.perf_counter()
     stamps = []
-    with requests.post(f"{URL}/v1/completions", json=body, stream=True, timeout=1800) as r:
+    ntok = 0
+    with requests.post(f"{URL}{path}", json=body, stream=True, timeout=1800) as r:
         r.raise_for_status()
         for line in r.iter_lines():
             if not line or not line.startswith(b"data: ") or line == b"data: [DONE]":
                 continue
             chunk = json.loads(line[6:])
-            if chunk["choices"] and chunk["choices"][0].get("text") is not None:
-                stamps.append(time.perf_counter())
+            if chunk.get("usage"):
+                ntok = chunk["usage"].get("completion_tokens", ntok)
+            if chunk.get("choices"):
+                c = chunk["choices"][0]
+                if c.get("text") or (c.get("delta") or {}).get("content"):
+                    stamps.append(time.perf_counter())
     ttft = stamps[0] - t0
-    dec = (len(stamps) - 1) / (stamps[-1] - stamps[0]) if len(stamps) > 2 else 0.0
-    return ttft, dec, len(stamps)
+    ntok = ntok or len(stamps)
+    dec = (ntok - 1) / (stamps[-1] - stamps[0]) if len(stamps) > 2 else 0.0
+    return ttft, dec, ntok
 
 
 def main():
@@ -47,6 +61,10 @@ def main():
         print(json.dumps({"test": "prefill", "prompt": plen, "ttft_s": round(ttft, 3), "prefill_tok_s": round(plen / ttft, 1)}), flush=True)
     ttft, dec, n = run(ids(7000), 128)
     print(json.dumps({"test": "decode_after_7k", "tokens": n, "decode_tok_s": round(dec, 2)}), flush=True)
+    for q in ("Write a detailed explanation of how a hash map works, with a Python example.",
+              "Tell a long story about a lighthouse keeper who finds a message in a bottle."):
+        ttft, dec, n = run(None, 256, chat=q)
+        print(json.dumps({"test": "decode_chat", "tokens": n, "decode_tok_s": round(dec, 2)}), flush=True)
 
 
 if __name__ == "__main__":
