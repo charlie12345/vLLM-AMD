@@ -82,6 +82,29 @@ struct MoeW8 {
 };
 
 void moe_fp8(const MoeW8& a, hipStream_t s);
+
+// Grouped MoE GEMM (prefill): see moe_wmma.hip.
+struct MoeWmma {
+  const std::uint16_t* A = nullptr;
+  std::int64_t a_stride = 0;
+  const std::int32_t* sorted_ids = nullptr;
+  const std::int32_t* expert_ids = nullptr;
+  const std::int32_t* ntp = nullptr;   // device scalar: rows after padding
+  int em_blocks = 0;                    // sorted_ids.numel() / 64 (grid size)
+  int num_valid = 0, a_div = 1;
+  const std::uint8_t* W = nullptr;
+  const void* scales = nullptr;
+  const std::uint8_t* zeros = nullptr;
+  int bfmt = 0, zmode = 0, G = 128, bn = 128, bk = 128;
+  const float* topk_w = nullptr;
+  std::uint16_t* C = nullptr;
+  std::int64_t c_stride = 0;
+  int N = 0, K = 0;
+  bool bf16 = false;
+  int cfg = 0;                          // tile configuration (see moe_wmma.hip)
+};
+void moe_wmma(const MoeWmma& m, hipStream_t s);
+int moe_wmma_bm(int cfg);
 void w4_gemv(const W4Gemv& a, hipStream_t s);
 void w8_gemv(const W8Gemv& a, hipStream_t s);
 void w8_dequant(const std::uint8_t* w, int fmt, const float* scale, int smode, int bn, int bk, std::uint16_t* out,

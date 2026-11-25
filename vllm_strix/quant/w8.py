@@ -155,7 +155,9 @@ from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod 
 
 class StrixFp8MoEMethod(Fp8MoEMethod):
     def _fast_ok(self, layer, x, shared_experts) -> bool:
-        if x.shape[0] > vllm_strix.ops.MOE_MAX_T or shared_experts is not None or not self.block_quant:
+        if shared_experts is not None or not self.block_quant:
+            return False
+        if x.shape[0] > vllm_strix.ops.MOE_MAX_T and not vllm_strix.ops.MOE_WMMA:
             return False
         if getattr(layer, "apply_router_weight_on_input", False):
             return False
@@ -177,6 +179,12 @@ class StrixFp8MoEMethod(Fp8MoEMethod):
         if s13 is None:  # f32 contiguous copies of the block scales, once
             layer.strix_s13 = layer.w13_weight_scale_inv.detach().float().contiguous()
             layer.strix_s2 = layer.w2_weight_scale_inv.detach().float().contiguous()
+        if x.shape[0] > vllm_strix.ops.MOE_MAX_T:  # prefill: grouped WMMA GEMM
+            if bk % 64 != 0:
+                return super().apply(layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input)
+            return torch.ops.strix.moe_wmma(x, topk_weights, topk_ids, layer.w13_weight.view(torch.uint8), layer.strix_s13,
+                                            None, layer.w2_weight.view(torch.uint8), layer.strix_s2, None, layer.expert_map,
+                                            layer.global_num_experts, 1, 0, 128, bn, bk, -1)
         return torch.ops.strix.moe_fp8(x, topk_weights, topk_ids, layer.w13_weight.view(torch.uint8), layer.strix_s13,
                                        layer.w2_weight.view(torch.uint8), layer.strix_s2, layer.expert_map, bn, bk)
 

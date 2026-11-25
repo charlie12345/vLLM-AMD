@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: Apache-2.0
+// Grouped MoE GEMM for prefill on gfx1151: WMMA (v_wmma_f32_16x16x16_{f16,bf16}) with the expert
+// weights dequantised in registers on their way into LDS. 16-bit activations throughout.
+//
+// Weight formats (BFMT), all in the layouts vLLM already keeps for its Triton fused-MoE, so the
+// same tensors serve decode (strix GEMV kernels), this kernel, and any fallback:
+//   0  int4 "NK4": uint8 [E][N][K/2] (low nibble = even k), scales 16-bit [E][N][K/G], zero points
+//      zmode 0 (none, 8) / 1 (uint8 [E][N/2][K/G] nibble-packed along N)       AWQ / GPTQ
+//   1  fp8 e4m3fn [E][N][K], f32 block scales [E][ceil(N/bn)][ceil(K/bk)]        DeepSeek/Qwen FP8
+//   2  int8 [E][N][K], f32 per-channel scales [E][N]
+//
+// Token routing comes from vLLM's moe_align_block_size with BLOCK_SIZE_M = 64: sorted_ids holds
+// (token * top_k + slot) per row, padded per expert to a multiple of 64 with ids >= num_valid,
+// and expert_ids[m-block] says which expert the block belongs to (-1: not on this rank).
+//   gate_up: A = hidden states [T][K], A row = id / top_k, C row = id     (C = [T*top_k][N])
+//   down:    A = activations  [T*top_k][K], A row = id,  C row = id, times topk_w[id]
+//
+// The WMMA fragment layout (lane -> row/col/k) is radiance's measured gfx1151 layout, imported in
+// third_party/radiance/halo_wmma.h.
+#include <hip/hip_runtime.h>
+
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+
+#include "kernels.hpp"
+#include "third_party/radiance/halo_wmma.h"
+
+namespace strix_kernels {
+namespace {
+
+// Tile configurations (all 256 threads = 8 waves, WM x WN waves, each wave FM x FN fragments).
+template <int BM_, int BN_, int BK_, int WM_>
+struct Tile {
+  static constexpr int BM = BM_, BN = BN_, BK = BK_, WM = WM_, WN = 8 / WM_;
+  static constexpr int FM = BM / WM / 16, FN = BN / WN / 16;
+  static constexpr int LDS = BK + 8;  // 16-bit elements per LDS row, padded against bank conflicts
+  static_assert(FM >= 1 && FN >= 1 && BK % 32 == 0, "bad tile");
+};
+using T0 = Tile<64, 128, 32, 2>;
+using T1 = Tile<64, 128, 64, 2>;
+using T2 = Tile<128, 128, 32, 4>;
+using T3 = Tile<128, 128, 32, 2>;  // 64x32 wave tiles (128x128x64 needs 74 KB of LDS: over the 64 KB limit)
+using T4 = Tile<128, 64, 64, 4>;
+using T5 = Tile<32, 128, 64, 1>;  // small batches: few tokens per expert, less padding work
+constexpr int kThreads = 256;
+
+template <bool BF>
+__device__ inline std::uint16_t to16(float v) {
+  if constexpr (BF) {
+    std::uint32_t u = __float_as_uint(v);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<std::uint16_t>(u >> 16);
+  } else {
+    return __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(v));
+  }
+}
+
+typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+
+struct Args {
+  const std::uint16_t* A;
+  std::int64_t a_stride;
+  const std::int32_t* sorted_ids;
+  const std::int32_t* expert_ids;
+  const std::int32_t* ntp;
+  int num_valid, a_div;
+  const std::uint8_t* W;
+  const void* scales;
+  const std::uint8_t* zeros;
+  int zmode, G, bn, bk;
+  const float* topk_w;
+  std::uint16_t* C;
+  std::int64_t c_stride;
+  int N, K;
+};
+
+// Widen one 16-byte chunk of weights into exact 16-bit values (see the format notes at the top):
+// int4 -> 16 dwords (32 values), 8-bit -> 8 dwords (16 values).
+template <int BFMT, bool BF>
+__device__ inline void widen(const uint4 rb, int z, std::uint32_t* v) {
+  const std::uint32_t w[4] = {rb.x, rb.y, rb.z, rb.w};
+  if constexpr (BFMT == 0) {
+    const std::uint32_t magic = BF ? 0x43004300u : 0x64006400u;
+    const std::uint32_t zb = 0x6400u + static_cast<std::uint32_t>(z);
+    const std::uint32_t zz = zb | (zb << 16);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const std::uint32_t x = w[i];
+      std::uint32_t p[4];
+      p[0] = ((x & 0x0000000Fu) | ((x & 0x000000F0u) << 12)) | magic;
+      p[1] = (((x >> 8) & 0x0000000Fu) | ((x & 0x0000F000u) << 4)) | magic;
+      p[2] = (((x >> 16) & 0x0000000Fu) | ((x >> 4) & 0x000F0000u)) | magic;
+      p[3] = (((x >> 24) & 0x0000000Fu) | ((x >> 12) & 0x000F0000u)) | magic;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        if constexpr (BF) v[i * 4 + j] = p[j];  // 128 + q; zero removed via row sums
+        else v[i * 4 + j] = __builtin_bit_cast(std::uint32_t, __builtin_bit_cast(h2, p[j]) - __builtin_bit_cast(h2, zz));
+      }
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const std::uint32_t x = w[i];
+      std::uint32_t p01, p23;
+      if constexpr (BFMT == 1) {
+        if constexpr (BF) {
+          const std::uint32_t t01 = ((x & 0x7Fu) << 4) | ((x & 0x7F00u) << 12);
+          const std::uint32_t t23 = ((x >> 12) & 0x07F0u) | ((x & 0x7F000000u) >> 4);
+          const std::uint32_t f01 = (t01 + 0x07F007F0u) & 0x08000800u;
+          const std::uint32_t f23 = (t23 + 0x07F007F0u) & 0x08000800u;
+          p01 = t01 | f01 | (f01 << 1) | (f01 << 2) | ((x & 0x80u) << 8) | ((x & 0x8000u) << 16);
+          p23 = t23 | f23 | (f23 << 1) | (f23 << 2) | ((x >> 8) & 0x8000u) | (x & 0x80000000u);
+        } else {
+          p01 = ((x & 0x80u) << 8) | ((x & 0x7Fu) << 7) | ((x & 0x8000u) << 16) | ((x & 0x7F00u) << 15);
+          p23 = ((x >> 8) & 0x8000u) | ((x >> 9) & 0x3F80u) | (x & 0x80000000u) | ((x & 0x7F000000u) >> 1);
+        }
+      } else {
+        if constexpr (BF) {
+          auto cv = [](std::uint32_t byte) {
+            return __float_as_uint(static_cast<float>(static_cast<std::int8_t>(byte))) >> 16;  // exact, |q| <= 128
+          };
+          p01 = cv(x & 0xFF) | (cv((x >> 8) & 0xFF) << 16);
+          p23 = cv((x >> 16) & 0xFF) | (cv(x >> 24) << 16);
+        } else {
+          const std::uint32_t u = x ^ 0x80808080u;
+          const std::uint32_t lo = (u & 0xFFu) | ((u & 0xFF00u) << 8) | 0x64006400u;
+          const std::uint32_t hi = ((u >> 16) & 0xFFu) | ((u >> 8) & 0x00FF0000u) | 0x64006400u;
+          const std::uint32_t zq = 0x64806480u;
+          p01 = __builtin_bit_cast(std::uint32_t, __builtin_bit_cast(h2, lo) - __builtin_bit_cast(h2, zq));
+          p23 = __builtin_bit_cast(std::uint32_t, __builtin_bit_cast(h2, hi) - __builtin_bit_cast(h2, zq));
+        }
+      }
+      v[i * 2] = p01;
+      v[i * 2 + 1] = p23;
+    }
+  }
+}
+
+template <class TL, int BFMT, bool BF>
+__global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
+  using Frag = std::conditional_t<BF, v16bf, v16hf>;
+  constexpr int BM = TL::BM, BN = TL::BN, BK = TL::BK, LDS = TL::LDS, FM = TL::FM, FN = TL::FN;
+  constexpr int KPC = BFMT == 0 ? 32 : 16;              // k per 16-byte weight chunk
+  constexpr int AC = BM * BK / 8 / kThreads;           // A chunks per thread (16 B = 8 values)
+  constexpr int BTOT = BN * BK / KPC;                   // B chunks per tile
+  constexpr int BC = (BTOT + kThreads - 1) / kThreads;  // B chunks per thread
+  constexpr bool kRowSums = (BFMT == 0 && BF);
+  static_assert(AC * kThreads * 8 == BM * BK, "A tile must split evenly");
+  __shared__ alignas(16) std::uint16_t sA[2][BM * LDS];
+  __shared__ alignas(16) std::uint16_t sB[2][BN * LDS];
+
+  // N-blocks vary fastest: the blocks running together share one token tile (A rows stay in
+  // L2) while each expert's weights (a few MB) stay in the MALL. With M fastest, a 64 MB
+  // activation matrix was re-read from DRAM once per N-block.
+  const int mb = blockIdx.y;
+  if (mb * BM >= *a.ntp) return;
+  const int e = a.expert_ids[mb];
+  const int n0 = blockIdx.x * BN;
+  const int t = threadIdx.x;
+  const int lane = t & 31, wave = t >> 5;
+  const int wm = wave / TL::WN, wn = wave % TL::WN;
+  const int K = a.K, N = a.N;
+  const std::int64_t row_bytes = BFMT == 0 ? K / 2 : K;
+
+  const std::uint16_t* a_src[AC];
+  bool a_ok[AC];
+  int a_lds[AC];
+#pragma unroll
+  for (int c = 0; c < AC; ++c) {
+    const int idx = t + c * kThreads;
+    const int r = idx / (BK / 8), col = (idx % (BK / 8)) * 8;
+    const int id = a.sorted_ids[mb * BM + r];
+    a_ok[c] = id < a.num_valid && e >= 0;
+    a_src[c] = a.A + static_cast<std::int64_t>(a_ok[c] ? id / a.a_div : 0) * a.a_stride + col;
+    a_lds[c] = r * LDS + col;
+  }
+  const std::uint8_t* b_src[BC];
+  bool b_act[BC], b_ok[BC];
+  int b_lds[BC], b_n[BC], b_kc[BC];
+#pragma unroll
+  for (int c = 0; c < BC; ++c) {
+    const int idx = t + c * kThreads;
+    b_act[c] = idx < BTOT;
+    const int r = b_act[c] ? idx / (BK / KPC) : 0, kc = b_act[c] ? (idx % (BK / KPC)) * KPC : 0;
+    b_n[c] = n0 + r;
+    b_kc[c] = kc;
+    b_ok[c] = b_act[c] && b_n[c] < N && e >= 0;
+    b_src[c] = a.W + (static_cast<std::int64_t>(e < 0 ? 0 : e) * N + (b_ok[c] ? b_n[c] : 0)) * row_bytes +
+               (BFMT == 0 ? kc / 2 : kc);
+    b_lds[c] = r * LDS + kc;
+  }
+
+  // Register prefetch ring: global loads for step ks+PD are issued while step ks computes, so
+  // each load has ~PD-1 steps of WMMA work to land (one step is ~180 ns; DRAM latency ~0.5-1 us).
+  constexpr int PD = 4;
+  uint4 ra[PD][AC], rb[PD][BC];
+  auto g_load = [&](int slot, int k0) {
+#pragma unroll
+    for (int c = 0; c < AC; ++c) ra[slot][c] = a_ok[c] ? *reinterpret_cast<const uint4*>(a_src[c] + k0) : uint4{0, 0, 0, 0};
+#pragma unroll
+    for (int c = 0; c < BC; ++c)
+      rb[slot][c] = b_ok[c] ? *reinterpret_cast<const uint4*>(b_src[c] + (BFMT == 0 ? k0 / 2 : k0)) : uint4{0, 0, 0, 0};
+  };
+  auto s_store = [&](int buf, int slot, int k0) {
+#pragma unroll
+    for (int c = 0; c < AC; ++c) *reinterpret_cast<uint4*>(&sA[buf][a_lds[c]]) = ra[slot][c];
+#pragma unroll
+    for (int c = 0; c < BC; ++c) {
+      if (!b_act[c]) continue;
+      int z = 8;
+      if constexpr (BFMT == 0 && !BF) {
+        if (a.zmode == 1 && b_ok[c]) {
+          const int groups = K / a.G;
+          z = (a.zeros[(static_cast<std::int64_t>(e) * (N / 2) + (b_n[c] >> 1)) * groups + (k0 + b_kc[c]) / a.G] >>
+               ((b_n[c] & 1) * 4)) & 0xF;
+        }
+      }
+      std::uint32_t v[16];
+      widen<BFMT, BF>(rb[slot][c], z, v);
+      uint4* dst = reinterpret_cast<uint4*>(&sB[buf][b_lds[c]]);
+      dst[0] = uint4{v[0], v[1], v[2], v[3]};
+      dst[1] = uint4{v[4], v[5], v[6], v[7]};
+      if constexpr (BFMT == 0) {
+        dst[2] = uint4{v[8], v[9], v[10], v[11]};
+        dst[3] = uint4{v[12], v[13], v[14], v[15]};
+      }
+    }
+  };
+
+  const int groups_k = BFMT == 0 ? K / a.G : (BFMT == 1 ? (K + a.bk - 1) / a.bk : 1);
+  const int gsteps = BFMT == 0 ? a.G / BK : (BFMT == 1 ? a.bk / BK : K / BK);
+  auto col_factor = [&](int j, int g, float& f, float& zb) {
+    const int c = n0 + wn * (FN * 16) + j * 16 + halo::d_col(lane);
+    f = 0.f;
+    zb = 0.f;
+    if (e < 0 || c >= N) return;
+    if constexpr (BFMT == 0) {
+      const std::uint16_t sr = static_cast<const std::uint16_t*>(a.scales)[(static_cast<std::int64_t>(e) * N + c) * groups_k + g];
+      f = BF ? __uint_as_float(static_cast<std::uint32_t>(sr) << 16) : static_cast<float>(__builtin_bit_cast(_Float16, sr));
+      if constexpr (BF) {
+        int z = 8;
+        if (a.zmode == 1) z = (a.zeros[(static_cast<std::int64_t>(e) * (N / 2) + (c >> 1)) * groups_k + g] >> ((c & 1) * 4)) & 0xF;
+        zb = 128.f + static_cast<float>(z);
+      }
+    } else if constexpr (BFMT == 1) {
+      const int nb = (N + a.bn - 1) / a.bn;
+      f = 256.f * static_cast<const float*>(a.scales)[(static_cast<std::int64_t>(e) * nb + c / a.bn) * groups_k + g];
+    } else {
+      f = static_cast<const float*>(a.scales)[static_cast<std::int64_t>(e) * N + c];
+    }
+  };
+
+  v8f acc[FM][FN], tacc[FM][FN], rs[FM];
+#pragma unroll
+  for (int i = 0; i < FM; ++i) {
+    rs[i] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+    for (int j = 0; j < FN; ++j) acc[i][j] = tacc[i][j] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+  }
+  Frag ones{};
+  if constexpr (kRowSums) {
+    union { std::uint32_t u[8]; Frag f; } q;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) q.u[i] = 0x3F803F80u;  // bf16 1.0 pairs
+    ones = q.f;
+  }
+
+  const int nk = K / BK;
+#pragma unroll
+  for (int u = 0; u < PD; ++u)
+    if (u < nk) g_load(u, u * BK);
+  s_store(0, 0, 0);
+  __syncthreads();
+  for (int ks0 = 0; ks0 < nk; ks0 += PD) {
+#pragma unroll
+    for (int u = 0; u < PD; ++u) {  // unrolled so every ring index is a compile-time constant
+      const int ks = ks0 + u;
+      if (ks >= nk) break;
+      const int cur = ks & 1;
+      if (ks + PD < nk) g_load(u, (ks + PD) * BK);  // slot u's step ks is already in LDS
+#pragma unroll
+      for (int kk = 0; kk < BK; kk += 16) {
+        Frag fa[FM], fb[FN];
+#pragma unroll
+        for (int i = 0; i < FM; ++i)
+          fa[i] = halo::mk_ldg<Frag>(&sA[cur][(wm * (FM * 16) + i * 16 + halo::a_row(lane)) * LDS + kk]);
+#pragma unroll
+        for (int j = 0; j < FN; ++j)
+          fb[j] = halo::mk_ldg<Frag>(&sB[cur][(wn * (FN * 16) + j * 16 + halo::b_col(lane)) * LDS + kk]);
+#pragma unroll
+        for (int i = 0; i < FM; ++i) {
+#pragma unroll
+          for (int j = 0; j < FN; ++j) tacc[i][j] = halo::mma(fa[i], fb[j], tacc[i][j]);
+          if constexpr (kRowSums) rs[i] = halo::mma(fa[i], ones, rs[i]);
+        }
+      }
+      if ((ks + 1) % gsteps == 0) {  // close the quantisation group: scale into acc
+        const int g = ks / gsteps;
+#pragma unroll
+        for (int j = 0; j < FN; ++j) {
+          float f, zb;
+          col_factor(j, g, f, zb);
+#pragma unroll
+          for (int i = 0; i < FM; ++i) {
+#pragma unroll
+            for (int el = 0; el < 8; ++el) {
+              float v = tacc[i][j][el];
+              if constexpr (kRowSums) v -= zb * rs[i][el];
+              acc[i][j][el] += f * v;
+            }
+            tacc[i][j] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+          }
+        }
+        if constexpr (kRowSums) {
+#pragma unroll
+          for (int i = 0; i < FM; ++i) rs[i] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+        }
+      }
+      if (ks + 1 < nk) s_store(cur ^ 1, (u + 1) % PD, (ks + 1) * BK);
+      __syncthreads();
+    }
+  }
+
+  // ---- epilogue: D[2e + lane/16][lane%16] of each fragment ----
+#pragma unroll
+  for (int i = 0; i < FM; ++i) {
+#pragma unroll
+    for (int el = 0; el < 8; ++el) {
+      const int r = wm * (FM * 16) + i * 16 + halo::d_row(lane, el);
+      const int id = a.sorted_ids[mb * BM + r];
+      if (id >= a.num_valid) continue;
+      const float tw = a.topk_w ? a.topk_w[id] : 1.f;
+#pragma unroll
+      for (int j = 0; j < FN; ++j) {
+        const int c = n0 + wn * (FN * 16) + j * 16 + halo::d_col(lane);
+        if (c < N) a.C[static_cast<std::int64_t>(id) * a.c_stride + c] = to16<BF>(e < 0 ? 0.f : acc[i][j][el] * tw);
+      }
+    }
+  }
+}
+
+template <class TL>
+void launch_cfg(const MoeWmma& m, const Args& a, hipStream_t s) {
+  const dim3 grid((m.N + TL::BN - 1) / TL::BN, m.em_blocks);
+#define L(F, B) hipLaunchKernelGGL((moe_wmma_kernel<TL, F, B>), grid, dim3(kThreads), 0, s, a)
+  switch (m.bfmt * 2 + (m.bf16 ? 1 : 0)) {
+    case 0: L(0, false); break;
+    case 1: L(0, true); break;
+    case 2: L(1, false); break;
+    case 3: L(1, true); break;
+    case 4: L(2, false); break;
+    case 5: L(2, true); break;
+    default: throw std::invalid_argument("strix_kernels: moe_wmma bad format");
+  }
+#undef L
+}
+
+}  // namespace
+
+// Tile configuration table (the host must align tokens with BLOCK_SIZE_M = moe_wmma_bm(cfg)).
+int moe_wmma_bm(int cfg) { return cfg == 5 ? 32 : (cfg >= 2 ? 128 : 64); }
+static int cfg_bk(int cfg) { return (cfg == 1 || cfg == 4 || cfg == 5) ? 64 : 32; }
+
+void moe_wmma(const MoeWmma& m, hipStream_t s) {
+  const int bk = cfg_bk(m.cfg);
+  if (m.K % bk != 0) throw std::invalid_argument("strix_kernels: moe_wmma needs K % BK == 0");
+  if (m.bfmt == 0 && (m.G % bk != 0)) throw std::invalid_argument("strix_kernels: moe_wmma int4 group must be % BK");
+  if (m.bfmt == 1 && (m.bk % bk != 0)) throw std::invalid_argument("strix_kernels: moe_wmma fp8 block k must be % BK");
+  if (m.em_blocks <= 0) return;
+  Args a{m.A, m.a_stride, m.sorted_ids, m.expert_ids, m.ntp, m.num_valid, m.a_div, m.W, m.scales, m.zeros,
+         m.zmode, m.G, m.bn, m.bk, m.topk_w, m.C, m.c_stride, m.N, m.K};
+  switch (m.cfg) {
+    case 0: launch_cfg<T0>(m, a, s); break;
+    case 1: launch_cfg<T1>(m, a, s); break;
+    case 2: launch_cfg<T2>(m, a, s); break;
+    case 3: launch_cfg<T3>(m, a, s); break;
+    case 4: launch_cfg<T4>(m, a, s); break;
+    case 5: launch_cfg<T5>(m, a, s); break;
+    default: throw std::invalid_argument("strix_kernels: moe_wmma bad tile config");
+  }
+  const hipError_t e = hipGetLastError();
+  if (e != hipSuccess) throw std::runtime_error(std::string("strix_kernels: moe_wmma: ") + hipGetErrorString(e));
+}
+
+}  // namespace strix_kernels

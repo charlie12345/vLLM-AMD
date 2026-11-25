@@ -186,3 +186,85 @@ def _moe_fp8_fake(x, topk_weights, topk_ids, w13, s13, w2, s2, expert_map, bn, b
 
 
 direct_register_custom_op("moe_fp8", _moe_fp8, fake_impl=_moe_fp8_fake, target_lib=strix_lib)
+
+
+# ------------------------------------------------------------------------------------------
+# Grouped MoE prefill: WMMA with in-register dequant (csrc/kernels/moe_wmma.hip).
+MOE_WMMA_CFG = int(os.environ.get("VLLM_STRIX_MOE_WMMA_CFG", "-1"))
+MOE_WMMA = os.environ.get("VLLM_STRIX_MOE_WMMA", "1") != "0"
+
+
+def moe_wmma_cfg(T: int, top_k: int, num_experts: int, kgran: int) -> int:
+    """Tile config for a batch: kgran is the largest K step the quantisation groups allow (32 or 64)."""
+    if MOE_WMMA_CFG >= 0:
+        return MOE_WMMA_CFG
+    tpe = T * top_k / max(1, num_experts)
+    if kgran % 64 == 0:
+        return 5 if tpe < 24 else (1 if tpe < 96 else 3)
+    return 0 if tpe < 96 else 3
+
+
+def _moe_wmma(
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13: torch.Tensor,
+    s13: torch.Tensor,
+    z13: torch.Tensor | None,
+    w2: torch.Tensor,
+    s2: torch.Tensor,
+    z2: torch.Tensor | None,
+    expert_map: torch.Tensor | None,
+    global_num_experts: int,
+    bfmt: int,
+    zmode: int,
+    group: int,
+    bn: int,
+    bk: int,
+    cfg: int,
+) -> torch.Tensor:
+    """bfmt 0: int4 NK4 (w13 [E][2I][H/2]); 1: fp8 block (w13 [E][2I][H]); 2: int8 per-channel.
+    cfg: tile configuration (csrc/kernels/moe_wmma.hip), -1 = pick from the batch."""
+    from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_block_size
+
+    T, H = x.shape
+    top_k = topk_ids.shape[1]
+    E = w13.shape[0]
+    N13 = w13.shape[1]
+    I = N13 // 2
+    x = x.contiguous()
+    bf16 = x.dtype == torch.bfloat16
+    num_align = E if expert_map is None else global_num_experts
+    if cfg < 0:
+        kgran = group if bfmt == 0 else (bk if bfmt == 1 else 64)
+        if H % 64 or I % 64:
+            kgran = 32
+        cfg = moe_wmma_cfg(T, top_k, num_align, kgran)
+    bm = _C.moe_wmma_bm(cfg)
+    sorted_ids, expert_ids, ntp = moe_align_block_size(topk_ids, bm, num_align, expert_map)
+    sorted_ids = sorted_ids.to(torch.int32) if sorted_ids.dtype != torch.int32 else sorted_ids
+    expert_ids = expert_ids.to(torch.int32) if expert_ids.dtype != torch.int32 else expert_ids
+    ntp = ntp.to(torch.int32) if ntp.dtype != torch.int32 else ntp
+    em_blocks = sorted_ids.numel() // bm
+    nv = T * top_k
+    s = _stream()
+    c1 = torch.empty((nv, N13), dtype=x.dtype, device=x.device)
+    _C.moe_wmma(x.data_ptr(), x.stride(0), sorted_ids.data_ptr(), expert_ids.data_ptr(), ntp.data_ptr(), em_blocks, nv,
+                top_k, w13.data_ptr(), s13.data_ptr(), _ptr(z13), bfmt, zmode, group, bn, bk, 0, c1.data_ptr(),
+                c1.stride(0), N13, H, bf16, cfg, s)
+    inter = torch.empty((nv, I), dtype=x.dtype, device=x.device)
+    torch.ops._C.silu_and_mul(inter, c1)
+    tw = (topk_weights if topk_weights.dtype == torch.float32 else topk_weights.float()).contiguous()
+    c3 = torch.empty((nv, H), dtype=x.dtype, device=x.device)
+    _C.moe_wmma(inter.data_ptr(), inter.stride(0), sorted_ids.data_ptr(), expert_ids.data_ptr(), ntp.data_ptr(), em_blocks,
+                nv, 1, w2.data_ptr(), s2.data_ptr(), _ptr(z2), bfmt, zmode, group, bn, bk, tw.data_ptr(), c3.data_ptr(),
+                c3.stride(0), H, I, bf16, cfg, s)
+    return c3.view(T, top_k, H).sum(dim=1, dtype=torch.float32).to(x.dtype)
+
+
+def _moe_wmma_fake(x, topk_weights, topk_ids, w13, s13, z13, w2, s2, z2, expert_map, global_num_experts, bfmt, zmode,
+                   group, bn, bk, cfg):
+    return torch.empty_like(x)
+
+
+direct_register_custom_op("moe_wmma", _moe_wmma, fake_impl=_moe_wmma_fake, target_lib=strix_lib)

@@ -89,7 +89,7 @@ class StrixMoeWNA16Method(MoeWNA16Method):
     """MoeWNA16 (Triton) for prefill, strix decode kernel for small batches."""
 
     def _fast_ok(self, layer, x: torch.Tensor, shared_experts) -> bool:
-        if x.shape[0] > vllm_strix.ops.MOE_MAX_T or shared_experts is not None:
+        if shared_experts is not None:
             return False
         qc = self.quant_config
         if qc.weight_bits != 4 or getattr(layer, "apply_router_weight_on_input", False):
@@ -112,6 +112,15 @@ class StrixMoeWNA16Method(MoeWNA16Method):
         if not self._fast_ok(layer, x, shared_experts):
             return super().apply(layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input)
         has_zp = self.quant_config.has_zp
+        if x.shape[0] > vllm_strix.ops.MOE_MAX_T:
+            if not vllm_strix.ops.MOE_WMMA:
+                return super().apply(layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input)
+            # prefill: grouped WMMA GEMM with in-register dequant (csrc/kernels/moe_wmma.hip)
+            return torch.ops.strix.moe_wmma(
+                x, topk_weights, topk_ids, layer.w13_qweight, layer.w13_scales,
+                layer.w13_qzeros if has_zp else None, layer.w2_qweight, layer.w2_scales,
+                layer.w2_qzeros if has_zp else None, layer.expert_map, layer.global_num_experts, 0,
+                1 if has_zp else 0, self.quant_config.group_size, 128, 128, -1)
         return torch.ops.strix.moe_w4(
             x,
             topk_weights,

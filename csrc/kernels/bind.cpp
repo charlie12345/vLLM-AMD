@@ -134,6 +134,40 @@ void bind(py::module_& m) {
         moe_fp8(a, S(stream));
       },
       "FP8 block-scaled fused MoE decode.");
+  m.def(
+      "moe_wmma",
+      [](std::uintptr_t A, std::int64_t a_stride, std::uintptr_t sorted_ids, std::uintptr_t expert_ids,
+         std::uintptr_t ntp, int em_blocks, int num_valid, int a_div, std::uintptr_t W, std::uintptr_t scales,
+         std::uintptr_t zeros, int bfmt, int zmode, int G, int bn, int bk, std::uintptr_t topk_w, std::uintptr_t C,
+         std::int64_t c_stride, int N, int K, bool bf16, int cfg, std::uintptr_t stream) {
+        MoeWmma m;
+        m.cfg = cfg;
+        m.A = P<const std::uint16_t>(A);
+        m.a_stride = a_stride;
+        m.sorted_ids = P<const std::int32_t>(sorted_ids);
+        m.expert_ids = P<const std::int32_t>(expert_ids);
+        m.ntp = P<const std::int32_t>(ntp);
+        m.em_blocks = em_blocks;
+        m.num_valid = num_valid;
+        m.a_div = a_div;
+        m.W = P<const std::uint8_t>(W);
+        m.scales = P<const void>(scales);
+        m.zeros = P<const std::uint8_t>(zeros);
+        m.bfmt = bfmt;
+        m.zmode = zmode;
+        m.G = G;
+        m.bn = bn;
+        m.bk = bk;
+        m.topk_w = P<const float>(topk_w);
+        m.C = P<std::uint16_t>(C);
+        m.c_stride = c_stride;
+        m.N = N;
+        m.K = K;
+        m.bf16 = bf16;
+        moe_wmma(m, S(stream));
+      },
+      "Grouped MoE GEMM (WMMA, in-register dequant) for prefill.");
+  m.def("moe_wmma_bm", &moe_wmma_bm);
   m.def("w4_tune", [](int variant, std::uintptr_t x, std::uintptr_t w, std::uintptr_t s, std::uintptr_t z, std::uintptr_t out,
                       int N, int K, int G, std::uintptr_t stream) {
     w4_tune(variant, P<const std::uint16_t>(x), P<const std::uint8_t>(w), P<const std::uint16_t>(s),

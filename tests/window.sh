@@ -53,6 +53,12 @@ for st in $STAGES; do
     w8)
       timeout 900 $VPY tests/test_w8.py --bench > "$OUT/w8.txt" 2>&1; log "w8 rc=$? $(grep -cE '^OK ' "$OUT/w8.txt") ok / $(grep -cE '^BAD' "$OUT/w8.txt") bad"
       ;;
+    moewmma)
+      timeout 1200 $VPY tests/test_moe_wmma.py --bench > "$OUT/moewmma.txt" 2>&1; log "moewmma rc=$? $(grep -cE '^OK ' "$OUT/moewmma.txt") ok / $(grep -cE '^BAD' "$OUT/moewmma.txt") bad"
+      ;;
+    ceiling)
+      timeout 900 $VPY tests/ceiling_wmma.py > "$OUT/ceiling.txt" 2>&1; log "ceiling rc=$?"
+      ;;
     tunemoe)
       timeout 3000 $VPY tests/tune_moe.py 128 4096 768 8 > "$OUT/tunemoe.txt" 2>&1; log "tunemoe rc=$? $(tail -1 "$OUT/tunemoe.txt")"
       ;;
