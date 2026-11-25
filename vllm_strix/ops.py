@@ -109,6 +109,56 @@ def _moe_w4_fake(x, topk_weights, topk_ids, w13, s13, z13, w2, s2, z2, expert_ma
 direct_register_custom_op("moe_w4", _moe_w4, fake_impl=_moe_w4_fake, target_lib=strix_lib)
 
 
+def _moe_w4_route(
+    x: torch.Tensor,
+    router_logits: torch.Tensor,
+    top_k: int,
+    renormalize: bool,
+    w13: torch.Tensor,
+    s13: torch.Tensor,
+    z13: torch.Tensor | None,
+    w2: torch.Tensor,
+    s2: torch.Tensor,
+    z2: torch.Tensor | None,
+    expert_map: torch.Tensor | None,
+    zmode: int,
+    group: int,
+    act: int,
+) -> torch.Tensor:
+    """moe_w4 with the softmax top-k routing done inside the gate_up kernel (no topk kernel)."""
+    T, H = x.shape
+    I = w2.shape[2] * 2
+    E = router_logits.shape[-1]
+    x = x.contiguous()
+    lg = router_logits.contiguous()
+    lg_f32 = lg.dtype == torch.float32
+    if not lg_f32 and lg.dtype != x.dtype:
+        lg = lg.float()
+        lg_f32 = True
+    emap = None
+    if expert_map is not None:
+        emap = expert_map if expert_map.dtype == torch.int32 else expert_map.to(torch.int32)
+    inter = torch.empty((T * top_k, I), dtype=x.dtype, device=x.device)
+    out = torch.empty((T, H), dtype=x.dtype, device=x.device)
+    ids = torch.empty((T, top_k), dtype=torch.int32, device=x.device)
+    tw = torch.empty((T, top_k), dtype=torch.float32, device=x.device)
+    if T == 0:
+        return out
+    _C.moe_w4(x.data_ptr(), x.stride(0), 0, 0, _ptr(emap), T, top_k, w13.data_ptr(), s13.data_ptr(), _ptr(z13),
+              w2.data_ptr(), s2.data_ptr(), _ptr(z2), zmode, inter.data_ptr(), out.data_ptr(), H, I, H, group, act,
+              x.dtype == torch.bfloat16, _stream(), lg.data_ptr(), int(lg_f32), E, int(renormalize), ids.data_ptr(),
+              tw.data_ptr())
+    return out
+
+
+def _moe_w4_route_fake(x, router_logits, top_k, renormalize, w13, s13, z13, w2, s2, z2, expert_map, zmode, group,
+                       act):
+    return torch.empty_like(x)
+
+
+direct_register_custom_op("moe_w4_route", _moe_w4_route, fake_impl=_moe_w4_route_fake, target_lib=strix_lib)
+
+
 # ------------------------------------------------------------------------------------------
 W8_GEMV_MAX_M = int(os.environ.get("VLLM_STRIX_W8_GEMV_MAX_M", "16"))
 

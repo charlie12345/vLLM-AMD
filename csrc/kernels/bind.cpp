@@ -41,7 +41,8 @@ void bind(py::module_& m) {
       [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t topk_ids, std::uintptr_t topk_w,
          std::uintptr_t expert_map, int T, int top_k, std::uintptr_t w13, std::uintptr_t s13, std::uintptr_t z13,
          std::uintptr_t w2, std::uintptr_t s2, std::uintptr_t z2, int zmode, std::uintptr_t inter, std::uintptr_t out,
-         std::int64_t out_stride, int I, int H, int G, int act, bool bf16, std::uintptr_t stream) {
+         std::int64_t out_stride, int I, int H, int G, int act, bool bf16, std::uintptr_t stream, std::uintptr_t logits,
+         int logits_f32, int E, int renorm, std::uintptr_t ids_out, std::uintptr_t w_out) {
         MoeW4 a;
         a.x = P<const std::uint16_t>(x);
         a.x_stride = x_stride;
@@ -65,9 +66,22 @@ void bind(py::module_& m) {
         a.G = G;
         a.act = act;
         a.bf16 = bf16;
+        a.logits = reinterpret_cast<const void*>(logits);
+        a.logits_f32 = logits_f32;
+        a.E = E;
+        a.renorm = renorm;
+        a.ids_out = P<std::int32_t>(ids_out);
+        a.w_out = P<float>(w_out);
         moe_w4(a, S(stream));
       },
-      "W4A16 fused MoE decode (gate_up+act, down+weighted combine).");
+      "W4A16 fused MoE decode (gate_up+act, down+weighted combine); optional fused softmax top-k routing.",
+      pybind11::arg("x"), pybind11::arg("x_stride"), pybind11::arg("topk_ids"), pybind11::arg("topk_w"),
+      pybind11::arg("expert_map"), pybind11::arg("T"), pybind11::arg("top_k"), pybind11::arg("w13"),
+      pybind11::arg("s13"), pybind11::arg("z13"), pybind11::arg("w2"), pybind11::arg("s2"), pybind11::arg("z2"),
+      pybind11::arg("zmode"), pybind11::arg("inter"), pybind11::arg("out"), pybind11::arg("out_stride"),
+      pybind11::arg("I"), pybind11::arg("H"), pybind11::arg("G"), pybind11::arg("act"), pybind11::arg("bf16"),
+      pybind11::arg("stream"), pybind11::arg("logits") = 0, pybind11::arg("logits_f32") = 0, pybind11::arg("E") = 0,
+      pybind11::arg("renorm") = 0, pybind11::arg("ids_out") = 0, pybind11::arg("w_out") = 0);
   m.def(
       "w4_dequant",
       [](std::uintptr_t w, std::uintptr_t scales, std::uintptr_t zeros, int zmode, std::uintptr_t out, int N, int K,

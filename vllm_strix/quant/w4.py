@@ -108,6 +108,43 @@ class StrixMoeWNA16Method(MoeWNA16Method):
         g = qc.group_size
         return _layer_fits(H, g) and _layer_fits(I, g)
 
+    # Fused routing (VLLM_STRIX_MOE_ROUTE=1, default OFF: measured 199 vs 188 us per MoE call, the
+    # top-k redone in all 768 gate_up blocks costs more than the separate topk launch). Layers become
+    # "monolithic", so the runner hands over router logits and the decode kernel does the top-k
+    # itself (one kernel launch + gap less per layer). Larger batches route with vLLM's fused_topk.
+    @property
+    def is_monolithic(self) -> bool:
+        return bool(getattr(self, "_strix_route", False)) or super().is_monolithic
+
+    def _route_ok(self, layer) -> bool:
+        if os.environ.get("VLLM_STRIX_MOE_ROUTE", "0") != "1" or super().is_monolithic:
+            return False
+        return (getattr(layer, "scoring_func", None) == "softmax" and not getattr(layer, "use_grouped_topk", True)
+                and getattr(layer, "custom_routing_function", 1) is None
+                and getattr(layer, "e_score_correction_bias", 1) is None
+                and float(getattr(layer, "routed_scaling_factor", 1.0) or 1.0) == 1.0
+                and not getattr(layer, "apply_router_weight_on_input", True)
+                and getattr(layer, "routing_sink", 1) is None
+                and getattr(layer, "eplb_state", None) is None and not getattr(layer, "enable_eplb", False)
+                and 0 < int(getattr(layer, "top_k", 0)) <= 8 and int(getattr(layer, "global_num_experts", 0)) <= 256)
+
+    def process_weights_after_loading(self, layer) -> None:
+        super().process_weights_after_loading(layer)
+        self._strix_route = self._route_ok(layer)
+
+    def apply_monolithic(self, layer, x, router_logits, input_ids=None, **kw):
+        if x.shape[0] <= vllm_strix.ops.MOE_MAX_T and self._fast_ok(layer, x, None):
+            return torch.ops.strix.moe_w4_route(
+                x, router_logits, layer.top_k, bool(layer.renormalize), layer.w13_qweight, layer.w13_scales,
+                layer.w13_qzeros if self.quant_config.has_zp else None, layer.w2_qweight, layer.w2_scales,
+                layer.w2_qzeros if self.quant_config.has_zp else None, layer.expert_map,
+                1 if self.quant_config.has_zp else 0, self.quant_config.group_size, 0)
+        from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
+
+        topk_weights, topk_ids, _ = fused_topk(x, router_logits, layer.top_k, bool(layer.renormalize),
+                                               scoring_func="softmax")
+        return self.apply(layer, x, topk_weights, topk_ids, None, None)
+
     def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
         if not self._fast_ok(layer, x, shared_experts):
             return super().apply(layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input)

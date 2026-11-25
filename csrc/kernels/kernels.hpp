@@ -46,6 +46,12 @@ struct MoeW4 {
   int I = 0, H = 0, G = 128;
   int act = 0;                        // 0 silu, 1 gelu(tanh)
   bool bf16 = false;
+  // Optional fused routing (softmax top-k from router logits inside the gate_up kernel). When
+  // logits is set, topk_ids / topk_w are ignored and ids_out / w_out receive the routing.
+  const void* logits = nullptr;       // [T][E], f32 or the activation dtype
+  int logits_f32 = 0, E = 0, renorm = 0;
+  std::int32_t* ids_out = nullptr;    // [T][top_k]
+  float* w_out = nullptr;             // [T][top_k]
 };
 
 struct W8Gemv {

@@ -62,6 +62,9 @@ for st in $STAGES; do
     moewmma)
       timeout 1200 $VPY tests/test_moe_wmma.py --bench > "$OUT/moewmma.txt" 2>&1; log "moewmma rc=$? $(grep -cE '^OK ' "$OUT/moewmma.txt") ok / $(grep -cE '^BAD' "$OUT/moewmma.txt") bad"
       ;;
+    moeroute)
+      timeout 600 $VPY tests/test_moe_route.py > "$OUT/moeroute.txt" 2>&1; log "moeroute rc=$? $(grep -c '^OK ' "$OUT/moeroute.txt") ok / $(grep -c '^BAD' "$OUT/moeroute.txt") bad"
+      ;;
     w4nr)
       timeout 600 $VPY tests/tune_w4_nr.py > "$OUT/w4nr.txt" 2>&1; log "w4nr rc=$?"
       ;;

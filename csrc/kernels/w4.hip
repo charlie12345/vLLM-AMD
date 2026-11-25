@@ -399,6 +399,79 @@ __global__ __launch_bounds__(kThreads) void w4_gemv_rr_kernel(
 }
 
 // ---------------------------------------------------------------------------------------------
+// Softmax top-k over one token's router logits, computed by a whole wave (vLLM topk_softmax
+// semantics: f32 softmax over all E experts, highest probability first, ties to the lower expert
+// index, optional renormalisation over the selected k). Every lane returns the same result.
+struct RouteArgs {
+  const void* logits;
+  int f32, E, renorm;
+  std::int32_t* ids_out;
+  float* w_out;
+};
+constexpr int kRouteMaxPerLane = 8;  // E <= 256
+constexpr int kRouteMaxK = 8;
+
+template <bool BF>
+__device__ inline int route_topk(const RouteArgs& ra, int t, int k, int slot, int* my_idx, float* my_w) {
+  // Returns the expert of `slot`; lane r (< k) also gets the r-th selection in my_idx / my_w.
+  // Fully unrolled with register-only state (runtime-indexed arrays would spill to scratch).
+  const int lane = threadIdx.x & 31;
+  float v[kRouteMaxPerLane];
+#pragma unroll
+  for (int j = 0; j < kRouteMaxPerLane; ++j) {
+    const int e = lane + 32 * j;
+    float x = -INFINITY;
+    if (e < ra.E) {
+      const std::int64_t off = static_cast<std::int64_t>(t) * ra.E + e;
+      x = ra.f32 ? static_cast<const float*>(ra.logits)[off]
+                 : Fmt<BF>::to_f(static_cast<const std::uint16_t*>(ra.logits)[off]);
+    }
+    v[j] = x;
+  }
+  float m = -INFINITY;
+#pragma unroll
+  for (int j = 0; j < kRouteMaxPerLane; ++j) m = fmaxf(m, v[j]);
+  for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
+  float sum = 0.f;
+#pragma unroll
+  for (int j = 0; j < kRouteMaxPerLane; ++j) {
+    const bool in = lane + 32 * j < ra.E;
+    v[j] = in ? expf(v[j] - m) : -1.f;  // -1: never selected
+    sum += in ? v[j] : 0.f;
+  }
+  for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+  const float inv = 1.f / sum;
+  float selsum = 0.f;
+  int e_slot = 0, mi = 0;
+  float mw = 0.f;
+#pragma unroll
+  for (int r = 0; r < kRouteMaxK; ++r) {
+    if (r < k) {
+      float bv = -2.f;
+      int bi = 0x7fffffff;
+#pragma unroll
+      for (int j = 0; j < kRouteMaxPerLane; ++j)
+        if (v[j] > bv) { bv = v[j]; bi = lane + 32 * j; }  // ascending index: the lowest wins ties
+      for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor(bv, o, 32);
+        const int oi = __shfl_xor(bi, o, 32);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+      }
+      const float p = bv * inv;
+      selsum += p;
+      if (r == slot) e_slot = bi;
+      if (r == lane) { mi = bi; mw = p; }
+#pragma unroll
+      for (int j = 0; j < kRouteMaxPerLane; ++j)
+        if (lane + 32 * j == bi) v[j] = -2.f;
+    }
+  }
+  if (ra.renorm) mw /= selsum;
+  *my_idx = mi;
+  *my_w = mw;
+  return e_slot;
+}
+
 // MoE gate_up + activation. One block = 32 intermediate rows of one (token, slot) pair.
 // w13 rows [0, I) are the gate projection, [I, 2I) the up projection.
 // inter[p][i] = act(gate_i) * up_i, act = silu (0) or gelu_tanh (1).
@@ -407,9 +480,28 @@ __global__ __launch_bounds__(kThreads) void moe_w4_gate_up_kernel(
     const std::uint16_t* __restrict__ x, std::int64_t x_stride, const std::int32_t* __restrict__ topk_ids,
     const std::int32_t* __restrict__ expert_map, int top_k, const std::uint8_t* __restrict__ w13,
     const std::uint16_t* __restrict__ s13, const std::uint8_t* __restrict__ z13, int zmode,
-    std::uint16_t* __restrict__ inter, int I, int H, int G, int act) {
+    std::uint16_t* __restrict__ inter, int I, int H, int G, int act, RouteArgs ra) {
   const int pair = blockIdx.y;
-  int e = topk_ids[pair];
+  int e;
+  if (ra.logits) {
+    // wave 0 routes, the block shares its slot's expert through LDS
+    __shared__ int s_e;
+    const int t = pair / top_k, slot = pair % top_k;
+    if (threadIdx.x < 32) {
+      int my_idx;
+      float my_w;
+      const int es = route_topk<BF>(ra, t, top_k, slot, &my_idx, &my_w);
+      if (threadIdx.x == 0) s_e = es;
+      if (blockIdx.x == 0 && slot == 0 && threadIdx.x < top_k) {  // one block per token publishes it
+        ra.ids_out[t * top_k + threadIdx.x] = my_idx;
+        ra.w_out[t * top_k + threadIdx.x] = my_w;
+      }
+    }
+    __syncthreads();
+    e = s_e;
+  } else {
+    e = topk_ids[pair];
+  }
   if (expert_map) e = e < 0 ? -1 : expert_map[e];
   constexpr int rows_per_block = (kThreads / 32) * (32 / LPR);
   const int lane = threadIdx.x % LPR;
@@ -684,10 +776,12 @@ void launch_gate_up(const MoeW4& a, hipStream_t s) {
   const dim3 g((a.I + rows_per_block<LPR>() - 1) / rows_per_block<LPR>(), a.T * a.top_k);
   if (xlds_enabled() && a.H <= 16384)
     hipLaunchKernelGGL((moe_w4_gate_up_kernel<BF, LPR, true>), g, dim3(kThreads), a.H * 2, s, a.x, a.x_stride,
-                       a.topk_ids, a.expert_map, a.top_k, a.w13, a.s13, a.z13, a.zmode, a.inter, a.I, a.H, a.G, a.act);
+                       a.topk_ids, a.expert_map, a.top_k, a.w13, a.s13, a.z13, a.zmode, a.inter, a.I, a.H, a.G, a.act,
+                       RouteArgs{a.logits, a.logits_f32, a.E, a.renorm, a.ids_out, a.w_out});
   else
     hipLaunchKernelGGL((moe_w4_gate_up_kernel<BF, LPR>), g, dim3(kThreads), 0, s, a.x, a.x_stride, a.topk_ids,
-                       a.expert_map, a.top_k, a.w13, a.s13, a.z13, a.zmode, a.inter, a.I, a.H, a.G, a.act);
+                       a.expert_map, a.top_k, a.w13, a.s13, a.z13, a.zmode, a.inter, a.I, a.H, a.G, a.act,
+                       RouteArgs{a.logits, a.logits_f32, a.E, a.renorm, a.ids_out, a.w_out});
 }
 
 template <bool BF, int LPR>
@@ -715,7 +809,12 @@ int env_int(const char* name, int dflt) {
 //                          104/108/116/132 = slot-parallel kernel with LPR = value - 100
 //   VLLM_STRIX_MOE_PHASE   benchmark only: 1 = gate_up only, 2 = down only
 template <bool BF>
-void launch_moe(const MoeW4& a, hipStream_t s) {
+void launch_moe(const MoeW4& a_in, hipStream_t s) {
+  MoeW4 a = a_in;
+  if (a.logits) {  // down reads the routing gate_up published
+    a.topk_ids = a.ids_out;
+    a.topk_w = a.w_out;
+  }
   const int phase = env_int("VLLM_STRIX_MOE_PHASE", 0);
   if (phase != 2) {
     int gl = env_int("VLLM_STRIX_MOE_GU_LPR", 0);
@@ -825,6 +924,8 @@ void w4_gemv(const W4Gemv& a, hipStream_t s) {
 void moe_w4(const MoeW4& a, hipStream_t s) {
   validate(a.H, a.G);
   validate(a.I, a.G);
+  if (a.logits && (a.E <= 0 || a.E > 32 * kRouteMaxPerLane || a.top_k > kRouteMaxK || !a.ids_out || !a.w_out))
+    throw std::invalid_argument("strix_kernels: moe_w4 fused routing needs E <= 256, top_k <= 8 and outputs");
   if (a.T <= 0) return;
   if (a.bf16) launch_moe<true>(a, s);
   else launch_moe<false>(a, s);
