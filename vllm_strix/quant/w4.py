@@ -131,6 +131,63 @@ class StrixMoeWNA16Method(MoeWNA16Method):
     def process_weights_after_loading(self, layer) -> None:
         super().process_weights_after_loading(layer)
         self._strix_route = self._route_ok(layer)
+        if os.environ.get("VLLM_STRIX_MOE_W3", "0") == "1":
+            self._to_w3(layer)
+            self._strix_route = False  # the fused-routing kernel is int4
+
+    # 3-bit experts (VLLM_STRIX_MOE_W3=1, LOSSY): the int4 experts are dequantised and requantised to
+    # 3 bits (round to nearest, per-group min/max, same group size), packed as NK3 and the int4
+    # copies freed. Decode: strix::moe_w3; prefill: moe_wmma bfmt 3. Validate quality on a real
+    # checkpoint before use.
+    def _to_w3(self, layer) -> None:
+        from vllm_strix import _C
+        from vllm_strix.w3pack import pack_nk3, requant3
+
+        qc = self.quant_config
+        if qc.weight_bits != 4:
+            return
+        G = qc.group_size
+        has_zp = qc.has_zp
+        dt = layer.w13_scales.dtype
+        bf16 = dt == torch.bfloat16
+        stream = torch.cuda.current_stream().cuda_stream
+
+        def convert(qw, sc, zp):
+            E, N, Kh = qw.shape
+            K = Kh * 2
+            lo = torch.empty(E, N, K // 4, dtype=torch.uint8, device=qw.device)
+            hi = torch.empty(E, N, K // 8, dtype=torch.uint8, device=qw.device)
+            s3 = torch.empty(E, N, K // G, dtype=dt, device=qw.device)
+            z3 = torch.empty(E, N, K // G, dtype=torch.uint8, device=qw.device)
+            chunk = 16
+            for e0 in range(0, E, chunk):
+                e1 = min(E, e0 + chunk)
+                deq = torch.empty(e1 - e0, N, K, dtype=dt, device=qw.device)
+                for e in range(e0, e1):
+                    _C.w4_dequant(qw[e].data_ptr(), sc[e].data_ptr(), zp[e].data_ptr() if has_zp else 0,
+                                  1 if has_zp else 0, deq[e - e0].data_ptr(), N, K, G, bf16, stream)
+                q, ss, zz = requant3(deq, G, dt)
+                l, h = pack_nk3(q)
+                lo[e0:e1], hi[e0:e1], s3[e0:e1], z3[e0:e1] = l, h, ss, zz
+                del deq, q, l, h
+            return lo, hi, s3, z3
+
+        w13 = convert(layer.w13_qweight.data, layer.w13_scales.data, layer.w13_qzeros.data if has_zp else None)
+        w2 = convert(layer.w2_qweight.data, layer.w2_scales.data, layer.w2_qzeros.data if has_zp else None)
+        layer.strix3 = (w13, w2, G)
+        empty = lambda t: torch.empty(0, dtype=t.dtype, device=t.device)  # noqa: E731
+        for name in ("w13_qweight", "w2_qweight", "w13_scales", "w2_scales", "w13_qzeros", "w2_qzeros"):
+            if hasattr(layer, name) and getattr(layer, name) is not None:
+                getattr(layer, name).data = empty(getattr(layer, name).data)
+        torch.cuda.empty_cache()
+
+    def _apply_w3(self, layer, x, topk_weights, topk_ids):
+        (lo13, hi13, s13, z13), (lo2, hi2, s2, z2), G = layer.strix3
+        if x.shape[0] <= vllm_strix.ops.MOE_MAX_T:
+            return torch.ops.strix.moe_w3(x, topk_weights, topk_ids, lo13, hi13, s13, z13, lo2, hi2, s2, z2,
+                                          layer.expert_map, G)
+        return torch.ops.strix.moe_wmma(x, topk_weights, topk_ids, lo13, s13, z13, lo2, s2, z2, layer.expert_map,
+                                        layer.global_num_experts, 3, 2, G, 128, 128, -1, hi13, hi2)
 
     def apply_monolithic(self, layer, x, router_logits, input_ids=None, **kw):
         if x.shape[0] <= vllm_strix.ops.MOE_MAX_T and self._fast_ok(layer, x, None):
@@ -146,6 +203,10 @@ class StrixMoeWNA16Method(MoeWNA16Method):
         return self.apply(layer, x, topk_weights, topk_ids, None, None)
 
     def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
+        if getattr(layer, "strix3", None) is not None:
+            if shared_experts is not None:
+                raise NotImplementedError("strix W3 experts with shared experts")
+            return self._apply_w3(layer, x, topk_weights, topk_ids)
         if not self._fast_ok(layer, x, shared_experts):
             return super().apply(layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input)
         has_zp = self.quant_config.has_zp

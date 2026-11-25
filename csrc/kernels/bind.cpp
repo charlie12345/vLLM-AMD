@@ -153,9 +153,10 @@ void bind(py::module_& m) {
       [](std::uintptr_t A, std::int64_t a_stride, std::uintptr_t sorted_ids, std::uintptr_t expert_ids,
          std::uintptr_t ntp, int em_blocks, int num_valid, int a_div, std::uintptr_t W, std::uintptr_t scales,
          std::uintptr_t zeros, int bfmt, int zmode, int G, int bn, int bk, std::uintptr_t topk_w, std::uintptr_t C,
-         std::int64_t c_stride, int N, int K, bool bf16, int cfg, std::uintptr_t stream) {
+         std::int64_t c_stride, int N, int K, bool bf16, int cfg, std::uintptr_t stream, std::uintptr_t W_hi) {
         MoeWmma m;
         m.cfg = cfg;
+        m.W_hi = P<const std::uint8_t>(W_hi);
         m.A = P<const std::uint16_t>(A);
         m.a_stride = a_stride;
         m.sorted_ids = P<const std::int32_t>(sorted_ids);
@@ -180,7 +181,7 @@ void bind(py::module_& m) {
         m.bf16 = bf16;
         moe_wmma(m, S(stream));
       },
-      "Grouped MoE GEMM (WMMA, in-register dequant) for prefill.");
+      "Grouped MoE GEMM (WMMA, in-register dequant) for prefill.", pybind11::arg("A"), pybind11::arg("a_stride"), pybind11::arg("sorted_ids"), pybind11::arg("expert_ids"), pybind11::arg("ntp"), pybind11::arg("em_blocks"), pybind11::arg("num_valid"), pybind11::arg("a_div"), pybind11::arg("W"), pybind11::arg("scales"), pybind11::arg("zeros"), pybind11::arg("bfmt"), pybind11::arg("zmode"), pybind11::arg("G"), pybind11::arg("bn"), pybind11::arg("bk"), pybind11::arg("topk_w"), pybind11::arg("C"), pybind11::arg("c_stride"), pybind11::arg("N"), pybind11::arg("K"), pybind11::arg("bf16"), pybind11::arg("cfg"), pybind11::arg("stream"), pybind11::arg("W_hi") = 0);
   m.def("moe_wmma_bm", &moe_wmma_bm);
   m.def("moe_align_split", [](std::uintptr_t ids, int nv, int E, std::uintptr_t emap, std::uintptr_t s_full,
                               std::uintptr_t e_full, std::uintptr_t ntp_full, std::uintptr_t s_tail, std::uintptr_t e_tail,
@@ -235,6 +236,51 @@ void bind(py::module_& m) {
       pybind11::arg("head_dim"), pybind11::arg("block_size"), pybind11::arg("num_seqs"),
       pybind11::arg("max_query_len"), pybind11::arg("sm_scale"), pybind11::arg("bf16"), pybind11::arg("stream"),
       pybind11::arg("layout") = 0, pybind11::arg("kc_tok") = 0, pybind11::arg("vc_tok") = 0);
+  m.def("w3_gemv", [](std::uintptr_t x, std::uintptr_t lo, std::uintptr_t hi, std::uintptr_t sc, std::uintptr_t z,
+                      std::uintptr_t out, int N, int K, int G, bool bf16, std::uintptr_t stream) {
+    W3Gemv a;
+    a.x = P<const std::uint16_t>(x);
+    a.lo = P<const std::uint8_t>(lo);
+    a.hi = P<const std::uint8_t>(hi);
+    a.s = P<const std::uint16_t>(sc);
+    a.z = P<const std::uint8_t>(z);
+    a.out = P<std::uint16_t>(out);
+    a.N = N;
+    a.K = K;
+    a.G = G;
+    a.bf16 = bf16;
+    w3_gemv(a, S(stream));
+  });
+  m.def("moe_w3", [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t topk_ids, std::uintptr_t topk_w,
+                     std::uintptr_t expert_map, int T, int top_k, std::uintptr_t lo13, std::uintptr_t hi13,
+                     std::uintptr_t s13, std::uintptr_t z13, std::uintptr_t lo2, std::uintptr_t hi2, std::uintptr_t s2,
+                     std::uintptr_t z2, std::uintptr_t inter, std::uintptr_t out, std::int64_t out_stride, int I, int H,
+                     int G, bool bf16, std::uintptr_t stream) {
+    MoeW3 a;
+    a.x = P<const std::uint16_t>(x);
+    a.x_stride = x_stride;
+    a.topk_ids = P<const std::int32_t>(topk_ids);
+    a.topk_w = P<const float>(topk_w);
+    a.expert_map = P<const std::int32_t>(expert_map);
+    a.T = T;
+    a.top_k = top_k;
+    a.lo13 = P<const std::uint8_t>(lo13);
+    a.hi13 = P<const std::uint8_t>(hi13);
+    a.s13 = P<const std::uint16_t>(s13);
+    a.z13 = P<const std::uint8_t>(z13);
+    a.lo2 = P<const std::uint8_t>(lo2);
+    a.hi2 = P<const std::uint8_t>(hi2);
+    a.s2 = P<const std::uint16_t>(s2);
+    a.z2 = P<const std::uint8_t>(z2);
+    a.inter = P<std::uint16_t>(inter);
+    a.out = P<std::uint16_t>(out);
+    a.out_stride = out_stride;
+    a.I = I;
+    a.H = H;
+    a.G = G;
+    a.bf16 = bf16;
+    moe_w3(a, S(stream));
+  });
   m.def("w4_tune", [](int variant, std::uintptr_t x, std::uintptr_t w, std::uintptr_t s, std::uintptr_t z, std::uintptr_t out,
                       int N, int K, int G, std::uintptr_t stream) {
     w4_tune(variant, P<const std::uint16_t>(x), P<const std::uint8_t>(w), P<const std::uint16_t>(s),

@@ -108,6 +108,7 @@ struct MoeWmma {
   int N = 0, K = 0;
   bool bf16 = false;
   int cfg = 0;                          // tile configuration (see moe_wmma.hip)
+  const std::uint8_t* W_hi = nullptr;   // bfmt 3 (NK3) high bit plane
 };
 void moe_wmma(const MoeWmma& m, hipStream_t s);
 int moe_wmma_bm(int cfg);
@@ -145,6 +146,42 @@ struct AttnPrefill {
   bool bf16 = false;
 };
 void attn_prefill(const AttnPrefill& p, hipStream_t s);
+
+// 3-bit (NK3 layout, see w3.hip) single-token GEMV and MoE decode.
+struct W3Gemv {
+  const std::uint16_t* x = nullptr;
+  const std::uint8_t* lo = nullptr;   // [N][K/4]
+  const std::uint8_t* hi = nullptr;   // [N][K/8]
+  const std::uint16_t* s = nullptr;   // [N][K/G]
+  const std::uint8_t* z = nullptr;    // [N][K/G]
+  std::uint16_t* out = nullptr;
+  int N = 0, K = 0, G = 128;
+  bool bf16 = false;
+};
+void w3_gemv(const W3Gemv& a, hipStream_t s);
+
+struct MoeW3 {
+  const std::uint16_t* x = nullptr;
+  std::int64_t x_stride = 0;
+  const std::int32_t* topk_ids = nullptr;
+  const float* topk_w = nullptr;
+  const std::int32_t* expert_map = nullptr;
+  int T = 0, top_k = 0;
+  const std::uint8_t* lo13 = nullptr;   // [E][2I][H/4]
+  const std::uint8_t* hi13 = nullptr;   // [E][2I][H/8]
+  const std::uint16_t* s13 = nullptr;   // [E][2I][H/G]
+  const std::uint8_t* z13 = nullptr;    // [E][2I][H/G]
+  const std::uint8_t* lo2 = nullptr;    // [E][H][I/4]
+  const std::uint8_t* hi2 = nullptr;    // [E][H][I/8]
+  const std::uint16_t* s2 = nullptr;    // [E][H][I/G]
+  const std::uint8_t* z2 = nullptr;     // [E][H][I/G]
+  std::uint16_t* inter = nullptr;       // [T*top_k][I]
+  std::uint16_t* out = nullptr;
+  std::int64_t out_stride = 0;
+  int I = 0, H = 0, G = 128;
+  bool bf16 = false;
+};
+void moe_w3(const MoeW3& a, hipStream_t s);
 
 void bind(pybind11::module_& m);
 

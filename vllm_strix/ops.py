@@ -273,8 +273,11 @@ def _moe_wmma(
     bn: int,
     bk: int,
     cfg: int,
+    w13_hi: torch.Tensor | None = None,
+    w2_hi: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """bfmt 0: int4 NK4 (w13 [E][2I][H/2]); 1: fp8 block (w13 [E][2I][H]); 2: int8 per-channel.
+    """bfmt 0: int4 NK4 (w13 [E][2I][H/2]); 1: fp8 block (w13 [E][2I][H]); 2: int8 per-channel;
+    3: int3 NK3 (w13 = low plane [E][2I][H/4], w13_hi = high plane [E][2I][H/8], u8 zeros per group).
     cfg: tile configuration (csrc/kernels/moe_wmma.hip), -1 = pick from the batch."""
     from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_block_size
 
@@ -283,10 +286,12 @@ def _moe_wmma(
     E = w13.shape[0]
     N13 = w13.shape[1]
     I = N13 // 2
+    if bfmt == 3:  # w2 low plane [E][H][I/4]
+        assert w13_hi is not None and w2_hi is not None
     x = x.contiguous()
     bf16 = x.dtype == torch.bfloat16
     num_align = E if expert_map is None else global_num_experts
-    kgran = group if bfmt == 0 else (bk if bfmt == 1 else 64)
+    kgran = group if bfmt in (0, 3) else (bk if bfmt == 1 else 64)
     if H % 64 or I % 64:
         kgran = 32
     nv = T * top_k
@@ -324,18 +329,59 @@ def _moe_wmma(
     for sid, eid, ntp_ptr, blocks, c in plans:
         _C.moe_wmma(x.data_ptr(), x.stride(0), sid.data_ptr(), eid.data_ptr(), ntp_ptr, blocks, nv, top_k,
                     w13.data_ptr(), s13.data_ptr(), _ptr(z13), bfmt, zmode, group, bn, bk, 0, c1.data_ptr(),
-                    c1.stride(0), N13, H, bf16, c, s)
+                    c1.stride(0), N13, H, bf16, c, s, _ptr(w13_hi))
     torch.ops._C.silu_and_mul(inter, c1)
     for sid, eid, ntp_ptr, blocks, c in plans:
         _C.moe_wmma(inter.data_ptr(), inter.stride(0), sid.data_ptr(), eid.data_ptr(), ntp_ptr, blocks, nv, 1,
                     w2.data_ptr(), s2.data_ptr(), _ptr(z2), bfmt, zmode, group, bn, bk, tw.data_ptr(), c3.data_ptr(),
-                    c3.stride(0), H, I, bf16, c, s)
+                    c3.stride(0), H, I, bf16, c, s, _ptr(w2_hi))
     return c3.view(T, top_k, H).sum(dim=1, dtype=torch.float32).to(x.dtype)
 
 
 def _moe_wmma_fake(x, topk_weights, topk_ids, w13, s13, z13, w2, s2, z2, expert_map, global_num_experts, bfmt, zmode,
-                   group, bn, bk, cfg):
+                   group, bn, bk, cfg, w13_hi=None, w2_hi=None):
     return torch.empty_like(x)
 
 
 direct_register_custom_op("moe_wmma", _moe_wmma, fake_impl=_moe_wmma_fake, target_lib=strix_lib)
+
+
+# ------------------------------------------------------------------------------------------
+# 3-bit (NK3) MoE decode (csrc/kernels/w3.hip).
+def _moe_w3(
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    lo13: torch.Tensor,
+    hi13: torch.Tensor,
+    s13: torch.Tensor,
+    z13: torch.Tensor,
+    lo2: torch.Tensor,
+    hi2: torch.Tensor,
+    s2: torch.Tensor,
+    z2: torch.Tensor,
+    expert_map: torch.Tensor | None,
+    group: int,
+) -> torch.Tensor:
+    T, H = x.shape
+    top_k = topk_ids.shape[1]
+    I = lo2.shape[2] * 4
+    x = x.contiguous()
+    ids = (topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)).contiguous()
+    tw = (topk_weights if topk_weights.dtype == torch.float32 else topk_weights.float()).contiguous()
+    emap = None if expert_map is None else (expert_map if expert_map.dtype == torch.int32 else expert_map.to(torch.int32))
+    inter = torch.empty((T * top_k, I), dtype=x.dtype, device=x.device)
+    out = torch.empty((T, H), dtype=x.dtype, device=x.device)
+    if T == 0:
+        return out
+    _C.moe_w3(x.data_ptr(), x.stride(0), ids.data_ptr(), tw.data_ptr(), _ptr(emap), T, top_k, lo13.data_ptr(),
+              hi13.data_ptr(), s13.data_ptr(), z13.data_ptr(), lo2.data_ptr(), hi2.data_ptr(), s2.data_ptr(),
+              z2.data_ptr(), inter.data_ptr(), out.data_ptr(), H, I, H, group, x.dtype == torch.bfloat16, _stream())
+    return out
+
+
+def _moe_w3_fake(x, topk_weights, topk_ids, lo13, hi13, s13, z13, lo2, hi2, s2, z2, expert_map, group):
+    return torch.empty_like(x)
+
+
+direct_register_custom_op("moe_w3", _moe_w3, fake_impl=_moe_w3_fake, target_lib=strix_lib)
