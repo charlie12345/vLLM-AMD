@@ -131,7 +131,10 @@ class StrixMoeWNA16Method(MoeWNA16Method):
     def process_weights_after_loading(self, layer) -> None:
         super().process_weights_after_loading(layer)
         self._strix_route = self._route_ok(layer)
-        if os.environ.get("VLLM_STRIX_MOE_W3", "0") == "1":
+        if os.environ.get("VLLM_STRIX_W3_MLX"):
+            self._from_mlx(layer, os.environ["VLLM_STRIX_W3_MLX"])
+            self._strix_route = False
+        elif os.environ.get("VLLM_STRIX_MOE_W3", "0") == "1":
             self._to_w3(layer)
             self._strix_route = False  # the fused-routing kernel is int4
 
@@ -184,13 +187,84 @@ class StrixMoeWNA16Method(MoeWNA16Method):
                 getattr(layer, name).data = empty(getattr(layer, name).data)
         torch.cuda.empty_cache()
 
+    # Distilled 3-bit experts from an MLX checkpoint (VLLM_STRIX_W3_MLX=<dir>, e.g.
+    # mlx-community/Qwen3-235B-A22B-Instruct-2507-3bit-DWQ): this rank's slices of switch_mlp
+    # gate/up (rows) and down (input columns) are converted to NK3 + float bias; the int4 experts
+    # loaded from the main checkpoint are freed. Attention etc. stay on the main checkpoint.
+    def _from_mlx(self, layer, mlx_dir: str) -> None:
+        import json
+        import re
+
+        from safetensors import safe_open
+        from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
+        from vllm_strix.mlx3 import mlx_to_nk3
+
+        m = re.search(r"layers\.(\d+)\.", getattr(layer, "layer_name", "") or "")
+        if m is None:
+            raise RuntimeError(f"strix W3 MLX: cannot find the layer index in {getattr(layer, 'layer_name', None)}")
+        li = int(m.group(1))
+        idx = getattr(StrixMoeWNA16Method, "_mlx_index", None)
+        if idx is None:
+            idx = json.load(open(os.path.join(mlx_dir, "model.safetensors.index.json")))["weight_map"]
+            StrixMoeWNA16Method._mlx_index = idx
+        tp, r = get_tensor_model_parallel_world_size(), get_tensor_model_parallel_rank()
+        dt = layer.w13_scales.dtype
+        dev = layer.w13_scales.device
+        H = layer.hidden_size if hasattr(layer, "hidden_size") else None
+
+        def get(name, sl=None):
+            fn = os.path.join(mlx_dir, idx[name])
+            with safe_open(fn, "pt") as f:
+                if sl is None:
+                    return f.get_tensor(name)
+                return f.get_slice(name)[sl]
+
+        pre = f"model.layers.{li}.mlp.switch_mlp."
+        planes = {}
+        for proj in ("gate_proj", "up_proj"):
+            shp = None
+            with safe_open(os.path.join(mlx_dir, idx[pre + proj + ".weight"]), "pt") as f:
+                shp = f.get_slice(pre + proj + ".weight").get_shape()
+            n_full = shp[1]
+            n = n_full // tp
+            rows = slice(r * n, (r + 1) * n)
+            w = get(pre + proj + ".weight", (slice(None), rows)).to(dev)
+            sc = get(pre + proj + ".scales", (slice(None), rows)).to(dev)
+            bi = get(pre + proj + ".biases", (slice(None), rows)).to(dev)
+            K = shp[2] * 32 // 3
+            planes[proj] = mlx_to_nk3(w, sc, bi, K, dt)
+            del w, sc, bi
+        # down: [E, H, I_full*3/32] -> this rank's input columns (word aligned: I_tp*3/32 words)
+        w = get(pre + "down_proj.weight")
+        sc = get(pre + "down_proj.scales")
+        bi = get(pre + "down_proj.biases")
+        i_full = w.shape[2] * 32 // 3
+        i_tp = i_full // tp
+        G = i_full // sc.shape[2]
+        wcols = slice(r * i_tp * 3 // 32, (r + 1) * i_tp * 3 // 32)
+        gcols = slice(r * i_tp // G, (r + 1) * i_tp // G)
+        planes["down_proj"] = mlx_to_nk3(w[..., wcols].contiguous().to(dev), sc[..., gcols].contiguous().to(dev),
+                                         bi[..., gcols].contiguous().to(dev), i_tp, dt)
+        del w, sc, bi
+        g, u, d = planes["gate_proj"], planes["up_proj"], planes["down_proj"]
+        w13 = tuple(torch.cat([a, b], 1).contiguous() for a, b in zip(g, u))  # lo, hi, s, b: gate rows then up
+        layer.strix3 = ((w13[0], w13[1], w13[2], None), (d[0], d[1], d[2], None), G)
+        layer.strix3_bias = (w13[3], d[3])
+        empty = lambda t: torch.empty(0, dtype=t.dtype, device=t.device)  # noqa: E731
+        for name in ("w13_qweight", "w2_qweight", "w13_scales", "w2_scales", "w13_qzeros", "w2_qzeros"):
+            if hasattr(layer, name) and getattr(layer, name) is not None:
+                getattr(layer, name).data = empty(getattr(layer, name).data)
+        torch.cuda.empty_cache()
+
     def _apply_w3(self, layer, x, topk_weights, topk_ids):
         (lo13, hi13, s13, z13), (lo2, hi2, s2, z2), G = layer.strix3
+        b13, b2 = getattr(layer, "strix3_bias", (None, None))
         if x.shape[0] <= vllm_strix.ops.MOE_MAX_T:
             return torch.ops.strix.moe_w3(x, topk_weights, topk_ids, lo13, hi13, s13, z13, lo2, hi2, s2, z2,
-                                          layer.expert_map, G)
+                                          layer.expert_map, G, b13, b2)
         return torch.ops.strix.moe_wmma(x, topk_weights, topk_ids, lo13, s13, z13, lo2, s2, z2, layer.expert_map,
-                                        layer.global_num_experts, 3, 2, G, 128, 128, -1, hi13, hi2)
+                                        layer.global_num_experts, 4 if b13 is not None else 3, 2, G, 128, 128, -1,
+                                        hi13, hi2, b13, b2)
 
     def apply_monolithic(self, layer, x, router_logits, input_ids=None, **kw):
         if x.shape[0] <= vllm_strix.ops.MOE_MAX_T and self._fast_ok(layer, x, None):

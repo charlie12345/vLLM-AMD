@@ -102,11 +102,31 @@ __device__ inline float reduce_lanes(float v) {
   return v;
 }
 
+// Sum of 64 activations (exact pairs against 1.0).
+template <bool BF>
+__device__ inline float sum64(const std::uint16_t* x) {
+  constexpr std::uint32_t one2 = BF ? 0x3F803F80u : 0x3C003C00u;
+  const uint4* xp = reinterpret_cast<const uint4*>(x);
+  float acc = 0.f;
+#pragma unroll
+  for (int v = 0; v < 8; ++v) {
+    const uint4 xv = xp[v];
+    acc = F3<BF>::dot(one2, xv.x, acc);
+    acc = F3<BF>::dot(one2, xv.y, acc);
+    acc = F3<BF>::dot(one2, xv.z, acc);
+    acc = F3<BF>::dot(one2, xv.w, acc);
+  }
+  return acc;
+}
+
 // NR rows; XPER: each row has its own activation row (MoE down), else they share x[0].
-template <bool BF, int NR, int LPR, int INF, bool XPER>
+// BIAS: float per-group bias (MLX affine, w = s*q + b) in b_row instead of the u8 zero point:
+// acc += s * sum(q*x) + b * sum(x) over each group.
+template <bool BF, int NR, int LPR, int INF, bool XPER, bool BIAS = false>
 __device__ inline void rows_dot3(const std::uint8_t* const* lo_row, const std::uint8_t* const* hi_row,
                                  const std::uint16_t* const* s_row, const std::uint8_t* const* z_row, int K, int G,
-                                 const std::uint16_t* const* x, int lane, float* acc) {
+                                 const std::uint16_t* const* x, int lane, float* acc,
+                                 const std::uint16_t* const* b_row = nullptr) {
   constexpr int kstep = LPR * kKPerLane;
   for (int kb = lane * kKPerLane; kb < K; kb += kstep * INF) {
     uint4 lo[NR][INF];
@@ -127,12 +147,25 @@ __device__ inline void rows_dot3(const std::uint8_t* const* lo_row, const std::u
       const int k0 = kb + u * kstep;
       if (k0 < K) {
         const int g = k0 / G;
+        if constexpr (BIAS) {
+          float sx_shared = 0.f;
+          if constexpr (!XPER) sx_shared = sum64<BF>(x[0] + k0);
 #pragma unroll
-        for (int r = 0; r < NR; ++r) {
-          const float sc = F3<BF>::to_f(s_row[r][g]);
-          const std::uint32_t zb = F3<BF>::base + z_row[r][g];
-          const float part = dot64<BF>(lo[r][u], hi[r][u], zb | (zb << 16), x[XPER ? r : 0] + k0, 0.f);
-          acc[r] += part * sc;
+          for (int r = 0; r < NR; ++r) {
+            const float sc = F3<BF>::to_f(s_row[r][g]);
+            const float bi = F3<BF>::to_f(b_row[r][g]);
+            const float sx = XPER ? sum64<BF>(x[r] + k0) : sx_shared;
+            const float part = dot64<BF>(lo[r][u], hi[r][u], F3<BF>::base | (F3<BF>::base << 16), x[XPER ? r : 0] + k0, 0.f);
+            acc[r] += part * sc + sx * bi;
+          }
+        } else {
+#pragma unroll
+          for (int r = 0; r < NR; ++r) {
+            const float sc = F3<BF>::to_f(s_row[r][g]);
+            const std::uint32_t zb = F3<BF>::base + z_row[r][g];
+            const float part = dot64<BF>(lo[r][u], hi[r][u], zb | (zb << 16), x[XPER ? r : 0] + k0, 0.f);
+            acc[r] += part * sc;
+          }
         }
       }
     }
@@ -166,12 +199,12 @@ __global__ __launch_bounds__(kThreads) void w3_gemv_kernel(const std::uint16_t* 
 }
 
 // MoE gate_up + SiLU: gate row i and up row i+I of the slot's expert together.
-template <bool BF, int LPR, int INF>
+template <bool BF, int LPR, int INF, bool BIAS = false>
 __global__ __launch_bounds__(kThreads) void moe_w3_gate_up_kernel(
     const std::uint16_t* __restrict__ x, std::int64_t x_stride, const std::int32_t* __restrict__ topk_ids,
     const std::int32_t* __restrict__ expert_map, int top_k, const std::uint8_t* __restrict__ lo,
     const std::uint8_t* __restrict__ hi, const std::uint16_t* __restrict__ s, const std::uint8_t* __restrict__ z,
-    std::uint16_t* __restrict__ inter, int I, int H, int G) {
+    std::uint16_t* __restrict__ inter, int I, int H, int G, const std::uint16_t* __restrict__ bias) {
   const int pair = blockIdx.y;
   int e = topk_ids[pair];
   if (expert_map) e = e < 0 ? -1 : expert_map[e];
@@ -188,10 +221,11 @@ __global__ __launch_bounds__(kThreads) void moe_w3_gate_up_kernel(
   const std::uint8_t* lr[2] = {lo + r0 * (H / 4), lo + r1 * (H / 4)};
   const std::uint8_t* hr[2] = {hi + r0 * (H / 8), hi + r1 * (H / 8)};
   const std::uint16_t* sr[2] = {s + r0 * groups, s + r1 * groups};
-  const std::uint8_t* zr[2] = {z + r0 * groups, z + r1 * groups};
+  const std::uint8_t* zr[2] = {BIAS ? nullptr : z + r0 * groups, BIAS ? nullptr : z + r1 * groups};
+  const std::uint16_t* br[2] = {BIAS ? bias + r0 * groups : nullptr, BIAS ? bias + r1 * groups : nullptr};
   const std::uint16_t* xr[1] = {x + static_cast<std::int64_t>(pair / top_k) * x_stride};
   float acc[2] = {0.f, 0.f};
-  rows_dot3<BF, 2, LPR, INF, false>(lr, hr, sr, zr, H, G, xr, lane, acc);
+  rows_dot3<BF, 2, LPR, INF, false, BIAS>(lr, hr, sr, zr, H, G, xr, lane, acc, br);
   const float gs = reduce_lanes<LPR>(acc[0]);
   const float us = reduce_lanes<LPR>(acc[1]);
   if (i < I && lane == 0) {
@@ -202,12 +236,13 @@ __global__ __launch_bounds__(kThreads) void moe_w3_gate_up_kernel(
 }
 
 // MoE down + weighted combine over the token's slots (ascending slot order).
-template <bool BF, int LPR, int INF>
+template <bool BF, int LPR, int INF, bool BIAS = false>
 __global__ __launch_bounds__(kThreads) void moe_w3_down_kernel(
     const std::uint16_t* __restrict__ inter, const std::int32_t* __restrict__ topk_ids,
     const float* __restrict__ topk_w, const std::int32_t* __restrict__ expert_map, int top_k,
     const std::uint8_t* __restrict__ lo, const std::uint8_t* __restrict__ hi, const std::uint16_t* __restrict__ s,
-    const std::uint8_t* __restrict__ z, std::uint16_t* __restrict__ out, std::int64_t out_stride, int I, int H, int G) {
+    const std::uint8_t* __restrict__ z, std::uint16_t* __restrict__ out, std::int64_t out_stride, int I, int H, int G,
+    const std::uint16_t* __restrict__ bias) {
   const int t = blockIdx.y;
   const int lane = threadIdx.x % LPR;
   const int h = blockIdx.x * groups_per_block<LPR>() + threadIdx.x / LPR;
@@ -223,10 +258,11 @@ __global__ __launch_bounds__(kThreads) void moe_w3_down_kernel(
     const std::uint8_t* lr[1] = {lo + row * (I / 4)};
     const std::uint8_t* hr[1] = {hi + row * (I / 8)};
     const std::uint16_t* sr[1] = {s + row * groups};
-    const std::uint8_t* zr[1] = {z + row * groups};
+    const std::uint8_t* zr[1] = {BIAS ? nullptr : z + row * groups};
+    const std::uint16_t* br[1] = {BIAS ? bias + row * groups : nullptr};
     const std::uint16_t* xr[1] = {inter + static_cast<std::int64_t>(pair) * I};
     float acc[1] = {0.f};
-    rows_dot3<BF, 1, LPR, INF, true>(lr, hr, sr, zr, I, G, xr, lane, acc);
+    rows_dot3<BF, 1, LPR, INF, true, BIAS>(lr, hr, sr, zr, I, G, xr, lane, acc, br);
     total += acc[0] * topk_w[pair];
   }
   total = reduce_lanes<LPR>(total);
@@ -254,15 +290,23 @@ void launch_gemv3(const W3Gemv& a, hipStream_t st) {
 template <bool BF, int LPR>
 void launch_gate_up3(const MoeW3& a, hipStream_t st) {
   const dim3 g((a.I + groups_per_block<LPR>() - 1) / groups_per_block<LPR>(), a.T * a.top_k);
-  hipLaunchKernelGGL((moe_w3_gate_up_kernel<BF, LPR, 2>), g, dim3(kThreads), 0, st, a.x, a.x_stride, a.topk_ids,
-                     a.expert_map, a.top_k, a.lo13, a.hi13, a.s13, a.z13, a.inter, a.I, a.H, a.G);
+  if (a.b13)
+    hipLaunchKernelGGL((moe_w3_gate_up_kernel<BF, LPR, 2, true>), g, dim3(kThreads), 0, st, a.x, a.x_stride, a.topk_ids,
+                       a.expert_map, a.top_k, a.lo13, a.hi13, a.s13, a.z13, a.inter, a.I, a.H, a.G, a.b13);
+  else
+    hipLaunchKernelGGL((moe_w3_gate_up_kernel<BF, LPR, 2>), g, dim3(kThreads), 0, st, a.x, a.x_stride, a.topk_ids,
+                       a.expert_map, a.top_k, a.lo13, a.hi13, a.s13, a.z13, a.inter, a.I, a.H, a.G, nullptr);
 }
 
 template <bool BF, int LPR>
 void launch_down3(const MoeW3& a, hipStream_t st) {
   const dim3 g((a.H + groups_per_block<LPR>() - 1) / groups_per_block<LPR>(), a.T);
-  hipLaunchKernelGGL((moe_w3_down_kernel<BF, LPR, 2>), g, dim3(kThreads), 0, st, a.inter, a.topk_ids, a.topk_w,
-                     a.expert_map, a.top_k, a.lo2, a.hi2, a.s2, a.z2, a.out, a.out_stride, a.I, a.H, a.G);
+  if (a.b2)
+    hipLaunchKernelGGL((moe_w3_down_kernel<BF, LPR, 2, true>), g, dim3(kThreads), 0, st, a.inter, a.topk_ids, a.topk_w,
+                       a.expert_map, a.top_k, a.lo2, a.hi2, a.s2, a.z2, a.out, a.out_stride, a.I, a.H, a.G, a.b2);
+  else
+    hipLaunchKernelGGL((moe_w3_down_kernel<BF, LPR, 2>), g, dim3(kThreads), 0, st, a.inter, a.topk_ids, a.topk_w,
+                       a.expert_map, a.top_k, a.lo2, a.hi2, a.s2, a.z2, a.out, a.out_stride, a.I, a.H, a.G, nullptr);
 }
 
 #define STRIX_LPR_SWITCH(lpr, F, ...) \

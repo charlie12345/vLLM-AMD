@@ -77,7 +77,8 @@ struct Args {
   std::uint16_t* C;
   std::int64_t c_stride;
   int N, K;
-  const std::uint8_t* W_hi;  // bfmt 3 (NK3): high bit plane; W is the low 2-bit plane
+  const std::uint8_t* W_hi;  // bfmt 3/4 (NK3): high bit plane; W is the low 2-bit plane
+  const void* bias;          // bfmt 4: per-group float bias [E][N][K/G] (w = s*q + b)
 };
 
 // Widen one 16-byte chunk of weights into exact 16-bit values (see the format notes at the top):
@@ -172,12 +173,14 @@ template <class TL, int BFMT, bool BF>
 __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
   using Frag = std::conditional_t<BF, v16bf, v16hf>;
   constexpr int BM = TL::BM, BN = TL::BN, BK = TL::BK, LDS = TL::LDS, FM = TL::FM, FN = TL::FN;
-  constexpr int KPC = (BFMT == 0 || BFMT == 3) ? 32 : 16;  // k per weight chunk (16 B; NK3: 8 + 4 B)
-  constexpr bool Q4 = BFMT == 0 || BFMT == 3;           // per-group scale + zero formats
+  constexpr bool NK3 = BFMT == 3 || BFMT == 4;          // 3-bit planes (4: float bias instead of zero)
+  constexpr int KPC = (BFMT == 0 || NK3) ? 32 : 16;     // k per weight chunk (16 B; NK3: 8 + 4 B)
+  constexpr bool Q4 = BFMT == 0 || NK3;                 // per-group scale formats
   constexpr int AC = BM * BK / 8 / kThreads;           // A chunks per thread (16 B = 8 values)
   constexpr int BTOT = BN * BK / KPC;                   // B chunks per tile
   constexpr int BC = (BTOT + kThreads - 1) / kThreads;  // B chunks per thread
-  constexpr bool kRowSums = false;  // bf16 int4 now stages exact (q - z); kept for the code paths below
+  // bfmt 4 adds b * sum(A over the group) per column: row sums of A via WMMA against ones
+  constexpr bool kRowSums = BFMT == 4;
   static_assert(AC * kThreads * 8 == BM * BK, "A tile must split evenly");
   __shared__ alignas(16) std::uint16_t sA[2][BM * LDS];
   __shared__ alignas(16) std::uint16_t sB[2][BN * LDS];
@@ -193,7 +196,7 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
   const int lane = t & 31, wave = t >> 5;
   const int wm = wave / TL::WN, wn = wave % TL::WN;
   const int K = a.K, N = a.N;
-  const std::int64_t row_bytes = BFMT == 0 ? K / 2 : (BFMT == 3 ? K / 4 : K);
+  const std::int64_t row_bytes = BFMT == 0 ? K / 2 : (NK3 ? K / 4 : K);
 
   const std::uint16_t* a_src[AC];
   bool a_ok[AC];
@@ -220,8 +223,8 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
     b_kc[c] = kc;
     b_ok[c] = b_act[c] && b_n[c] < N && e >= 0;
     const std::int64_t brow = static_cast<std::int64_t>(e < 0 ? 0 : e) * N + (b_ok[c] ? b_n[c] : 0);
-    b_src[c] = a.W + brow * row_bytes + (BFMT == 0 ? kc / 2 : (BFMT == 3 ? kc / 4 : kc));
-    b_hi[c] = BFMT == 3 ? a.W_hi + brow * (K / 8) + kc / 8 : nullptr;
+    b_src[c] = a.W + brow * row_bytes + (BFMT == 0 ? kc / 2 : (NK3 ? kc / 4 : kc));
+    b_hi[c] = NK3 ? a.W_hi + brow * (K / 8) + kc / 8 : nullptr;
     b_lds[c] = r * LDS + kc;
   }
 
@@ -234,7 +237,7 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
     for (int c = 0; c < AC; ++c) ra[slot][c] = a_ok[c] ? *reinterpret_cast<const uint4*>(a_src[c] + k0) : uint4{0, 0, 0, 0};
 #pragma unroll
     for (int c = 0; c < BC; ++c) {
-      if constexpr (BFMT == 3) {
+      if constexpr (NK3) {
         if (b_ok[c]) {
           const uint2 l = *reinterpret_cast<const uint2*>(b_src[c] + k0 / 4);
           rb[slot][c] = uint4{l.x, l.y, *reinterpret_cast<const std::uint32_t*>(b_hi[c] + k0 / 8), 0u};
@@ -256,6 +259,7 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
       if constexpr (BFMT == 3) {
         z = b_ok[c] ? a.zeros[(static_cast<std::int64_t>(e) * N + b_n[c]) * (K / a.G) + (k0 + b_kc[c]) / a.G] : 4;
       }
+      if constexpr (BFMT == 4) z = 0;
       if constexpr (BFMT == 0) {
         if (a.zmode == 1 && b_ok[c]) {
           const int groups = K / a.G;
@@ -264,7 +268,7 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
         }
       }
       std::uint32_t v[16];
-      widen<BFMT, BF>(rb[slot][c], z, v);
+      widen<(BFMT == 4 ? 3 : BFMT), BF>(rb[slot][c], z, v);
       uint4* dst = reinterpret_cast<uint4*>(&sB[buf][b_lds[c]]);
       dst[0] = uint4{v[0], v[1], v[2], v[3]};
       dst[1] = uint4{v[4], v[5], v[6], v[7]};
@@ -282,9 +286,14 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
     f = 0.f;
     zb = 0.f;
     if (e < 0 || c >= N) return;
-    if constexpr (BFMT == 3) {
-      const std::uint16_t sr = static_cast<const std::uint16_t*>(a.scales)[(static_cast<std::int64_t>(e) * N + c) * groups_k + g];
+    if constexpr (NK3) {
+      const std::int64_t gi = (static_cast<std::int64_t>(e) * N + c) * groups_k + g;
+      const std::uint16_t sr = static_cast<const std::uint16_t*>(a.scales)[gi];
       f = BF ? __uint_as_float(static_cast<std::uint32_t>(sr) << 16) : static_cast<float>(__builtin_bit_cast(_Float16, sr));
+      if constexpr (BFMT == 4) {  // zb carries the bias; the epilogue adds zb * rowsum(A)
+        const std::uint16_t br = static_cast<const std::uint16_t*>(a.bias)[gi];
+        zb = BF ? __uint_as_float(static_cast<std::uint32_t>(br) << 16) : static_cast<float>(__builtin_bit_cast(_Float16, br));
+      }
     } else if constexpr (BFMT == 0) {
       const std::uint16_t sr = static_cast<const std::uint16_t*>(a.scales)[(static_cast<std::int64_t>(e) * N + c) * groups_k + g];
       f = BF ? __uint_as_float(static_cast<std::uint32_t>(sr) << 16) : static_cast<float>(__builtin_bit_cast(_Float16, sr));
@@ -312,7 +321,7 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
   if constexpr (kRowSums) {
     union { std::uint32_t u[8]; Frag f; } q;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) q.u[i] = 0x3F803F80u;  // bf16 1.0 pairs
+    for (int i = 0; i < 8; ++i) q.u[i] = BF ? 0x3F803F80u : 0x3C003C00u;  // 1.0 pairs
     ones = q.f;
   }
 
@@ -355,9 +364,13 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
           for (int i = 0; i < FM; ++i) {
 #pragma unroll
             for (int el = 0; el < 8; ++el) {
-              float v = tacc[i][j][el];
-              if constexpr (kRowSums) v -= zb * rs[i][el];
-              acc[i][j][el] += f * v;
+              if constexpr (BFMT == 4) {
+                acc[i][j][el] += f * tacc[i][j][el] + zb * rs[i][el];
+              } else {
+                float v = tacc[i][j][el];
+                if constexpr (kRowSums) v -= zb * rs[i][el];
+                acc[i][j][el] += f * v;
+              }
             }
             tacc[i][j] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
           }
@@ -460,6 +473,8 @@ void launch_cfg(const MoeWmma& m, const Args& a, hipStream_t s) {
     case 5: L(2, true); break;
     case 6: L(3, false); break;
     case 7: L(3, true); break;
+    case 8: L(4, false); break;
+    case 9: L(4, true); break;
     default: throw std::invalid_argument("strix_kernels: moe_wmma bad format");
   }
 #undef L
@@ -474,12 +489,13 @@ static int cfg_bk(int cfg) { return (cfg == 1 || cfg == 4 || cfg == 5) ? 64 : 32
 void moe_wmma(const MoeWmma& m, hipStream_t s) {
   const int bk = cfg_bk(m.cfg);
   if (m.K % bk != 0) throw std::invalid_argument("strix_kernels: moe_wmma needs K % BK == 0");
+  if (m.bfmt == 4 && (m.G % bk != 0 || !m.W_hi || !m.bias)) throw std::invalid_argument("strix_kernels: moe_wmma int3+bias needs group % BK, W_hi and bias");
   if (m.bfmt == 3 && (m.G % bk != 0 || !m.W_hi)) throw std::invalid_argument("strix_kernels: moe_wmma int3 needs group % BK and W_hi");
   if (m.bfmt == 0 && (m.G % bk != 0)) throw std::invalid_argument("strix_kernels: moe_wmma int4 group must be % BK");
   if (m.bfmt == 1 && (m.bk % bk != 0)) throw std::invalid_argument("strix_kernels: moe_wmma fp8 block k must be % BK");
   if (m.em_blocks <= 0) return;
   Args a{m.A, m.a_stride, m.sorted_ids, m.expert_ids, m.ntp, m.num_valid, m.a_div, m.W, m.scales, m.zeros,
-         m.zmode, m.G, m.bn, m.bk, m.topk_w, m.C, m.c_stride, m.N, m.K, m.W_hi};
+         m.zmode, m.G, m.bn, m.bk, m.topk_w, m.C, m.c_stride, m.N, m.K, m.W_hi, m.bias};
   switch (m.cfg) {
     case 0: launch_cfg<T0>(m, a, s); break;
     case 1: launch_cfg<T1>(m, a, s); break;

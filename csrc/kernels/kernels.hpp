@@ -108,7 +108,8 @@ struct MoeWmma {
   int N = 0, K = 0;
   bool bf16 = false;
   int cfg = 0;                          // tile configuration (see moe_wmma.hip)
-  const std::uint8_t* W_hi = nullptr;   // bfmt 3 (NK3) high bit plane
+  const std::uint8_t* W_hi = nullptr;   // bfmt 3/4 (NK3) high bit plane
+  const void* bias = nullptr;           // bfmt 4: per-group float bias, [E][N][K/G] (activation dtype)
 };
 void moe_wmma(const MoeWmma& m, hipStream_t s);
 int moe_wmma_bm(int cfg);
@@ -180,6 +181,9 @@ struct MoeW3 {
   std::int64_t out_stride = 0;
   int I = 0, H = 0, G = 128;
   bool bf16 = false;
+  // MLX-style float bias per group (w = s*q + b) instead of the u8 zero points (z13/z2 unused)
+  const std::uint16_t* b13 = nullptr;   // [E][2I][H/G]
+  const std::uint16_t* b2 = nullptr;    // [E][H][I/G]
 };
 void moe_w3(const MoeW3& a, hipStream_t s);
 

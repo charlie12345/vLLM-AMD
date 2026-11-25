@@ -63,6 +63,9 @@ for st in $STAGES; do
     moewmma)
       timeout 1200 $VPY tests/test_moe_wmma.py --bench > "$OUT/moewmma.txt" 2>&1; log "moewmma rc=$? $(grep -cE '^OK ' "$OUT/moewmma.txt") ok / $(grep -cE '^BAD' "$OUT/moewmma.txt") bad"
       ;;
+    w3bias)
+      timeout 900 $VPY tests/test_w3_bias.py > "$OUT/w3bias.txt" 2>&1; log "w3bias rc=$? $(grep -c '^OK ' "$OUT/w3bias.txt") ok / $(grep -c '^BAD' "$OUT/w3bias.txt") bad"
+      ;;
     w3)
       timeout 900 $VPY tests/test_w3.py > "$OUT/w3.txt" 2>&1; log "w3 rc=$? $(grep -c '^OK ' "$OUT/w3.txt") ok / $(grep -c '^BAD' "$OUT/w3.txt") bad"
       ;;
@@ -83,6 +86,11 @@ for st in $STAGES; do
       RM=${REAL_MODEL:-/home/caf/models/Qwen3-235B-A22B-Instruct-2507-AWQ}
       mkdir -p "$RM"
       mountpoint -q "$RM" || sshfs -o ro,reconnect,ServerAliveInterval=15 amd-halo:"$RM" "$RM" || { log "real: sshfs mount failed"; exit 1; }
+      if [ -n "${REAL_W3_MLX:-}" ]; then  # distilled 3-bit experts (MLX checkpoint on halo)
+        mkdir -p "$REAL_W3_MLX"
+        mountpoint -q "$REAL_W3_MLX" || sshfs -o ro,reconnect,ServerAliveInterval=15 amd-halo:"$REAL_W3_MLX" "$REAL_W3_MLX" || { log "real: sshfs mount (mlx) failed"; exit 1; }
+        export VLLM_STRIX_W3_MLX=$REAL_W3_MLX
+      fi
       # eager: read each shard into RAM, then copy (mmap'd sshfs pages got pinned by amdgpu -> OOM)
       ARGS="--max-model-len 8192 --max-num-seqs 4 --kv-cache-memory-bytes 8589934592 --safetensors-load-strategy eager ${EXTRA_ARGS:-}"
       tag=${REAL_TAG:-real}
