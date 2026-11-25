@@ -475,7 +475,7 @@ __device__ inline int route_topk(const RouteArgs& ra, int t, int k, int slot, in
 // MoE gate_up + activation. One block = 32 intermediate rows of one (token, slot) pair.
 // w13 rows [0, I) are the gate projection, [I, 2I) the up projection.
 // inter[p][i] = act(gate_i) * up_i, act = silu (0) or gelu_tanh (1).
-template <bool BF, int LPR, bool XL = false>
+template <bool BF, int LPR, bool XL = false, bool ROUTE = false>
 __global__ __launch_bounds__(kThreads) void moe_w4_gate_up_kernel(
     const std::uint16_t* __restrict__ x, std::int64_t x_stride, const std::int32_t* __restrict__ topk_ids,
     const std::int32_t* __restrict__ expert_map, int top_k, const std::uint8_t* __restrict__ w13,
@@ -483,7 +483,7 @@ __global__ __launch_bounds__(kThreads) void moe_w4_gate_up_kernel(
     std::uint16_t* __restrict__ inter, int I, int H, int G, int act, RouteArgs ra) {
   const int pair = blockIdx.y;
   int e;
-  if (ra.logits) {
+  if constexpr (ROUTE) {
     // wave 0 routes, the block shares its slot's expert through LDS
     __shared__ int s_e;
     const int t = pair / top_k, slot = pair % top_k;
@@ -774,7 +774,11 @@ void launch_gemv(const W4Gemv& a, hipStream_t s) {
 template <bool BF, int LPR>
 void launch_gate_up(const MoeW4& a, hipStream_t s) {
   const dim3 g((a.I + rows_per_block<LPR>() - 1) / rows_per_block<LPR>(), a.T * a.top_k);
-  if (xlds_enabled() && a.H <= 16384)
+  if (a.logits)
+    hipLaunchKernelGGL((moe_w4_gate_up_kernel<BF, LPR, false, true>), g, dim3(kThreads), 0, s, a.x, a.x_stride,
+                       a.topk_ids, a.expert_map, a.top_k, a.w13, a.s13, a.z13, a.zmode, a.inter, a.I, a.H, a.G, a.act,
+                       RouteArgs{a.logits, a.logits_f32, a.E, a.renorm, a.ids_out, a.w_out});
+  else if (xlds_enabled() && a.H <= 16384)
     hipLaunchKernelGGL((moe_w4_gate_up_kernel<BF, LPR, true>), g, dim3(kThreads), a.H * 2, s, a.x, a.x_stride,
                        a.topk_ids, a.expert_map, a.top_k, a.w13, a.s13, a.z13, a.zmode, a.inter, a.I, a.H, a.G, a.act,
                        RouteArgs{a.logits, a.logits_f32, a.E, a.renorm, a.ids_out, a.w_out});
