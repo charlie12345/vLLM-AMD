@@ -295,6 +295,53 @@ __global__ __launch_bounds__(kThreads) void mhc_seam_finish_kernel(
   }
 }
 
+// Standalone post-mix (do_mix = 0), any T: res_out_j = bf16(post_j * sub + sum_i comb_ij * res_i), one thread per
+// 8 hidden columns of one token, same arithmetic order as mhc_seam_partial_kernel (bit-identical). The (T, C) grid
+// of the partial kernel left half of each block idle and ran ~10 ms per seam at T = 2048.
+__global__ __launch_bounds__(kThreads) void mhc_post_kernel(const std::uint16_t* __restrict__ res,
+                                                            const std::uint16_t* __restrict__ sub,
+                                                            const float* __restrict__ post_prev,
+                                                            const float* __restrict__ comb_prev,
+                                                            std::uint16_t* __restrict__ res_out, int T, int H) {
+  const int g8 = H / 8;
+  const std::int64_t g = static_cast<std::int64_t>(blockIdx.x) * kThreads + threadIdx.x;
+  if (g >= static_cast<std::int64_t>(T) * g8) return;
+  const int t = static_cast<int>(g / g8), k = static_cast<int>(g % g8) * 8;
+  float pp[kHC], cm[kHC][kHC];
+#pragma unroll
+  for (int j = 0; j < kHC; ++j) {
+    pp[j] = post_prev[t * kHC + j];
+#pragma unroll
+    for (int i = 0; i < kHC; ++i) cm[i][j] = comb_prev[(t * kHC + i) * kHC + j];
+  }
+  const std::int64_t rb = static_cast<std::int64_t>(t) * kHC * H;
+  uint4 xv[kHC];
+#pragma unroll
+  for (int i = 0; i < kHC; ++i) xv[i] = *reinterpret_cast<const uint4*>(res + rb + static_cast<std::int64_t>(i) * H + k);
+  const uint4 sv = *reinterpret_cast<const uint4*>(sub + static_cast<std::int64_t>(t) * H + k);
+  const std::uint16_t* xs[kHC];
+#pragma unroll
+  for (int i = 0; i < kHC; ++i) xs[i] = reinterpret_cast<const std::uint16_t*>(&xv[i]);
+  const std::uint16_t* ss = reinterpret_cast<const std::uint16_t*>(&sv);
+  uint4 ov[kHC];
+#pragma unroll
+  for (int e = 0; e < 8; ++e) {
+    float x[kHC];
+#pragma unroll
+    for (int i = 0; i < kHC; ++i) x[i] = bf(xs[i][e]);
+    const float s = bf(ss[e]);
+#pragma unroll
+    for (int j = 0; j < kHC; ++j) {
+      float v = pp[j] * s;
+#pragma unroll
+      for (int i = 0; i < kHC; ++i) v += cm[i][j] * x[i];
+      reinterpret_cast<std::uint16_t*>(&ov[j])[e] = tobf(v);
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < kHC; ++j) *reinterpret_cast<uint4*>(res_out + rb + static_cast<std::int64_t>(j) * H + k) = ov[j];
+}
+
 void check(const char* what) {
   const hipError_t e = hipGetLastError();
   if (e != hipSuccess) throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e));
@@ -307,6 +354,16 @@ void mhc_seam(const MhcSeam& a, hipStream_t s) {
   const int chunk = ((a.H + a.C - 1) / a.C + 7) & ~7;
   const int C = (a.H + chunk - 1) / chunk;
   if (C > a.C) throw std::runtime_error("mhc_seam: chunk count overflow");
+  const bool aligned = (a.H % 8) == 0 && (reinterpret_cast<std::uintptr_t>(a.res) % 16) == 0 &&
+                       (reinterpret_cast<std::uintptr_t>(a.sub) % 16) == 0 &&
+                       (reinterpret_cast<std::uintptr_t>(a.res_out) % 16) == 0;
+  if (!a.do_mix && a.sub && aligned) {
+    const std::int64_t n = static_cast<std::int64_t>(a.T) * (a.H / 8);
+    hipLaunchKernelGGL(mhc_post_kernel, dim3(static_cast<unsigned>((n + kThreads - 1) / kThreads)), dim3(kThreads), 0,
+                       s, a.res, a.sub, a.post_prev, a.comb_prev, a.res_out, a.T, a.H);
+    check("mhc_post");
+    return;
+  }
   if (a.do_mix && a.T > 64 && chunk <= kChunkMT) {
     hipLaunchKernelGGL(mhc_seam_partial_mt_kernel, dim3((a.T + kTPB - 1) / kTPB, C), dim3(kThreads), 0, s, a.res, a.sub,
                        a.post_prev, a.comb_prev, a.res_out, a.fn, a.pre_mix, a.li_out, a.part, a.T, a.H, chunk);

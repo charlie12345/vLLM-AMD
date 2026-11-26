@@ -64,3 +64,17 @@ def tm(f, n=300):
 ours = tm(lambda: torch.ops.strix.mhc_seam(res, sub, pp, cp, fn, pm, sc, base, w, eps, 1e-6, 1e-6, 2.0, eps, 20, True))
 ref = tm(lambda: rmsnorm(mhc_pre_delayed_torch(mhc_post_torch(sub, res, pp, cp), fn, sc, base, eps, 1e-6, 1e-6, 2.0, 20, pre_mix=pm)[2], w, eps))
 print(f"T=1 seam: strix {ours:.1f} us vs torch reference {ref:.1f} us (eager, incl. launches)")
+
+# standalone post (do_mix=False, MHCPostOp): must equal the fused seam's post-mixed residual bit for bit
+dummy = torch.empty(0, dtype=torch.float32, device="cuda")
+for T in (1, 5, 64, 2048):
+    res = torch.randn(T, 4, H, device="cuda").bfloat16(); sub = torch.randn(T, H, device="cuda").bfloat16()
+    pp = torch.rand(T, 4, 1, device="cuda") * 2; cp = torch.softmax(torch.randn(T, 4, 4, device="cuda"), -1)
+    o_post = torch.ops.strix.mhc_seam(res, sub, pp, cp, dummy, None, dummy, dummy, None, 0.0, 0.0, 0.0, 0.0, 0.0, 0, False)[0]
+    o_seam = torch.ops.strix.mhc_seam(res, sub, pp, cp, fn, None, sc, base, w, eps, 1e-6, 1e-6, 2.0, eps, 20, True)[0]
+    r = mhc_post_torch(sub, res, pp, cp)
+    print(f"post T={T}: equal-to-seam {torch.equal(o_post, o_seam)}, max diff vs torch {(o_post.float() - r.float()).abs().max().item():.2e}")
+    assert torch.equal(o_post, o_seam)
+    if T == 2048:
+        t = tm(lambda: torch.ops.strix.mhc_seam(res, sub, pp, cp, dummy, None, dummy, dummy, None, 0.0, 0.0, 0.0, 0.0, 0.0, 0, False), 50)
+        print(f"post T=2048: {t:.0f} us ({(T * H * 2 * 9) / t / 1e3:.0f} GB/s)")

@@ -173,11 +173,30 @@ def patch_decoder_replay() -> None:
     the model-level replay stays on, so on gfx1151 those layers read sliding-window KV rows that were never
     written. Result: prompts longer than decoder_replay_trim_threshold (768) were corrupted (a 1.3K-token
     needle test answered with wrong digits, 15K tokens could not read the last line). VLLM_STRIX_DS41_REPLAY=1
-    forces the stock behaviour.
+    forces the stock behaviour; VLLM_STRIX_DS41_REPLAY=2 also turns the attention side on (sliding-window KV
+    spec with bounded replay, so prefix-cache hits replay the window too), i.e. the CDNA3/4 behaviour.
     """
     import os
 
-    if os.environ.get("VLLM_STRIX_DS41_REPLAY", "0") == "1":
+    mode = os.environ.get("VLLM_STRIX_DS41_REPLAY", "0")
+    if mode == "2":
+        from vllm.models.deepseek_v41 import attention as a
+
+        acls = a.DeepseekV4Attention
+        if not getattr(acls.__init__, "_strix", False):
+            orig_init = acls.__init__
+
+            def __init__(self, *args, **kwargs):
+                orig_init(self, *args, **kwargs)
+                from vllm.config import get_current_vllm_config
+
+                if get_current_vllm_config().cache_config.swa_bounded_replay:
+                    self.swa_cache_layer.bounded_replay = True
+
+            __init__._strix = True
+            acls.__init__ = __init__
+        logger.warning_once("strix ds41: decoder SWA bounded replay ON with attention-side replay (mode 2)")
+    if mode in ("1", "2"):
         return
     from vllm.platforms import current_platform
 

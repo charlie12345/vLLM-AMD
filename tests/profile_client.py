@@ -13,7 +13,7 @@ from collections import defaultdict
 
 import requests
 
-URL = "http://127.0.0.1:8000"
+URL = os.environ.get("PROFILE_URL", "http://127.0.0.1:8000")
 
 
 def run(n, plen=32):

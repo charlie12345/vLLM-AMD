@@ -27,12 +27,16 @@ case "${1:-}" in
     if [ "$variant" = ds41 ]; then
       NAME=deepseek-v4.1-flash-strix
       SPEC_K=${DS41_SPEC_K:-3}
+      # decoder SWA bounded replay incl. attention side (layers 21-39 prefill only the last 128 tokens): ~1.8x prefill
+      export VLLM_STRIX_DS41_REPLAY=${DS41_REPLAY:-2}
       MODEL=$DS41
       ARGS="--served-model-name $NAME --max-model-len 65536 --max-num-seqs 2 --max-num-batched-tokens ${DS41_MNBT:-2048} \
 --kv-cache-memory-bytes 2147483648 --limit-mm-per-prompt '{\"image\":0}' --safetensors-load-strategy eager \
 --enable-auto-tool-choice --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41 \
 --override-generation-config '{\"temperature\":0.6,\"top_p\":0.95}' --distributed-timeout-seconds 7200"
       # DS41_SPEC_K=0: no speculative decoding
+      # DS41_PROF_DIR=dir: enable the torch profiler (/start_profile, /stop_profile); idle cost is nil
+      [ -n "${DS41_PROF_DIR:-}" ] && ARGS="$ARGS --profiler-config '{\"profiler\":\"torch\",\"torch_profiler_dir\":\"$DS41_PROF_DIR\"}'"
       [ "$SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"dspark\",\"model\":\"$DS41_DSPARK\",\"num_speculative_tokens\":$SPEC_K}'"
     else
       mount_ro "$AWQ" || { log "sshfs mount failed"; exit 1; }
