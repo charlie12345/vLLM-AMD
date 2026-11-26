@@ -106,3 +106,42 @@ def patch_indexer_logits() -> None:
 
     rocm_fp8_paged_mqa_logits._strix = True
     ops.rocm_fp8_paged_mqa_logits = rocm_fp8_paged_mqa_logits
+
+    # Prefill indexer logits: vLLM's torch fallback materializes [H, M, N] fp32 (28+ GiB at 12K ctx,
+    # 136+ GiB at 64K ctx), which OOM-kills amd-halo on long prompts. Tile over (M, N) so peak
+    # scratch stays <= 64 MiB at any context length with exact parity.
+    orig_prefill = ops.rocm_fp8_mqa_logits
+    if not getattr(orig_prefill, "_strix", False):
+        def _fp8_mqa_logits_tiled(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke):
+            k_fp8, scale = kv
+            M, H, _ = q.shape
+            N = k_fp8.shape[0]
+            device = q.device
+            out = torch.empty((M, N), dtype=torch.float32, device=device)
+            if M == 0 or N == 0:
+                return out
+            k_bf16 = k_fp8.to(torch.bfloat16)
+            q_bf16 = q.to(torch.bfloat16)
+            s_flat = scale.reshape(-1)
+            bm, bn = 64, 4096
+            for ms in range(0, M, bm):
+                me = min(ms + bm, M)
+                qm = q_bf16[ms:me].transpose(0, 1)  # [H, bm, D]
+                wm = weights[ms:me].transpose(0, 1).unsqueeze(-1)  # [H, bm, 1]
+                ks_m = cu_seqlen_ks[ms:me, None]
+                ke_m = cu_seqlen_ke[ms:me, None]
+                for ns in range(0, N, bn):
+                    ne = min(ns + bn, N)
+                    score = torch.matmul(qm, k_bf16[ns:ne].t()).float()
+                    score.mul_(s_flat[ns:ne])
+                    score.relu_()
+                    score.mul_(wm)
+                    tile = score.sum(dim=0)
+                    cols = torch.arange(ns, ne, device=device)[None, :]
+                    tile.masked_fill_((cols < ks_m) | (cols >= ke_m), float("-inf"))
+                    out[ms:me, ns:ne] = tile
+            return out
+
+        _fp8_mqa_logits_tiled._strix = True
+        ops.fp8_mqa_logits_torch = _fp8_mqa_logits_tiled
+        ops.rocm_fp8_mqa_logits = _fp8_mqa_logits_tiled
