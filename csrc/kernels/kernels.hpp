@@ -170,6 +170,7 @@ void w8_dequant(const std::uint8_t* w, int fmt, const float* scale, int smode, i
                 int N, int K, bool bf16, hipStream_t s);
 void moe_w4(const MoeW4& a, hipStream_t s);
 void moe_mxfp4(const MoeMx& a, hipStream_t s);
+void swiglu_clamp(const std::uint16_t* c1, std::uint16_t* inter, std::int64_t rows, int I, float limit, hipStream_t s);
 void mhc_seam(const MhcSeam& a, hipStream_t s);
 void indexer_logits(const std::uint8_t* q, const std::uint8_t* cache, const float* w, const std::int32_t* ctx,
                     bool ctx_per_row, const std::int32_t* block_tables, int bt_stride, int B, int next_n, int H, int D,

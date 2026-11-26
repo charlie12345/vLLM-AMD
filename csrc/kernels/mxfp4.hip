@@ -226,6 +226,22 @@ __global__ __launch_bounds__(kThreads) void mx_dequant_kernel(const std::uint8_t
   }
 }
 
+// DeepSeek clamped SwiGLU for the prefill path: c1 [rows][2I] bf16 (gate | up) -> inter [rows][I] bf16.
+__global__ __launch_bounds__(kThreads) void swiglu_clamp_kernel(const std::uint16_t* __restrict__ c1,
+                                                                std::uint16_t* __restrict__ inter, std::int64_t rows,
+                                                                int I, float limit) {
+  const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * kThreads + threadIdx.x;
+  if (i >= rows * I) return;
+  const std::int64_t r = i / I;
+  const int c = static_cast<int>(i % I);
+  float g = bf16_to_f(c1[r * 2 * I + c]), u = bf16_to_f(c1[r * 2 * I + I + c]);
+  if (limit > 0.f) {
+    g = fminf(g, limit);
+    u = fminf(fmaxf(u, -limit), limit);
+  }
+  inter[i] = f_to_bf16(g / (1.f + __expf(-g)) * u);
+}
+
 void check(const char* what) {
   const hipError_t e = hipGetLastError();
   if (e != hipSuccess) throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e));
@@ -279,6 +295,14 @@ void moe_mxfp4(const MoeMx& a, hipStream_t s) {
   waves = waves < 1 ? 1 : (waves > kThreads / 32 ? kThreads / 32 : waves);
   MX_DISPATCH(launch_dn, c.dn_lpr, c.dn_inf, a, waves, s);
   check("moe_mx_down");
+}
+
+void swiglu_clamp(const std::uint16_t* c1, std::uint16_t* inter, std::int64_t rows, int I, float limit, hipStream_t s) {
+  const std::int64_t n = rows * I;
+  if (n == 0) return;
+  hipLaunchKernelGGL(swiglu_clamp_kernel, dim3(static_cast<unsigned>((n + kThreads - 1) / kThreads)), dim3(kThreads), 0,
+                     s, c1, inter, rows, I, limit);
+  check("swiglu_clamp");
 }
 
 void mx_dequant(const std::uint8_t* w, const std::uint8_t* sc, std::int64_t N, int K, std::uint16_t* out, bool bf16,

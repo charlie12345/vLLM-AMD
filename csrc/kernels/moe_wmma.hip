@@ -8,6 +8,8 @@
 //      zmode 0 (none, 8) / 1 (uint8 [E][N/2][K/G] nibble-packed along N)       AWQ / GPTQ
 //   1  fp8 e4m3fn [E][N][K], f32 block scales [E][ceil(N/bn)][ceil(K/bk)]        DeepSeek/Qwen FP8
 //   2  int8 [E][N][K], f32 per-channel scales [E][N]
+//   5  MXFP4: uint8 [E][N][K/2] E2M1 codes (low nibble = even k), uint8 E8M0 scales [E][N][K/32] (G = 32)
+//      DeepSeek-V4.1 routed experts; E2M1 widens exactly to bf16/f16, the scale joins the group fold
 //
 // Token routing comes from vLLM's moe_align_block_size with BLOCK_SIZE_M = 64: sorted_ids holds
 // (token * top_k + slot) per row, padded per expert to a multiple of 64 with ids >= num_valid,
@@ -81,12 +83,58 @@ struct Args {
   const void* bias;          // bfmt 4: per-group float bias [E][N][K/G] (w = s*q + b)
 };
 
+// E2M1 code (sign + 3 magnitude bits) -> exact 16-bit float bits.
+template <bool BF>
+__device__ inline std::uint32_t e2m1_16(std::uint32_t c) {
+  const std::uint32_t m = c & 7u;
+  if constexpr (BF) {
+    const std::uint32_t b = m >= 2u ? ((((m >> 1) + 126u) << 7) | ((m & 1u) << 6)) : (m ? 0x3F00u : 0u);
+    return b | ((c & 8u) << 12);
+  } else {
+    const std::uint32_t b = m >= 2u ? ((((m >> 1) + 14u) << 10) | ((m & 1u) << 9)) : (m ? 0x3800u : 0u);
+    return b | ((c & 8u) << 12);
+  }
+}
+
 // Widen one 16-byte chunk of weights into exact 16-bit values (see the format notes at the top):
 // int4 -> 16 dwords (32 values), 8-bit -> 8 dwords (16 values).
 template <int BFMT, bool BF>
 __device__ inline void widen(const uint4 rb, int z, std::uint32_t* v) {
   const std::uint32_t w[4] = {rb.x, rb.y, rb.z, rb.w};
-  if constexpr (BFMT == 3) {
+  if constexpr (BFMT == 5) {
+    // z = this 32-value chunk's E8M0 exponent. Scaled bf16 magnitudes |E2M1| * 2^(z-127) (an exponent add,
+    // exact) go into an 8-entry byte table (low bytes, high bytes); v_perm_b32 then looks up four codes at
+    // once, signs are ORed into the high bytes, and the bytes are interleaved into bf16 pairs.
+    const std::uint32_t adj = static_cast<std::uint32_t>(z - 127) << 7;
+    constexpr std::uint32_t kMag[8] = {0x0000u, 0x3F00u, 0x3F80u, 0x3FC0u, 0x4000u, 0x4040u, 0x4080u, 0x40C0u};
+    std::uint32_t lut_l0 = 0, lut_l1 = 0, lut_h0 = 0, lut_h1 = 0;
+#pragma unroll
+    for (int m = 1; m < 8; ++m) {
+      const std::uint32_t sv = (kMag[m] + adj) & 0xFFFFu;
+      if (m < 4) {
+        lut_l0 |= (sv & 0xFFu) << (8 * m);
+        lut_h0 |= (sv >> 8) << (8 * m);
+      } else {
+        lut_l1 |= (sv & 0xFFu) << (8 * (m - 4));
+        lut_h1 |= (sv >> 8) << (8 * (m - 4));
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const std::uint32_t x = w[i];
+      const std::uint32_t se = x & 0x07070707u, so = (x >> 4) & 0x07070707u;
+      const std::uint32_t le = __builtin_amdgcn_perm(lut_l1, lut_l0, se);
+      const std::uint32_t he = __builtin_amdgcn_perm(lut_h1, lut_h0, se) | ((x & 0x08080808u) << 4);
+      const std::uint32_t lo = __builtin_amdgcn_perm(lut_l1, lut_l0, so);
+      const std::uint32_t ho = __builtin_amdgcn_perm(lut_h1, lut_h0, so) | (x & 0x80808080u);
+      const std::uint32_t e01 = __builtin_amdgcn_perm(he, le, 0x05010400u), e23 = __builtin_amdgcn_perm(he, le, 0x07030602u);
+      const std::uint32_t o01 = __builtin_amdgcn_perm(ho, lo, 0x05010400u), o23 = __builtin_amdgcn_perm(ho, lo, 0x07030602u);
+      v[i * 4 + 0] = __builtin_amdgcn_perm(o01, e01, 0x05040100u);
+      v[i * 4 + 1] = __builtin_amdgcn_perm(o01, e01, 0x07060302u);
+      v[i * 4 + 2] = __builtin_amdgcn_perm(o23, e23, 0x05040100u);
+      v[i * 4 + 3] = __builtin_amdgcn_perm(o23, e23, 0x07060302u);
+    }
+  } else if constexpr (BFMT == 3) {
     // NK3 32-weight chunk: w[0], w[1] = low 2-bit plane (16 weights each), w[2] = high bit plane
     const std::uint32_t magic = BF ? 0x43004300u : 0x64006400u;
     const std::uint32_t zb = 0x6400u + static_cast<std::uint32_t>(z);
@@ -174,8 +222,8 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
   using Frag = std::conditional_t<BF, v16bf, v16hf>;
   constexpr int BM = TL::BM, BN = TL::BN, BK = TL::BK, LDS = TL::LDS, FM = TL::FM, FN = TL::FN;
   constexpr bool NK3 = BFMT == 3 || BFMT == 4;          // 3-bit planes (4: float bias instead of zero)
-  constexpr int KPC = (BFMT == 0 || NK3) ? 32 : 16;     // k per weight chunk (16 B; NK3: 8 + 4 B)
-  constexpr bool Q4 = BFMT == 0 || NK3;                 // per-group scale formats
+  constexpr int KPC = (BFMT == 0 || BFMT == 5 || NK3) ? 32 : 16;     // k per weight chunk (16 B; NK3: 8 + 4 B)
+  constexpr bool Q4 = BFMT == 0 || NK3;                 // per-group scale formats (bfmt 5 bakes its scale in)
   constexpr int AC = BM * BK / 8 / kThreads;           // A chunks per thread (16 B = 8 values)
   constexpr int BTOT = BN * BK / KPC;                   // B chunks per tile
   constexpr int BC = (BTOT + kThreads - 1) / kThreads;  // B chunks per thread
@@ -196,7 +244,7 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
   const int lane = t & 31, wave = t >> 5;
   const int wm = wave / TL::WN, wn = wave % TL::WN;
   const int K = a.K, N = a.N;
-  const std::int64_t row_bytes = BFMT == 0 ? K / 2 : (NK3 ? K / 4 : K);
+  const std::int64_t row_bytes = (BFMT == 0 || BFMT == 5) ? K / 2 : (NK3 ? K / 4 : K);
 
   const std::uint16_t* a_src[AC];
   bool a_ok[AC];
@@ -223,7 +271,7 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
     b_kc[c] = kc;
     b_ok[c] = b_act[c] && b_n[c] < N && e >= 0;
     const std::int64_t brow = static_cast<std::int64_t>(e < 0 ? 0 : e) * N + (b_ok[c] ? b_n[c] : 0);
-    b_src[c] = a.W + brow * row_bytes + (BFMT == 0 ? kc / 2 : (NK3 ? kc / 4 : kc));
+    b_src[c] = a.W + brow * row_bytes + ((BFMT == 0 || BFMT == 5) ? kc / 2 : (NK3 ? kc / 4 : kc));
     b_hi[c] = NK3 ? a.W_hi + brow * (K / 8) + kc / 8 : nullptr;
     b_lds[c] = r * LDS + kc;
   }
@@ -245,7 +293,7 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
           rb[slot][c] = uint4{0, 0, 0, 0};
         }
       } else {
-        rb[slot][c] = b_ok[c] ? *reinterpret_cast<const uint4*>(b_src[c] + (BFMT == 0 ? k0 / 2 : k0)) : uint4{0, 0, 0, 0};
+        rb[slot][c] = b_ok[c] ? *reinterpret_cast<const uint4*>(b_src[c] + ((BFMT == 0 || BFMT == 5) ? k0 / 2 : k0)) : uint4{0, 0, 0, 0};
       }
     }
   };
@@ -260,6 +308,11 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
         z = b_ok[c] ? a.zeros[(static_cast<std::int64_t>(e) * N + b_n[c]) * (K / a.G) + (k0 + b_kc[c]) / a.G] : 4;
       }
       if constexpr (BFMT == 4) z = 0;
+      if constexpr (BFMT == 5) {
+        z = b_ok[c] ? static_cast<const std::uint8_t*>(a.scales)[(static_cast<std::int64_t>(e) * N + b_n[c]) * (K / 32) +
+                                                                 (k0 + b_kc[c]) / 32]
+                    : 127;
+      }
       if constexpr (BFMT == 0) {
         if (a.zmode == 1 && b_ok[c]) {
           const int groups = K / a.G;
@@ -272,7 +325,7 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
       uint4* dst = reinterpret_cast<uint4*>(&sB[buf][b_lds[c]]);
       dst[0] = uint4{v[0], v[1], v[2], v[3]};
       dst[1] = uint4{v[4], v[5], v[6], v[7]};
-      if constexpr (Q4) {
+      if constexpr (KPC == 32) {
         dst[2] = uint4{v[8], v[9], v[10], v[11]};
         dst[3] = uint4{v[12], v[13], v[14], v[15]};
       }
@@ -294,6 +347,8 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
         const std::uint16_t br = static_cast<const std::uint16_t*>(a.bias)[gi];
         zb = BF ? __uint_as_float(static_cast<std::uint32_t>(br) << 16) : static_cast<float>(__builtin_bit_cast(_Float16, br));
       }
+    } else if constexpr (BFMT == 5) {
+      f = 1.f;  // scale already in the weights
     } else if constexpr (BFMT == 0) {
       const std::uint16_t sr = static_cast<const std::uint16_t*>(a.scales)[(static_cast<std::int64_t>(e) * N + c) * groups_k + g];
       f = BF ? __uint_as_float(static_cast<std::uint32_t>(sr) << 16) : static_cast<float>(__builtin_bit_cast(_Float16, sr));
@@ -475,6 +530,7 @@ void launch_cfg(const MoeWmma& m, const Args& a, hipStream_t s) {
     case 7: L(3, true); break;
     case 8: L(4, false); break;
     case 9: L(4, true); break;
+    case 11: L(5, true); break;
     default: throw std::invalid_argument("strix_kernels: moe_wmma bad format");
   }
 #undef L
@@ -492,6 +548,7 @@ void moe_wmma(const MoeWmma& m, hipStream_t s) {
   if (m.bfmt == 4 && (m.G % bk != 0 || !m.W_hi || !m.bias)) throw std::invalid_argument("strix_kernels: moe_wmma int3+bias needs group % BK, W_hi and bias");
   if (m.bfmt == 3 && (m.G % bk != 0 || !m.W_hi)) throw std::invalid_argument("strix_kernels: moe_wmma int3 needs group % BK and W_hi");
   if (m.bfmt == 0 && (m.G % bk != 0)) throw std::invalid_argument("strix_kernels: moe_wmma int4 group must be % BK");
+  if (m.bfmt == 5 && (m.G != 32 || !m.bf16)) throw std::invalid_argument("strix_kernels: moe_wmma mxfp4 needs G 32 and bf16");
   if (m.bfmt == 1 && (m.bk % bk != 0)) throw std::invalid_argument("strix_kernels: moe_wmma fp8 block k must be % BK");
   if (m.em_blocks <= 0) return;
   Args a{m.A, m.a_stride, m.sorted_ids, m.expert_ids, m.ntp, m.num_valid, m.a_div, m.W, m.scales, m.zeros,

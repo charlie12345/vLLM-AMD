@@ -121,6 +121,7 @@ def _shutdown(entry: dict, graceful: bool) -> None:
     else:
         # Everything we published has completed (quiesce), so nothing of ours is in flight.
         ch.close()
+        logger.info("USB4 pair closed without goodbye (%s)", ch.stats())
 
 
 @atexit.register

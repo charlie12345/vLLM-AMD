@@ -11,6 +11,7 @@ import requests
 URL = sys.argv[1]
 PLEN = int(sys.argv[2]) if len(sys.argv) > 2 else 2048
 NDEC = int(sys.argv[3]) if len(sys.argv) > 3 else 128
+DCTX = int(sys.argv[4]) if len(sys.argv) > 4 else 32
 model = requests.get(f"{URL}/v1/models", timeout=10).json()["data"][0]["id"]
 rnd = random.Random(0)
 
@@ -37,5 +38,6 @@ def run(n_prompt, n_out):
 run(16, 4)
 ttft, _ = run(PLEN, 1)
 print(json.dumps({"test": "prefill", "prompt": PLEN, "ttft_s": round(ttft, 3), "prefill_tok_s": round(PLEN / ttft, 1)}), flush=True)
-_, dec = run(32, NDEC)
-print(json.dumps({"test": "decode", "tokens": NDEC, "decode_tok_s": round(dec, 2)}), flush=True)
+for ctx in sorted({32, DCTX}):
+    _, dec = run(ctx, NDEC)
+    print(json.dumps({"test": "decode", "context": ctx, "tokens": NDEC, "decode_tok_s": round(dec, 2)}), flush=True)

@@ -242,6 +242,7 @@ direct_register_custom_op("moe_fp8", _moe_fp8, fake_impl=_moe_fp8_fake, target_l
 # Grouped MoE prefill: WMMA with in-register dequant (csrc/kernels/moe_wmma.hip).
 MOE_WMMA_CFG = int(os.environ.get("VLLM_STRIX_MOE_WMMA_CFG", "-1"))
 MOE_WMMA = os.environ.get("VLLM_STRIX_MOE_WMMA", "1") != "0"
+MX_GU_CFG = int(os.environ.get("VLLM_STRIX_MX_GU_CFG", "1"))  # gate_up tile for MXFP4 (1 = 64x128x64)
 MOE_SPLIT = os.environ.get("VLLM_STRIX_MOE_SPLIT", "0") == "1"  # neutral on uniform routes (17.10 vs 17.16 ms at 2K)
 
 
@@ -252,7 +253,7 @@ def moe_wmma_cfg(T: int, top_k: int, num_experts: int, kgran: int) -> int:
     tpe = T * top_k / max(1, num_experts)
     if kgran % 64 == 0:
         return 5 if tpe < 24 else (1 if tpe < 96 else 3)
-    return 0 if tpe < 96 else 3
+    return 0  # K only a multiple of 32: 64x128x32 measured best for MXFP4 at 2K and 8K (12.6 TF vs 10.8 cfg 3)
 
 
 def _moe_wmma(
@@ -277,10 +278,12 @@ def _moe_wmma(
     w2_hi: torch.Tensor | None = None,
     w13_bias: torch.Tensor | None = None,
     w2_bias: torch.Tensor | None = None,
+    swiglu_limit: float = 0.0,
 ) -> torch.Tensor:
     """bfmt 0: int4 NK4 (w13 [E][2I][H/2]); 1: fp8 block (w13 [E][2I][H]); 2: int8 per-channel;
     3: int3 NK3 (w13 = low plane [E][2I][H/4], w13_hi = high plane [E][2I][H/8], u8 zeros per group);
     4: int3 NK3 with a float bias per group (MLX affine, w13_bias / w2_bias), zeros unused.
+    5: MXFP4 (E2M1 [E][N][K/2] + uint8 E8M0 [E][N][K/32], group 32); swiglu_limit > 0 clamps like DeepSeek.
     cfg: tile configuration (csrc/kernels/moe_wmma.hip), -1 = pick from the batch."""
     from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_block_size
 
@@ -309,6 +312,7 @@ def _moe_wmma(
     ids32 = topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)
     ids32 = ids32.contiguous()
     use_split = cfg < 0 and MOE_WMMA_CFG < 0 and MOE_SPLIT and kgran % 64 == 0 and nv >= 96 * num_align
+    tail_cfg = 5
     if use_split:
         # full 128-row tiles (cfg 3) + 32-row tails (cfg 5): no expert pays for a nearly empty 128-row tile
         emap = None if expert_map is None else (expert_map if expert_map.dtype == torch.int32 else expert_map.to(torch.int32))
@@ -321,7 +325,8 @@ def _moe_wmma(
         ntps = torch.empty(2, dtype=torch.int32, device=x.device)
         _C.moe_align_split(ids32.data_ptr(), nv, E, _ptr(emap), s_full.data_ptr(), e_full.data_ptr(), ntps.data_ptr(),
                            s_tail.data_ptr(), e_tail.data_ptr(), ntps.data_ptr() + 4, cap_tail, cap_full, s)
-        plans = ((s_full, e_full, ntps.data_ptr(), cap_full // 128, 3), (s_tail, e_tail, ntps.data_ptr() + 4, cap_tail // 32, 5))
+        plans = ((s_full, e_full, ntps.data_ptr(), cap_full // 128, 3),
+                 (s_tail, e_tail, ntps.data_ptr() + 4, cap_tail // 32, tail_cfg))
     else:
         if cfg < 0:
             cfg = moe_wmma_cfg(T, top_k, num_align, kgran)
@@ -332,10 +337,15 @@ def _moe_wmma(
         ntp = ntp.to(torch.int32) if ntp.dtype != torch.int32 else ntp
         plans = ((sorted_ids, expert_ids, ntp.data_ptr(), sorted_ids.numel() // bm, cfg),)
     for sid, eid, ntp_ptr, blocks, c in plans:
+        # bfmt 5: gate_up's K = H (multiple of 64) can take the BK 64 tile with the same 64-row alignment
+        cg = MX_GU_CFG if (bfmt == 5 and c == 0 and H % 64 == 0) else c
         _C.moe_wmma(x.data_ptr(), x.stride(0), sid.data_ptr(), eid.data_ptr(), ntp_ptr, blocks, nv, top_k,
                     w13.data_ptr(), s13.data_ptr(), _ptr(z13), bfmt, zmode, group, bn, bk, 0, c1.data_ptr(),
-                    c1.stride(0), N13, H, bf16, c, s, _ptr(w13_hi), _ptr(w13_bias))
-    torch.ops._C.silu_and_mul(inter, c1)
+                    c1.stride(0), N13, H, bf16, cg, s, _ptr(w13_hi), _ptr(w13_bias))
+    if swiglu_limit > 0 and bf16:  # DeepSeek: up clamped to +-limit, gate from above, then SiLU(gate) * up
+        _C.swiglu_clamp(c1.data_ptr(), inter.data_ptr(), nv, I, swiglu_limit, s)
+    else:
+        torch.ops._C.silu_and_mul(inter, c1)
     for sid, eid, ntp_ptr, blocks, c in plans:
         _C.moe_wmma(inter.data_ptr(), inter.stride(0), sid.data_ptr(), eid.data_ptr(), ntp_ptr, blocks, nv, 1,
                     w2.data_ptr(), s2.data_ptr(), _ptr(z2), bfmt, zmode, group, bn, bk, tw.data_ptr(), c3.data_ptr(),
@@ -344,7 +354,7 @@ def _moe_wmma(
 
 
 def _moe_wmma_fake(x, topk_weights, topk_ids, w13, s13, z13, w2, s2, z2, expert_map, global_num_experts, bfmt, zmode,
-                   group, bn, bk, cfg, w13_hi=None, w2_hi=None, w13_bias=None, w2_bias=None):
+                   group, bn, bk, cfg, w13_hi=None, w2_hi=None, w13_bias=None, w2_bias=None, swiglu_limit=0.0):
     return torch.empty_like(x)
 
 
@@ -400,6 +410,7 @@ direct_register_custom_op("moe_w3", _moe_w3, fake_impl=_moe_w3_fake, target_lib=
 # ---------------------------------------------------------------------------------------------
 # MXFP4 routed experts (DeepSeek-V4.1): E2M1 weights [E][N][K/2] + E8M0 scales [E][N][K/32].
 MX_MAX_T = int(os.environ.get("VLLM_STRIX_MX_MAX_T", "64"))
+MX_WMMA = os.environ.get("VLLM_STRIX_MX_WMMA", "1") == "1"
 
 
 def _mx_dequant(w: torch.Tensor, s: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
@@ -439,9 +450,12 @@ def _moe_mxfp4(
                      w13.data_ptr(), s13.data_ptr(), w2.data_ptr(), s2.data_ptr(), inter.data_ptr(), out.data_ptr(),
                      out.stride(0), 1 if bf else 0, I, H, limit, bf, _stream())
         return out
-    # Prefill fallback (until the WMMA grouped kernel): per active expert, dequantise to the model dtype and
-    # run the two GEMMs. Same arithmetic order as the reference: projections rounded to the model dtype,
-    # clamped SwiGLU, routing weight, rounded, then down; f32 accumulation over slots.
+    if MX_WMMA:  # prefill: grouped WMMA GEMM, E2M1 widened in registers, E8M0 per 32 folded into f32
+        return torch.ops.strix.moe_wmma(x, tw, ids, w13, s13, None, w2, s2, None, emap,
+                                        w13.shape[0] if emap is None else emap.numel(), 5, 0, 32, 0, 0, -1,
+                                        None, None, None, None, limit)
+    # Reference fallback (VLLM_STRIX_MX_WMMA=0): per active expert, dequantise to the model dtype and run the
+    # two GEMMs with the reference rounding points.
     out = torch.zeros((T, H), dtype=torch.float32, device=x.device)
     flat = ids.view(-1).long()
     if emap is not None:
@@ -449,11 +463,10 @@ def _moe_mxfp4(
     order = torch.argsort(flat, stable=True)
     counts = torch.bincount(flat.clamp_min(0)[flat >= 0], minlength=w13.shape[0]).tolist()
     start = int((flat < 0).sum())
-    sorted_ids = order
     for e, n in enumerate(counts):
         if n == 0:
             continue
-        sel = sorted_ids[start:start + n]
+        sel = order[start:start + n]
         start += n
         tok = sel // top_k
         gu = x[tok] @ _mx_dequant(w13[e], s13[e], x.dtype).t()

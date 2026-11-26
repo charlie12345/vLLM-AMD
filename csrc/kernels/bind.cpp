@@ -373,6 +373,9 @@ void bind(py::module_& m) {
                    P<const std::int32_t>(ctx), ctx_per_row, P<const std::int32_t>(bt), bt_stride, B, next_n, H, D,
                    block_size, block_bytes, max_len, shuffled, P<float>(logits), S(stream));
   });
+  m.def("swiglu_clamp", [](std::uintptr_t c1, std::uintptr_t inter, std::int64_t rows, int I, float limit, std::uintptr_t s) {
+    swiglu_clamp(P<const std::uint16_t>(c1), P<std::uint16_t>(inter), rows, I, limit, S(s));
+  });
   m.def("mx_set_config", [](int gu_lpr, int gu_inf, int dn_lpr, int dn_inf, int dn_waves) {
     MxConfig c;
     c.gu_lpr = gu_lpr;
