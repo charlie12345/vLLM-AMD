@@ -23,7 +23,7 @@ from torch import nn
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 
-logger = init_logger(__name__)
+logger = init_logger("vllm.strix.ds41")
 
 ROW = 264
 

@@ -5,7 +5,7 @@ import os
 
 from vllm.logger import init_logger
 
-logger = init_logger(__name__)
+logger = init_logger("vllm.strix.ds41")
 
 
 def register() -> None:
@@ -17,6 +17,11 @@ def register() -> None:
     except Exception as e:  # vLLM without V4.1
         logger.debug("strix ds41: not patched (%s)", e)
         return
+    # E8M0 scales (DeepSeek MX formats) for safetensors' bytes loader (--safetensors-load-strategy eager)
+    import torch
+    import safetensors.torch as st
+
+    st._TYPES.setdefault("F8_E8M0", torch.float8_e8m0fnu)
     cfg_cls = qc.DeepseekV4FP8Config
     if getattr(cfg_cls, "_strix_ds41", False):
         return

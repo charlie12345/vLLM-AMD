@@ -199,6 +199,10 @@ class StrixFp8Config(Fp8Config):
     def override_quantization_method(cls, hf_quant_cfg, user_quant, hf_config=None):
         if os.environ.get("VLLM_STRIX_QUANT", "1") == "0" or not _supported()[0]:
             return None
+        # DeepSeek V4/V4.1 (MXFP8 32x32 dense + MXFP4 experts) keep vLLM's own config; vllm_strix.ds41
+        # swaps in its kernels there.
+        if getattr(hf_config, "model_type", "") in ("deepseek_v4", "deepseek_v41") or "expert_dtype" in hf_quant_cfg:
+            return None
         if str(hf_quant_cfg.get("quant_method", "")).lower() == "fp8" and user_quant in (None, "fp8", "strix_fp8"):
             return "strix_fp8"
         return None

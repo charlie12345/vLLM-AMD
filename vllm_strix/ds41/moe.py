@@ -22,7 +22,7 @@ from vllm.model_executor.utils import set_weight_attrs
 
 import vllm_strix.ops  # noqa: F401  (torch.ops.strix.moe_mxfp4)
 
-logger = init_logger(__name__)
+logger = init_logger("vllm.strix.ds41")
 
 
 def _shard_info() -> dict | None:
