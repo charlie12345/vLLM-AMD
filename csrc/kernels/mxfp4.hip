@@ -36,7 +36,6 @@ typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
 
 constexpr int kThreads = 256;
 constexpr int kKPerLane = 32;  // one 16-byte load = 32 codes = one E8M0 block
-constexpr int kInflight = 4;
 
 __device__ inline uint4 load_stream(const std::uint8_t* p) {
   const u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(p));
@@ -90,14 +89,14 @@ __device__ inline float round_model(float v, bool bf) {
 }
 
 // NR weight rows against one f16 activation row x (LDS or global, 16-byte aligned); acc[r].
-template <int NR, int LPR>
+template <int NR, int LPR, int INF>
 __device__ inline void rows_dot(const std::uint8_t* const* w_row, const std::uint8_t* const* s_row, int K,
                                 const _Float16* x, int lane, float* acc) {
   constexpr int kstep = LPR * kKPerLane;
-  for (int kb = lane * kKPerLane; kb < K; kb += kstep * kInflight) {
-    uint4 wv[NR][kInflight];
+  for (int kb = lane * kKPerLane; kb < K; kb += kstep * INF) {
+    uint4 wv[NR][INF];
 #pragma unroll
-    for (int u = 0; u < kInflight; ++u) {
+    for (int u = 0; u < INF; ++u) {
       const int k0 = kb + u * kstep;
       if (k0 < K) {
 #pragma unroll
@@ -105,7 +104,7 @@ __device__ inline void rows_dot(const std::uint8_t* const* w_row, const std::uin
       }
     }
 #pragma unroll
-    for (int u = 0; u < kInflight; ++u) {
+    for (int u = 0; u < INF; ++u) {
       const int k0 = kb + u * kstep;
       if (k0 < K) {
         const std::uint32_t* x32 = reinterpret_cast<const std::uint32_t*>(x + k0);
@@ -117,7 +116,7 @@ __device__ inline void rows_dot(const std::uint8_t* const* w_row, const std::uin
 }
 
 // gate_up + SwiGLU + routing weight. One block = rows_per_block intermediate rows of one (token, slot).
-template <int LPR>
+template <int LPR, int INF>
 __global__ __launch_bounds__(kThreads) void moe_mx_gate_up_kernel(
     const std::uint16_t* __restrict__ x, std::int64_t x_stride, bool x_bf16, const std::int32_t* __restrict__ topk_ids,
     const float* __restrict__ topk_w, const std::int32_t* __restrict__ expert_map, int top_k,
@@ -148,7 +147,7 @@ __global__ __launch_bounds__(kThreads) void moe_mx_gate_up_kernel(
   const std::uint8_t* wr[2] = {we + i * rb, we + (i + I) * rb};
   const std::uint8_t* sr[2] = {se + i * sb, se + (i + I) * sb};
   float acc[2] = {0.f, 0.f};
-  rows_dot<2, LPR>(wr, sr, H, xs, lane, acc);
+  rows_dot<2, LPR, INF>(wr, sr, H, xs, lane, acc);
   const float g0 = reduce_lanes<LPR>(acc[0]);
   const float u0 = reduce_lanes<LPR>(acc[1]);
   if (lane == 0) {
@@ -163,14 +162,14 @@ __global__ __launch_bounds__(kThreads) void moe_mx_gate_up_kernel(
 }
 
 // down + combine, slot-parallel: wave w takes slots w, w+8, ... of the same rows; ascending-slot LDS sum.
-template <int LPR>
+template <int LPR, int INF>
 __global__ __launch_bounds__(kThreads) void moe_mx_down_kernel(
     const _Float16* __restrict__ inter, const std::int32_t* __restrict__ topk_ids,
     const std::int32_t* __restrict__ expert_map, int top_k, const std::uint8_t* __restrict__ w2,
     const std::uint8_t* __restrict__ s2, void* __restrict__ out, std::int64_t out_stride, int out_fmt, int I, int H) {
-  constexpr int kW = kThreads / 32;
   constexpr int rpw = 32 / LPR;
-  __shared__ float part[kW][rpw];
+  __shared__ float part[kThreads / 32][rpw];
+  const int kW = blockDim.x / 32;
   const int t = blockIdx.y;
   const int wave = threadIdx.x >> 5;
   const int lane = threadIdx.x % LPR;
@@ -187,7 +186,7 @@ __global__ __launch_bounds__(kThreads) void moe_mx_down_kernel(
     const std::uint8_t* wr[1] = {w2 + (static_cast<std::int64_t>(e) * H + hh) * rb};
     const std::uint8_t* sr[1] = {s2 + (static_cast<std::int64_t>(e) * H + hh) * sb};
     float acc[1] = {0.f};
-    rows_dot<1, LPR>(wr, sr, I, inter + static_cast<std::int64_t>(pair) * I, lane, acc);
+    rows_dot<1, LPR, INF>(wr, sr, I, inter + static_cast<std::int64_t>(pair) * I, lane, acc);
     total += reduce_lanes<LPR>(acc[0]);
   }
   if (lane == 0) part[wave][r] = total;
@@ -195,7 +194,6 @@ __global__ __launch_bounds__(kThreads) void moe_mx_down_kernel(
   if (threadIdx.x < rpw) {
     const int hr = blockIdx.x * rpw + threadIdx.x;
     float v = 0.f;
-#pragma unroll
     for (int w = 0; w < kW; ++w) v += part[w][threadIdx.x];
     if (hr < H) {
       const std::int64_t o = static_cast<std::int64_t>(t) * out_stride + hr;
@@ -235,20 +233,51 @@ void check(const char* what) {
 
 }  // namespace
 
-void moe_mxfp4(const MoeMx& a, hipStream_t s) {
-  if (a.H % 256 != 0 || a.I % 32 != 0) throw std::runtime_error("moe_mxfp4: H must be a multiple of 256, I of 32");
-  constexpr int LPR = 8;
+namespace {
+MxConfig g_cfg;  // decode launch shape (mx_set_config / tests); defaults tuned on gfx1151
+
+template <int LPR, int INF>
+void launch_gu(const MoeMx& a, int pairs, hipStream_t s) {
   constexpr int rpb = (kThreads / 32) * (32 / LPR);
-  const int pairs = a.T * a.top_k;
-  if (pairs == 0) return;
-  hipLaunchKernelGGL(moe_mx_gate_up_kernel<LPR>, dim3((a.I + rpb - 1) / rpb, pairs), dim3(kThreads),
+  hipLaunchKernelGGL((moe_mx_gate_up_kernel<LPR, INF>), dim3((a.I + rpb - 1) / rpb, pairs), dim3(kThreads),
                      a.H * sizeof(_Float16), s, a.x, a.x_stride, a.x_bf16, a.topk_ids, a.topk_w, a.expert_map,
                      a.top_k, a.w13, a.s13, reinterpret_cast<_Float16*>(a.inter), a.I, a.H, a.limit, a.model_bf16);
-  check("moe_mx_gate_up");
+}
+
+template <int LPR, int INF>
+void launch_dn(const MoeMx& a, int waves, hipStream_t s) {
   constexpr int rpw = 32 / LPR;
-  hipLaunchKernelGGL(moe_mx_down_kernel<LPR>, dim3((a.H + rpw - 1) / rpw, a.T), dim3(kThreads), 0, s,
+  hipLaunchKernelGGL((moe_mx_down_kernel<LPR, INF>), dim3((a.H + rpw - 1) / rpw, a.T), dim3(32 * waves), 0, s,
                      reinterpret_cast<const _Float16*>(a.inter), a.topk_ids, a.expert_map, a.top_k, a.w2, a.s2, a.out,
                      a.out_stride, a.out_fmt, a.I, a.H);
+}
+
+#define MX_DISPATCH(fn, lpr, inf, ...)                                              \
+  do {                                                                              \
+    if (lpr == 4 && inf == 2) fn<4, 2>(__VA_ARGS__);                                \
+    else if (lpr == 4 && inf == 4) fn<4, 4>(__VA_ARGS__);                           \
+    else if (lpr == 8 && inf == 2) fn<8, 2>(__VA_ARGS__);                           \
+    else if (lpr == 8 && inf == 4) fn<8, 4>(__VA_ARGS__);                           \
+    else if (lpr == 8 && inf == 8) fn<8, 8>(__VA_ARGS__);                           \
+    else if (lpr == 16 && inf == 2) fn<16, 2>(__VA_ARGS__);                         \
+    else if (lpr == 16 && inf == 4) fn<16, 4>(__VA_ARGS__);                         \
+    else if (lpr == 32 && inf == 2) fn<32, 2>(__VA_ARGS__);                         \
+    else throw std::runtime_error("moe_mxfp4: unsupported lanes-per-row/inflight"); \
+  } while (0)
+}  // namespace
+
+void mx_set_config(const MxConfig& c) { g_cfg = c; }
+
+void moe_mxfp4(const MoeMx& a, hipStream_t s) {
+  if (a.H % 256 != 0 || a.I % 32 != 0) throw std::runtime_error("moe_mxfp4: H must be a multiple of 256, I of 32");
+  const int pairs = a.T * a.top_k;
+  if (pairs == 0) return;
+  const MxConfig& c = g_cfg;
+  MX_DISPATCH(launch_gu, c.gu_lpr, c.gu_inf, a, pairs, s);
+  check("moe_mx_gate_up");
+  int waves = c.dn_waves > 0 ? c.dn_waves : a.top_k;
+  waves = waves < 1 ? 1 : (waves > kThreads / 32 ? kThreads / 32 : waves);
+  MX_DISPATCH(launch_dn, c.dn_lpr, c.dn_inf, a, waves, s);
   check("moe_mx_down");
 }
 

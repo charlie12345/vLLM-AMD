@@ -325,6 +325,15 @@ void bind(py::module_& m) {
         moe_mxfp4(a, S(stream));
       },
       "MXFP4 (E2M1 + E8M0/32) fused MoE decode: gate_up + clamped SwiGLU + routing weight, down + combine.");
+  m.def("mx_set_config", [](int gu_lpr, int gu_inf, int dn_lpr, int dn_inf, int dn_waves) {
+    MxConfig c;
+    c.gu_lpr = gu_lpr;
+    c.gu_inf = gu_inf;
+    c.dn_lpr = dn_lpr;
+    c.dn_inf = dn_inf;
+    c.dn_waves = dn_waves;
+    mx_set_config(c);
+  });
   m.def("mx_dequant", [](std::uintptr_t w, std::uintptr_t s, std::int64_t N, int K, std::uintptr_t out, bool bf16,
                          std::uintptr_t stream) {
     mx_dequant(P<const std::uint8_t>(w), P<const std::uint8_t>(s), N, K, P<std::uint16_t>(out), bf16, S(stream));

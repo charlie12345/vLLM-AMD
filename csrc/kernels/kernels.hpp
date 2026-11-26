@@ -75,6 +75,12 @@ struct MoeMx {  // MXFP4 routed experts (DeepSeek-V4.1), see mxfp4.hip
   bool model_bf16 = true;             // round projections/intermediate like the model dtype
 };
 
+struct MxConfig {  // MXFP4 MoE decode launch shape
+  int gu_lpr = 16, gu_inf = 4;  // gate_up lanes per row, 16-byte loads in flight per lane
+  int dn_lpr = 16, dn_inf = 4;  // down (sweep 2026-11-25: 16/4 + 8 waves = 252/292 us at I=1056/1248, was 276/322)
+  int dn_waves = 8;             // waves per down block (0 = one per slot)
+};
+
 struct W8Gemv {
   const std::uint16_t* x = nullptr;  // [M][K]
   std::int64_t x_stride = 0;
@@ -143,6 +149,7 @@ void w8_dequant(const std::uint8_t* w, int fmt, const float* scale, int smode, i
                 int N, int K, bool bf16, hipStream_t s);
 void moe_w4(const MoeW4& a, hipStream_t s);
 void moe_mxfp4(const MoeMx& a, hipStream_t s);
+void mx_set_config(const MxConfig& c);
 void mx_dequant(const std::uint8_t* w, const std::uint8_t* sc, std::int64_t N, int K, std::uint16_t* out, bool bf16,
                 hipStream_t s);
 void w4_dequant(const std::uint8_t* w, const std::uint16_t* scales, const std::uint8_t* zeros, int zmode,
