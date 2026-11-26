@@ -28,8 +28,8 @@ case "${1:-}" in
       NAME=deepseek-v4.1-flash-strix
       SPEC_K=${DS41_SPEC_K:-3}
       MODEL=$DS41
-      ARGS="--served-model-name $NAME --max-model-len 65536 --max-num-seqs 2 --max-num-batched-tokens 8192 \
---kv-cache-memory-bytes 4294967296 --limit-mm-per-prompt '{\"image\":0}' --safetensors-load-strategy eager \
+      ARGS="--served-model-name $NAME --max-model-len 65536 --max-num-seqs 2 --max-num-batched-tokens 2048 \
+--kv-cache-memory-bytes 2147483648 --limit-mm-per-prompt '{\"image\":0}' --safetensors-load-strategy eager \
 --enable-auto-tool-choice --tool-call-parser deepseek_v41 --distributed-timeout-seconds 7200 \
 --speculative-config '{\"method\":\"dspark\",\"model\":\"$DS41_DSPARK\",\"num_speculative_tokens\":$SPEC_K}'"
     else
