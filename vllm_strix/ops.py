@@ -395,3 +395,80 @@ def _moe_w3_fake(x, topk_weights, topk_ids, lo13, hi13, s13, z13, lo2, hi2, s2, 
 
 
 direct_register_custom_op("moe_w3", _moe_w3, fake_impl=_moe_w3_fake, target_lib=strix_lib)
+
+
+# ---------------------------------------------------------------------------------------------
+# MXFP4 routed experts (DeepSeek-V4.1): E2M1 weights [E][N][K/2] + E8M0 scales [E][N][K/32].
+MX_MAX_T = int(os.environ.get("VLLM_STRIX_MX_MAX_T", "64"))
+
+
+def _mx_dequant(w: torch.Tensor, s: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    N, K = w.shape[0], w.shape[1] * 2
+    out = torch.empty((N, K), dtype=dtype, device=w.device)
+    _C.mx_dequant(w.data_ptr(), s.data_ptr(), N, K, out.data_ptr(), dtype == torch.bfloat16, _stream())
+    return out
+
+
+def _moe_mxfp4(
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13: torch.Tensor,
+    s13: torch.Tensor,
+    w2: torch.Tensor,
+    s2: torch.Tensor,
+    expert_map: torch.Tensor | None,
+    limit: float,
+) -> torch.Tensor:
+    T, H = x.shape
+    top_k = topk_ids.shape[1]
+    I = w2.shape[2] * 2
+    x = x.contiguous()
+    ids = (topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)).contiguous()
+    tw = (topk_weights if topk_weights.dtype == torch.float32 else topk_weights.float()).contiguous()
+    emap = None
+    if expert_map is not None:
+        emap = expert_map if expert_map.dtype == torch.int32 else expert_map.to(torch.int32)
+    bf = x.dtype == torch.bfloat16
+    if T <= MX_MAX_T:
+        out = torch.empty((T, H), dtype=x.dtype, device=x.device)
+        if T == 0:
+            return out
+        inter = torch.empty((T * top_k, I), dtype=torch.float16, device=x.device)
+        _C.moe_mxfp4(x.data_ptr(), x.stride(0), bf, ids.data_ptr(), tw.data_ptr(), _ptr(emap), T, top_k,
+                     w13.data_ptr(), s13.data_ptr(), w2.data_ptr(), s2.data_ptr(), inter.data_ptr(), out.data_ptr(),
+                     out.stride(0), 1 if bf else 0, I, H, limit, bf, _stream())
+        return out
+    # Prefill fallback (until the WMMA grouped kernel): per active expert, dequantise to the model dtype and
+    # run the two GEMMs. Same arithmetic order as the reference: projections rounded to the model dtype,
+    # clamped SwiGLU, routing weight, rounded, then down; f32 accumulation over slots.
+    out = torch.zeros((T, H), dtype=torch.float32, device=x.device)
+    flat = ids.view(-1).long()
+    if emap is not None:
+        flat = torch.where(flat >= 0, emap.long()[flat.clamp_min(0)], flat)
+    order = torch.argsort(flat, stable=True)
+    counts = torch.bincount(flat.clamp_min(0)[flat >= 0], minlength=w13.shape[0]).tolist()
+    start = int((flat < 0).sum())
+    sorted_ids = order
+    for e, n in enumerate(counts):
+        if n == 0:
+            continue
+        sel = sorted_ids[start:start + n]
+        start += n
+        tok = sel // top_k
+        gu = x[tok] @ _mx_dequant(w13[e], s13[e], x.dtype).t()
+        g = gu[:, :I].float()
+        u = gu[:, I:].float()
+        if limit > 0:
+            u = u.clamp(-limit, limit)
+            g = g.clamp(max=limit)
+        a = (torch.nn.functional.silu(g) * u * tw.view(-1)[sel].unsqueeze(1)).to(x.dtype)
+        out.index_add_(0, tok, (a @ _mx_dequant(w2[e], s2[e], x.dtype).t()).float())
+    return out.to(x.dtype)
+
+
+def _moe_mxfp4_fake(x, topk_weights, topk_ids, w13, s13, w2, s2, expert_map, limit):
+    return torch.empty_like(x)
+
+
+direct_register_custom_op("moe_mxfp4", _moe_mxfp4, fake_impl=_moe_mxfp4_fake, target_lib=strix_lib)

@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: Apache-2.0
+"""DeepSeek-V4.1 Engram hash tables read from disk instead of pinned host memory.
+
+vLLM keeps each rank's share of the two Engram tables (~94 GiB per TP rank) in pinned host memory;
+on a 192 GB unified-memory Strix Halo that is most of the machine. This drop-in for
+ParallelEngramEmbedding reads only the rows a step needs from row264 files (256 FP8-E4M3 values +
+8 E8M0 scales per row) described by tools/ds41_engram_extract.py's manifest: either rows copied out
+per rank, or byte ranges inside the GE2 DeepSeek file (identical bytes, verified against the official
+checkpoint). It has no parameters, so the checkpoint needs no Engram tables.
+
+First version: synchronous gather on the host (indices to CPU, memmap rows, upload, dequant on the
+GPU). It is not CUDA-graph capturable; run with --enforce-eager until the io_uring reader lands.
+"""
+from __future__ import annotations
+
+import json
+import os
+
+import numpy as np
+import torch
+from torch import nn
+
+from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
+ROW = 264
+
+
+def _manifest() -> dict:
+    path = os.environ.get("VLLM_STRIX_DS41_ENGRAM")
+    if not path:
+        from vllm.config import get_current_vllm_config
+
+        path = os.path.join(get_current_vllm_config().model_config.model, "engram_manifest.json")
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"strix ds41: Engram manifest not found ({path}); set VLLM_STRIX_DS41_ENGRAM")
+    man = json.load(open(path))
+    assert man["row_bytes"] == ROW and man["encoding"] == "e4m3_e8m0_32_row264", man.get("encoding")
+    return man
+
+
+class StrixEngramEmbedding(nn.Module):
+    """Same sharding and lookup() contract as vLLM's ParallelEngramEmbedding (TP heads, no DP/peer)."""
+
+    def __init__(self, num_embeddings, dim, head_sizes, block_size=32, cpu_offload=False, dp_shared_memory=False,
+                 use_thp=False):
+        super().__init__()
+        assert dim == 256 and block_size == 32, (dim, block_size)
+        self.cpu_offload = False  # no prefetch stream: Engram.prepare_embeddings calls lookup() inline
+        self.dp_shared_memory = False
+        self.dp_size = 1
+        self.peer_rows = 0
+        self.num_embeddings, self.dim, self.block_size = num_embeddings, dim, block_size
+        self.n_hash_cols = len(head_sizes)
+        self.tp_size = get_tensor_model_parallel_world_size()
+        rank = get_tensor_model_parallel_rank()
+        self.part_n_hash_cols = -(-self.n_hash_cols // self.tp_size)
+        self.head_start = rank * self.part_n_hash_cols
+        head_end = min(self.head_start + self.part_n_hash_cols, self.n_hash_cols)
+        self.vocab_start_idx = sum(head_sizes[:self.head_start])
+        self.vocab_end_idx = sum(head_sizes[:head_end])
+        self.part_num_embeddings = self.vocab_end_idx - self.vocab_start_idx
+        man = _manifest()
+        layer = next((v for v in man["layers"].values() if tuple(v["primes"]) == tuple(head_sizes)), None)
+        if layer is None:
+            raise RuntimeError(f"strix ds41: no Engram table with these {len(head_sizes)} head sizes in the manifest")
+        by_head = {e["head"]: e for e in layer["heads"]}
+        self._heads = []  # (first_row, rows, memmap) for this rank's heads, in order
+        for h in range(self.head_start, head_end):
+            e = by_head.get(h)
+            if e is None:
+                raise RuntimeError(f"strix ds41: Engram head {h} is not in the manifest of this node")
+            assert e["first_row"] == sum(head_sizes[:h]) and e["rows"] == head_sizes[h], (h, e)
+            mm = np.memmap(e["path"], np.uint8, "r", offset=e["offset"], shape=(e["rows"], ROW))
+            self._heads.append((e["first_row"], e["rows"], mm))
+        logger.info_once("strix ds41: Engram rows read from disk (heads %d-%d of %d per table, row264)",
+                         self.head_start, head_end - 1, self.n_hash_cols)
+
+    @property
+    def _uses_small_host_pages(self) -> bool:
+        return False
+
+    def collapse_huge_pages(self) -> None:
+        pass
+
+    def lookup(self, indices: torch.Tensor, out: torch.Tensor, background: bool = False) -> None:
+        if out.dtype != torch.bfloat16:
+            raise NotImplementedError("strix ds41 Engram: packed (MXFP8) staging is not supported")
+        T = indices.shape[0]
+        if T == 0:
+            return
+        P = len(self._heads)
+        idx = indices[:, self.head_start:self.head_start + P].to("cpu", torch.int64).numpy()
+        host = np.empty((T, P, ROW), dtype=np.uint8)
+        for j, (first, rows, mm) in enumerate(self._heads):
+            r = np.clip(idx[:, j] - first, 0, rows - 1)  # profiling/dummy runs pass arbitrary ids
+            host[:, j] = mm[r]
+        buf = torch.from_numpy(host).to(out.device)
+        w = buf[..., :256].contiguous().view(torch.float8_e4m3fn).float()
+        s = buf[..., 256:].contiguous().view(torch.float8_e8m0fnu).float()
+        rows = (w.unflatten(-1, (-1, 32)) * s.unsqueeze(-1)).flatten(-2).to(torch.bfloat16)
+        out[:T, :P].copy_(rows)
+        if out.shape[1] > P:
+            out[:T, P:].zero_()
+
+    def forward(self, indices: torch.Tensor) -> torch.Tensor:
+        from vllm.distributed import tensor_model_parallel_all_gather
+
+        out = torch.empty((indices.shape[0], self.part_n_hash_cols, self.dim), dtype=torch.bfloat16,
+                          device=indices.device)
+        self.lookup(indices, out)
+        if self.tp_size > 1:
+            out = tensor_model_parallel_all_gather(out, dim=1)
+        return out[:, :self.n_hash_cols]
+
+
+def patch_engram() -> None:
+    from vllm.models.deepseek_v41.common import engram as em
+
+    if em.ParallelEngramEmbedding is not StrixEngramEmbedding:
+        em.ParallelEngramEmbedding = StrixEngramEmbedding

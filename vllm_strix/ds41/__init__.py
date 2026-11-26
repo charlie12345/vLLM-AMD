@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: Apache-2.0
+"""DeepSeek-V4.1-Flash on gfx1151 (vllm-strix). register() patches vLLM's V4.1 path where it is
+CDNA-only, wrong or slow on RDNA 3.5; see docs in each module. VLLM_STRIX_DS41=0 turns all of it off."""
+import os
+
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
+
+def register() -> None:
+    if os.environ.get("VLLM_STRIX_DS41", "1") == "0":
+        return
+    try:
+        from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+        from vllm.models.deepseek_v41 import quant_config as qc
+    except Exception as e:  # vLLM without V4.1
+        logger.debug("strix ds41: not patched (%s)", e)
+        return
+    cfg_cls = qc.DeepseekV4FP8Config
+    if getattr(cfg_cls, "_strix_ds41", False):
+        return
+    orig = cfg_cls.get_quant_method
+
+    def get_quant_method(self, layer, prefix):
+        if (isinstance(layer, RoutedExperts) and self.expert_dtype == "fp4"
+                and not self._is_nvfp4_expert_layer(prefix)
+                and not qc.is_layer_skipped(prefix=prefix, ignored_layers=self.ignored_layers,
+                                            fused_mapping=self.packed_modules_mapping)):
+            from vllm_strix.ds41.moe import StrixDs41MoEMethod
+
+            return StrixDs41MoEMethod(layer.moe_config)
+        return orig(self, layer, prefix)
+
+    cfg_cls.get_quant_method = get_quant_method
+    cfg_cls._strix_ds41 = True
+    from vllm_strix.ds41 import patches
+
+    from vllm_strix.ds41.engram import patch_engram
+
+    for fn in (patches.patch_decode_inv_rope, patches.patch_indexer, patch_engram):
+        try:
+            fn()
+        except Exception as e:
+            logger.warning("strix ds41: %s failed: %s", fn.__name__, e)
+    # mHC: vLLM picks TileLang kernels written for wave64; use its torch path until our fused seam kernel.
+    try:
+        import vllm.model_executor.layers.mhc as mhc
+
+        mhc.HAS_TILELANG_MHC = False
+    except Exception as e:
+        logger.warning("strix ds41: could not switch mHC to the torch path: %s", e)

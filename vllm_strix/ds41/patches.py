@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Small fixes to vLLM 0.34's DeepSeek-V4.1 ROCm path on gfx1151 (RDNA 3.5).
+
+1. Decode inverse RoPE. On architectures other than gfx942/gfx950, vLLM's sparse MLA decode runs an
+   untuned Triton kernel that returns before the fused inverse-RoPE epilogue, yet
+   rocm_sparse_attn_decode still reports every decode row as rotated, so the 64 RoPE dims of each
+   decode token's attention output reach wo_a unrotated (wrong output, also in DSpark drafts). The
+   wrapper drops the fused-RoPE request there; the caller's standalone pass then covers those rows.
+
+2. Indexer gate. SparseAttnIndexer.forward_hip raises unless aiter is enabled for CDNA, RDNA-aiter
+   is enabled, or the GPU is gfx950, although the op it would call (rocm_aiter_sparse_attn_indexer:
+   local Triton/C++ insert, MQA logits with a torch fallback, _C top-k) is registered on gfx1151.
+   The patched method calls that op directly (same arguments as vLLM's forward_hip).
+"""
+from __future__ import annotations
+
+import torch
+
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
+
+def patch_decode_inv_rope() -> None:
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as ops
+
+    if getattr(ops, "_ON_GFX942", False) or getattr(ops, "_ON_GFX950", False):
+        return
+    orig = ops.rocm_sparse_attn_decode
+    if getattr(orig, "_strix", False):
+        return
+
+    def rocm_sparse_attn_decode(*args, **kwargs):
+        if kwargs.get("output_mxfp8") is None:
+            kwargs["inv_rope_positions"] = None
+            kwargs["inv_rope_cos_sin_cache"] = None
+        return orig(*args, **kwargs)
+
+    rocm_sparse_attn_decode._strix = True
+    ops.rocm_sparse_attn_decode = rocm_sparse_attn_decode
+    import importlib
+
+    for mod in ("vllm.models.deepseek_v41.amd.rocm", "vllm.models.deepseek_v4.amd.rocm"):
+        try:
+            m = importlib.import_module(mod)
+        except Exception as e:
+            logger.debug("strix ds41: %s not patched (%s)", mod, e)
+            continue
+        if getattr(m, "rocm_sparse_attn_decode", None) is orig:
+            m.rocm_sparse_attn_decode = rocm_sparse_attn_decode
+
+
+def patch_indexer() -> None:
+    from vllm.model_executor.layers import sparse_attn_indexer as sai
+    from vllm.platforms.rocm import on_gfx950
+
+    if on_gfx950() or getattr(sai.SparseAttnIndexer.forward_hip, "_strix", False):
+        return
+    from vllm.utils.torch_utils import _encode_layer_name
+
+    def forward_hip(self, hidden_states, q_quant, k, weights):
+        assert not self.use_fp4_cache, "strix ds41: FP4 indexer cache not supported"
+        assert isinstance(q_quant, torch.Tensor)
+        return torch.ops.vllm.rocm_aiter_sparse_attn_indexer(
+            hidden_states, _encode_layer_name(self.k_cache.prefix), self.k_cache.kv_cache, q_quant, k, weights,
+            self.quant_block_size, self.scale_fmt, self.topk_tokens, self.head_dim, self.max_model_len,
+            self.max_total_seq_len, self.topk_indices_buffer, skip_k_cache_insert=self.skip_k_cache_insert,
+            compress_ratio=self.compress_ratio, candidate_blocks=self.candidate_blocks,
+            candidate_block_size=self.candidate_block_size, candidate_write=self.candidate_write)
+
+    forward_hip._strix = True
+    sai.SparseAttnIndexer.forward_hip = forward_hip
