@@ -97,7 +97,7 @@ class StrixEngramEmbedding(nn.Module):
             tbl.heads = heads
             self._n_local_heads = len(heads)
             max_tok = int(os.environ.get("VLLM_STRIX_ENGRAM_MAX_TOKENS", "8192"))
-            threads = int(os.environ.get("VLLM_STRIX_ENGRAM_THREADS", "6"))
+            threads = int(os.environ.get("VLLM_STRIX_ENGRAM_THREADS", "32"))  # prefill: cold NVMe row faults in parallel
             self._reader = _C.EngramReader([tbl], max_tok, threads)
             self._reader_id = register_engram_reader(self._reader)
             self._k7_max_tokens = max_tok

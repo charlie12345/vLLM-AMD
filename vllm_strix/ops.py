@@ -516,7 +516,7 @@ direct_register_custom_op("gemv_skinny", _gemv_skinny, fake_impl=_gemv_skinny_fa
 
 # ---------------------------------------------------------------------------------------------
 # Fused mHC seam (DeepSeek-V4.1, hc_mult 4): post-mix + hc_fn projections + Sinkhorn + collapse + RMSNorm.
-MHC_MAX_T = int(os.environ.get("VLLM_STRIX_MHC_MAX_T", "64"))
+MHC_MAX_T = int(os.environ.get("VLLM_STRIX_MHC_MAX_T", "16384"))  # >64 tokens: the LDS-staged multi-token kernel
 _MHC_C = 40
 
 

@@ -115,6 +115,97 @@ __global__ __launch_bounds__(kThreads) void mhc_seam_partial_kernel(
   }
 }
 
+// Prefill variant: grid (ceil(T / kTPB), C) with chunk = H / C <= 128. The block stages its 24 x 4 x chunk
+// slice of hc_fn in LDS once; each wave then takes its own tokens (4 hidden columns per lane) and reduces
+// with shuffles only, so there is no block barrier per token.
+constexpr int kTPB = 64;
+constexpr int kChunkMT = 128;
+__global__ __launch_bounds__(kThreads) void mhc_seam_partial_mt_kernel(
+    const std::uint16_t* __restrict__ res, const std::uint16_t* __restrict__ sub, const float* __restrict__ post_prev,
+    const float* __restrict__ comb_prev, std::uint16_t* __restrict__ res_out, const float* __restrict__ fn,
+    const float* __restrict__ pre_mix, std::uint16_t* __restrict__ li_out, float* __restrict__ part, int T, int H,
+    int chunk) {
+  __shared__ float fs[kMix][kHC][kChunkMT];
+  const int c = blockIdx.y, k0 = c * chunk;
+  const int kc = min(chunk, H - k0);
+  for (int i = threadIdx.x; i < kMix * kHC * kChunkMT; i += kThreads) {
+    const int n = i / (kHC * kChunkMT), j = (i / kChunkMT) % kHC, kk = i % kChunkMT;
+    fs[n][j][kk] = kk < kc ? fn[static_cast<std::int64_t>(n) * kHC * H + j * H + k0 + kk] : 0.f;
+  }
+  __syncthreads();
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+  for (int tt = wave; tt < kTPB; tt += kThreads / 32) {
+    const int t = blockIdx.x * kTPB + tt;
+    if (t >= T) break;
+    const std::int64_t rb = static_cast<std::int64_t>(t) * kHC * H;
+    float pp[kHC], cm[kHC][kHC], pm[kHC];
+    if (sub) {
+#pragma unroll
+      for (int j = 0; j < kHC; ++j) {
+        pp[j] = post_prev[t * kHC + j];
+#pragma unroll
+        for (int i = 0; i < kHC; ++i) cm[i][j] = comb_prev[(t * kHC + i) * kHC + j];
+      }
+    }
+    if (pre_mix) {
+#pragma unroll
+      for (int h = 0; h < kHC; ++h) pm[h] = pre_mix[t * kHC + h];
+    }
+    float acc[kMix];
+#pragma unroll
+    for (int n = 0; n < kMix; ++n) acc[n] = 0.f;
+    float ss = 0.f, ls = 0.f;
+#pragma unroll
+    for (int q = 0; q < kChunkMT / 32; ++q) {
+      const int kk = lane + 32 * q;
+      if (kk >= kc) break;
+      const int k = k0 + kk;
+      float x[kHC];
+#pragma unroll
+      for (int i = 0; i < kHC; ++i) x[i] = bf(res[rb + static_cast<std::int64_t>(i) * H + k]);
+      if (sub) {
+        const float sv = bf(sub[static_cast<std::int64_t>(t) * H + k]);
+        float y[kHC];
+#pragma unroll
+        for (int j = 0; j < kHC; ++j) {
+          float v = pp[j] * sv;
+#pragma unroll
+          for (int i = 0; i < kHC; ++i) v += cm[i][j] * x[i];
+          const std::uint16_t b = tobf(v);
+          res_out[rb + static_cast<std::int64_t>(j) * H + k] = b;
+          y[j] = bf(b);
+        }
+#pragma unroll
+        for (int j = 0; j < kHC; ++j) x[j] = y[j];
+      }
+#pragma unroll
+      for (int j = 0; j < kHC; ++j) {
+        ss += x[j] * x[j];
+#pragma unroll
+        for (int n = 0; n < kMix; ++n) acc[n] += x[j] * fs[n][j][kk];
+      }
+      float li;
+      if (pre_mix) {
+        li = 0.f;
+#pragma unroll
+        for (int h = 0; h < kHC; ++h) li += pm[h] * x[h];
+      } else {
+        li = x[0];
+      }
+      const std::uint16_t lb = tobf(li);
+      li_out[static_cast<std::int64_t>(t) * H + k] = lb;
+      ls += bf(lb) * bf(lb);
+    }
+    float* dst = part + (static_cast<std::int64_t>(c) * T + t) * kPart;
+#pragma unroll
+    for (int n = 0; n < kPart; ++n) {
+      float v = n < kMix ? acc[n] : (n == kMix ? ss : ls);
+      for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
+      if (lane == 0) dst[n] = v;
+    }
+  }
+}
+
 __global__ __launch_bounds__(kThreads) void mhc_seam_finish_kernel(
     const float* __restrict__ part, int C, int T, int H, const float* __restrict__ hc_scale,
     const float* __restrict__ hc_base, float rms_eps, float pre_eps, float sk_eps, float post_mult, int sk_iters,
@@ -201,8 +292,13 @@ void mhc_seam(const MhcSeam& a, hipStream_t s) {
   const int chunk = ((a.H + a.C - 1) / a.C + 7) & ~7;
   const int C = (a.H + chunk - 1) / chunk;
   if (C > a.C) throw std::runtime_error("mhc_seam: chunk count overflow");
-  hipLaunchKernelGGL(mhc_seam_partial_kernel, dim3(a.T, C), dim3(kThreads), 0, s, a.res, a.sub, a.post_prev,
-                     a.comb_prev, a.res_out, a.fn, a.pre_mix, a.li_out, a.part, a.T, a.H, chunk, a.do_mix ? 1 : 0);
+  if (a.do_mix && a.T > 64 && chunk <= kChunkMT) {
+    hipLaunchKernelGGL(mhc_seam_partial_mt_kernel, dim3((a.T + kTPB - 1) / kTPB, C), dim3(kThreads), 0, s, a.res, a.sub,
+                       a.post_prev, a.comb_prev, a.res_out, a.fn, a.pre_mix, a.li_out, a.part, a.T, a.H, chunk);
+  } else {
+    hipLaunchKernelGGL(mhc_seam_partial_kernel, dim3(a.T, C), dim3(kThreads), 0, s, a.res, a.sub, a.post_prev,
+                       a.comb_prev, a.res_out, a.fn, a.pre_mix, a.li_out, a.part, a.T, a.H, chunk, a.do_mix ? 1 : 0);
+  }
   check("mhc_seam_partial");
   if (!a.do_mix) return;
   hipLaunchKernelGGL(mhc_seam_finish_kernel, dim3(a.T), dim3(kThreads), 0, s, a.part, C, a.T, a.H, a.hc_scale,
