@@ -119,6 +119,8 @@ def main():
     ap.add_argument("--prompt", default="The quick brown fox jumps over the lazy dog. In 1969, Apollo 11 landed on the Moon, "
                                         "and Neil Armstrong said: \"That's one small step for man\"")
     ap.add_argument("--threads", type=int, default=16)
+    ap.add_argument("--ids", default="", help="JSON list of token ids (overrides --prompt)")
+    ap.add_argument("--full-logits", action="store_true", help="dump logits for every position")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
@@ -126,13 +128,16 @@ def main():
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(a.tok_dir)
-    ids = torch.tensor([tok.encode(a.prompt)])
+    ids = torch.tensor([json.load(open(a.ids))]) if a.ids else torch.tensor([tok.encode(a.prompt)])
     M, args = build(a.ref_dir, a.layers, _engram_tables(a.engram))
     torch.set_default_dtype(torch.bfloat16)
     t0 = time.time()
     with torch.device("cpu"):
         model = M.Transformer(args, tok)
     missing = load(model, a.r0, a.r1)
+    if a.full_logits:
+        head_fwd = model.head.forward
+        model.head.forward = lambda x, full_logits=False: head_fwd(x, full_logits=True)
     print(f"built + loaded {a.layers} layers in {time.time() - t0:.0f}s; not in checkpoint: {missing}", flush=True)
 
     dump = {"ids": ids, "actq": os.environ.get("DS41_REF_ACTQ", "1")}

@@ -22,6 +22,8 @@ def register() -> None:
     import safetensors.torch as st
 
     st._TYPES.setdefault("F8_E8M0", torch.float8_e8m0fnu)
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Static
+
     cfg_cls = qc.DeepseekV4FP8Config
     if getattr(cfg_cls, "_strix_ds41", False):
         return
@@ -35,15 +37,24 @@ def register() -> None:
             from vllm_strix.ds41.moe import StrixDs41MoEMethod
 
             return StrixDs41MoEMethod(layer.moe_config)
-        return orig(self, layer, prefix)
+        method = orig(self, layer, prefix)
+        # MXFP8 dense layers -> strix FP8 GEMV/dequant (wo_a stays: vLLM's inverse-RoPE einsum reads it as BF16)
+        if (os.environ.get("VLLM_STRIX_DS41_W8", "1") == "1" and type(method).__name__ == "ModelOptLinearMethod"
+                and not prefix.endswith("wo_a") and getattr(method, "spec", None) is not None
+                and method.spec.weight == kMxfp8Static):
+            from vllm_strix.ds41.linear import StrixMxfp8LinearMethod
+
+            method.__class__ = StrixMxfp8LinearMethod
+        return method
 
     cfg_cls.get_quant_method = get_quant_method
     cfg_cls._strix_ds41 = True
     from vllm_strix.ds41 import patches
 
+    from vllm_strix.ds41.dump import patch_dump
     from vllm_strix.ds41.engram import patch_engram
 
-    for fn in (patches.patch_decode_inv_rope, patches.patch_indexer, patch_engram):
+    for fn in (patches.patch_decode_inv_rope, patches.patch_indexer, patch_engram, patch_dump):
         try:
             fn()
         except Exception as e:
