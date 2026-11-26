@@ -204,6 +204,222 @@ __global__ __launch_bounds__(kThreads) void moe_mx_down_kernel(
   }
 }
 
+__global__ __launch_bounds__(kThreads) void x_to_f16_kernel(
+    const std::uint16_t* __restrict__ x, std::int64_t x_stride, bool x_bf16, _Float16* __restrict__ xf16, int T,
+    int H) {
+  const int idx = static_cast<int>(blockIdx.x) * kThreads + threadIdx.x;
+  if (idx >= T * H) return;
+  const int t = idx / H, k = idx % H;
+  const std::uint16_t v = x[static_cast<std::int64_t>(t) * x_stride + k];
+  xf16[idx] = x_bf16 ? static_cast<_Float16>(bf16_to_f(v)) : __builtin_bit_cast(_Float16, v);
+}
+
+// Deduplicated gate_up + SwiGLU for small batches (2 <= T <= 8, e.g. DSpark verify).
+// Uses 0 dynamic LDS (full CU occupancy): x_f16 [T][H] (~60 KiB) stays hot in L1/L2 cache.
+// Each unique active expert's w13 is read once from DRAM and applied to all (token, slot) pairs
+// that selected it; duplicate pairs exit immediately. 100% deterministic and HIP-graph capturable.
+template <int LPR, int INF>
+__global__ __launch_bounds__(kThreads) void moe_mx_gate_up_dedup_kernel(
+    const _Float16* __restrict__ xf16, const std::int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_w, const std::int32_t* __restrict__ expert_map, int top_k, int pairs,
+    const std::uint8_t* __restrict__ w13, const std::uint8_t* __restrict__ s13, _Float16* __restrict__ inter, int I,
+    int H, float limit, bool model_bf16) {
+  __shared__ int s_occ[64];
+  __shared__ int s_cnt;
+  __shared__ int s_e;
+  const int pair = blockIdx.y;
+  if (threadIdx.x == 0) {
+    int e = topk_ids[pair];
+    if (expert_map) e = e < 0 ? -1 : expert_map[e];
+    s_e = e;
+    int cnt = 0;
+    if (e >= 0) {
+      bool dup = false;
+      for (int p = 0; p < pair; ++p) {
+        int ep = topk_ids[p];
+        if (expert_map) ep = ep < 0 ? -1 : expert_map[ep];
+        if (ep == e) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) {
+        for (int p = pair; p < pairs; ++p) {
+          int ep = topk_ids[p];
+          if (expert_map) ep = ep < 0 ? -1 : expert_map[ep];
+          if (ep == e && cnt < 64) s_occ[cnt++] = p;
+        }
+      }
+    }
+    s_cnt = cnt;
+  }
+  __syncthreads();
+  const int e = s_e;
+  const int cnt = s_cnt;
+  constexpr int rows_per_block = (kThreads / 32) * (32 / LPR);
+  const int lane = threadIdx.x % LPR;
+  const int i = blockIdx.x * rows_per_block + threadIdx.x / LPR;
+  if (e < 0) {
+    if (i < I && lane == 0) inter[static_cast<std::int64_t>(pair) * I + i] = static_cast<_Float16>(0.f);
+    return;
+  }
+  if (cnt == 0 || i >= I) return;  // duplicate or out-of-range row
+
+  const std::int64_t rb = H / 2, sb = H / 32;
+  const std::uint8_t* we = w13 + static_cast<std::int64_t>(e) * 2 * I * rb;
+  const std::uint8_t* se = s13 + static_cast<std::int64_t>(e) * 2 * I * sb;
+  const std::uint8_t* wg = we + static_cast<std::int64_t>(i) * rb;
+  const std::uint8_t* wu = we + static_cast<std::int64_t>(i + I) * rb;
+  const std::uint8_t* sg = se + static_cast<std::int64_t>(i) * sb;
+  const std::uint8_t* su = se + static_cast<std::int64_t>(i + I) * sb;
+  constexpr int kstep = LPR * kKPerLane;
+
+  for (int base = 0; base < cnt; base += 4) {
+    const int chunk = (cnt - base) < 4 ? (cnt - base) : 4;
+    const _Float16* xp[4];
+    for (int c = 0; c < chunk; ++c) xp[c] = xf16 + static_cast<std::int64_t>(s_occ[base + c] / top_k) * H;
+    float ag[4] = {0.f, 0.f, 0.f, 0.f};
+    float au[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int kb = lane * kKPerLane; kb < H; kb += kstep * INF) {
+      uint4 wvg[INF], wvu[INF];
+#pragma unroll
+      for (int u = 0; u < INF; ++u) {
+        const int k0 = kb + u * kstep;
+        if (k0 < H) {
+          wvg[u] = load_stream(wg + (k0 >> 1));
+          wvu[u] = load_stream(wu + (k0 >> 1));
+        }
+      }
+#pragma unroll
+      for (int u = 0; u < INF; ++u) {
+        const int k0 = kb + u * kstep;
+        if (k0 < H) {
+          const float scg = e8m0_scale(sg[k0 >> 5]);
+          const float scu = e8m0_scale(su[k0 >> 5]);
+          for (int c = 0; c < chunk; ++c) {
+            const std::uint32_t* x32 = reinterpret_cast<const std::uint32_t*>(xp[c] + k0);
+            ag[c] += dot32(wvg[u], x32) * scg;
+            au[c] += dot32(wvu[u], x32) * scu;
+          }
+        }
+      }
+    }
+    for (int c = 0; c < chunk; ++c) {
+      const float g0 = reduce_lanes<LPR>(ag[c]);
+      const float u0 = reduce_lanes<LPR>(au[c]);
+      if (lane == 0) {
+        const int p = s_occ[base + c];
+        float g = round_model(g0, model_bf16), u = round_model(u0, model_bf16);
+        if (limit > 0.f) {
+          u = fminf(fmaxf(u, -limit), limit);
+          g = fminf(g, limit);
+        }
+        const float a = g / (1.f + __expf(-g)) * u * (topk_w ? topk_w[p] : 1.f);
+        inter[static_cast<std::int64_t>(p) * I + i] = static_cast<_Float16>(round_model(a, model_bf16));
+      }
+    }
+  }
+}
+
+// Deduplicated down projection for small batches (2 <= T <= 8): 0 dynamic LDS, reads inter [pairs][I]
+// hot from L1/L2 cache and reads each unique expert's w2 once; combine_kernel sums ascending slots.
+template <int LPR, int INF>
+__global__ __launch_bounds__(kThreads) void moe_mx_down_dedup_kernel(
+    const _Float16* __restrict__ inter, const std::int32_t* __restrict__ topk_ids,
+    const std::int32_t* __restrict__ expert_map, int pairs, const std::uint8_t* __restrict__ w2,
+    const std::uint8_t* __restrict__ s2, float* __restrict__ down_part, int I, int H) {
+  __shared__ int s_occ[64];
+  __shared__ int s_cnt;
+  __shared__ int s_e;
+  const int pair = blockIdx.y;
+  if (threadIdx.x == 0) {
+    int e = topk_ids[pair];
+    if (expert_map) e = e < 0 ? -1 : expert_map[e];
+    s_e = e;
+    int cnt = 0;
+    if (e >= 0) {
+      bool dup = false;
+      for (int p = 0; p < pair; ++p) {
+        int ep = topk_ids[p];
+        if (expert_map) ep = ep < 0 ? -1 : expert_map[ep];
+        if (ep == e) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) {
+        for (int p = pair; p < pairs; ++p) {
+          int ep = topk_ids[p];
+          if (expert_map) ep = ep < 0 ? -1 : expert_map[ep];
+          if (ep == e && cnt < 64) s_occ[cnt++] = p;
+        }
+      }
+    }
+    s_cnt = cnt;
+  }
+  __syncthreads();
+  const int e = s_e;
+  const int cnt = s_cnt;
+  constexpr int rows_per_block = (kThreads / 32) * (32 / LPR);
+  const int lane = threadIdx.x % LPR;
+  const int h = blockIdx.x * rows_per_block + threadIdx.x / LPR;
+  if (e < 0) {
+    if (h < H && lane == 0) down_part[static_cast<std::int64_t>(pair) * H + h] = 0.f;
+    return;
+  }
+  if (cnt == 0 || h >= H) return;
+
+  const std::int64_t rb = I / 2, sb = I / 32;
+  const std::uint8_t* wr = w2 + (static_cast<std::int64_t>(e) * H + h) * rb;
+  const std::uint8_t* sr = s2 + (static_cast<std::int64_t>(e) * H + h) * sb;
+  constexpr int kstep = LPR * kKPerLane;
+
+  for (int base = 0; base < cnt; base += 4) {
+    const int chunk = (cnt - base) < 4 ? (cnt - base) : 4;
+    const _Float16* ip[4];
+    for (int c = 0; c < chunk; ++c) ip[c] = inter + static_cast<std::int64_t>(s_occ[base + c]) * I;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int kb = lane * kKPerLane; kb < I; kb += kstep * INF) {
+      uint4 wv[INF];
+#pragma unroll
+      for (int u = 0; u < INF; ++u) {
+        const int k0 = kb + u * kstep;
+        if (k0 < I) wv[u] = load_stream(wr + (k0 >> 1));
+      }
+#pragma unroll
+      for (int u = 0; u < INF; ++u) {
+        const int k0 = kb + u * kstep;
+        if (k0 < I) {
+          const float sc = e8m0_scale(sr[k0 >> 5]);
+          for (int c = 0; c < chunk; ++c) {
+            const std::uint32_t* x32 = reinterpret_cast<const std::uint32_t*>(ip[c] + k0);
+            acc[c] += dot32(wv[u], x32) * sc;
+          }
+        }
+      }
+    }
+    for (int c = 0; c < chunk; ++c) {
+      const float v = reduce_lanes<LPR>(acc[c]);
+      if (lane == 0) down_part[static_cast<std::int64_t>(s_occ[base + c]) * H + h] = v;
+    }
+  }
+}
+
+__global__ __launch_bounds__(kThreads) void moe_mx_combine_kernel(
+    const float* __restrict__ down_part, int top_k, void* __restrict__ out, std::int64_t out_stride, int out_fmt,
+    int H) {
+  const int h = static_cast<int>(blockIdx.x) * kThreads + threadIdx.x;
+  const int t = static_cast<int>(blockIdx.y);
+  if (h >= H) return;
+  float v = 0.f;
+  const float* base = down_part + static_cast<std::int64_t>(t) * top_k * H + h;
+  for (int s = 0; s < top_k; ++s) v += base[static_cast<std::int64_t>(s) * H];
+  const std::int64_t o = static_cast<std::int64_t>(t) * out_stride + h;
+  if (out_fmt == 2) static_cast<float*>(out)[o] = v;
+  else if (out_fmt == 1) static_cast<std::uint16_t*>(out)[o] = f_to_bf16(v);
+  else static_cast<_Float16*>(out)[o] = static_cast<_Float16>(v);
+}
+
 // Dequantise rows [0, N) of an MXFP4 matrix to 16-bit floats (prefill fallback / tests).
 __global__ __launch_bounds__(kThreads) void mx_dequant_kernel(const std::uint8_t* __restrict__ w,
                                                               const std::uint8_t* __restrict__ s, std::int64_t N, int K,
@@ -268,6 +484,22 @@ void launch_dn(const MoeMx& a, int waves, hipStream_t s) {
                      a.out_stride, a.out_fmt, a.I, a.H);
 }
 
+template <int LPR, int INF>
+void launch_gu_dedup(const MoeMx& a, int pairs, hipStream_t s) {
+  constexpr int rpb = (kThreads / 32) * (32 / LPR);
+  hipLaunchKernelGGL((moe_mx_gate_up_dedup_kernel<LPR, INF>), dim3((a.I + rpb - 1) / rpb, pairs), dim3(kThreads), 0, s,
+                     reinterpret_cast<const _Float16*>(a.down_part), a.topk_ids, a.topk_w, a.expert_map, a.top_k, pairs,
+                     a.w13, a.s13, reinterpret_cast<_Float16*>(a.inter), a.I, a.H, a.limit, a.model_bf16);
+}
+
+template <int LPR, int INF>
+void launch_dn_dedup(const MoeMx& a, int pairs, hipStream_t s) {
+  constexpr int rpb = (kThreads / 32) * (32 / LPR);
+  hipLaunchKernelGGL((moe_mx_down_dedup_kernel<LPR, INF>), dim3((a.H + rpb - 1) / rpb, pairs), dim3(kThreads), 0, s,
+                     reinterpret_cast<const _Float16*>(a.inter), a.topk_ids, a.expert_map, pairs, a.w2, a.s2,
+                     a.down_part, a.I, a.H);
+}
+
 #define MX_DISPATCH(fn, lpr, inf, ...)                                              \
   do {                                                                              \
     if (lpr == 4 && inf == 2) fn<4, 2>(__VA_ARGS__);                                \
@@ -289,6 +521,19 @@ void moe_mxfp4(const MoeMx& a, hipStream_t s) {
   const int pairs = a.T * a.top_k;
   if (pairs == 0) return;
   const MxConfig& c = g_cfg;
+  if (a.T >= 2 && a.T <= 8 && pairs <= 64 && a.down_part != nullptr) {
+    hipLaunchKernelGGL(x_to_f16_kernel, dim3((a.T * a.H + kThreads - 1) / kThreads), dim3(kThreads), 0, s, a.x,
+                       a.x_stride, a.x_bf16, reinterpret_cast<_Float16*>(a.down_part), a.T, a.H);
+    check("x_to_f16");
+    MX_DISPATCH(launch_gu_dedup, c.gu_lpr, c.gu_inf, a, pairs, s);
+    check("moe_mx_gate_up_dedup");
+    MX_DISPATCH(launch_dn_dedup, c.dn_lpr, c.dn_inf, a, pairs, s);
+    check("moe_mx_down_dedup");
+    hipLaunchKernelGGL(moe_mx_combine_kernel, dim3((a.H + kThreads - 1) / kThreads, a.T), dim3(kThreads), 0, s,
+                       a.down_part, a.top_k, a.out, a.out_stride, a.out_fmt, a.H);
+    check("moe_mx_combine");
+    return;
+  }
   MX_DISPATCH(launch_gu, c.gu_lpr, c.gu_inf, a, pairs, s);
   check("moe_mx_gate_up");
   int waves = c.dn_waves > 0 ? c.dn_waves : a.top_k;

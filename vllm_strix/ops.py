@@ -411,6 +411,7 @@ direct_register_custom_op("moe_w3", _moe_w3, fake_impl=_moe_w3_fake, target_lib=
 # MXFP4 routed experts (DeepSeek-V4.1): E2M1 weights [E][N][K/2] + E8M0 scales [E][N][K/32].
 MX_MAX_T = int(os.environ.get("VLLM_STRIX_MX_MAX_T", "64"))
 MX_WMMA = os.environ.get("VLLM_STRIX_MX_WMMA", "1") == "1"
+MX_DEDUP = os.environ.get("VLLM_STRIX_MX_DEDUP", "1") == "1"
 
 
 def _mx_dequant(w: torch.Tensor, s: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
@@ -446,9 +447,11 @@ def _moe_mxfp4(
         if T == 0:
             return out
         inter = torch.empty((T * top_k, I), dtype=torch.float16, device=x.device)
+        dp = (torch.empty((T * top_k, H), dtype=torch.float32, device=x.device)
+              if (MX_DEDUP and 2 <= T <= 8 and T * top_k <= 64) else None)
         _C.moe_mxfp4(x.data_ptr(), x.stride(0), bf, ids.data_ptr(), tw.data_ptr(), _ptr(emap), T, top_k,
                      w13.data_ptr(), s13.data_ptr(), w2.data_ptr(), s2.data_ptr(), inter.data_ptr(), out.data_ptr(),
-                     out.stride(0), 1 if bf else 0, I, H, limit, bf, _stream())
+                     out.stride(0), 1 if bf else 0, I, H, limit, bf, _stream(), _ptr(dp))
         return out
     if MX_WMMA:  # prefill: grouped WMMA GEMM, E2M1 widened in registers, E8M0 per 32 folded into f32
         return torch.ops.strix.moe_wmma(x, tw, ids, w13, s13, None, w2, s2, None, emap,

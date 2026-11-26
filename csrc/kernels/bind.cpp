@@ -300,7 +300,7 @@ void bind(py::module_& m) {
       [](std::uintptr_t x, std::int64_t x_stride, bool x_bf16, std::uintptr_t topk_ids, std::uintptr_t topk_w,
          std::uintptr_t expert_map, int T, int top_k, std::uintptr_t w13, std::uintptr_t s13, std::uintptr_t w2,
          std::uintptr_t s2, std::uintptr_t inter, std::uintptr_t out, std::int64_t out_stride, int out_fmt, int I, int H,
-         float limit, bool model_bf16, std::uintptr_t stream) {
+         float limit, bool model_bf16, std::uintptr_t stream, std::uintptr_t down_part) {
         MoeMx a;
         a.x = P<const std::uint16_t>(x);
         a.x_stride = x_stride;
@@ -315,6 +315,7 @@ void bind(py::module_& m) {
         a.w2 = P<const std::uint8_t>(w2);
         a.s2 = P<const std::uint8_t>(s2);
         a.inter = reinterpret_cast<void*>(inter);
+        a.down_part = P<float>(down_part);
         a.out = reinterpret_cast<void*>(out);
         a.out_stride = out_stride;
         a.out_fmt = out_fmt;
@@ -324,7 +325,13 @@ void bind(py::module_& m) {
         a.model_bf16 = model_bf16;
         moe_mxfp4(a, S(stream));
       },
-      "MXFP4 (E2M1 + E8M0/32) fused MoE decode: gate_up + clamped SwiGLU + routing weight, down + combine.");
+      "MXFP4 (E2M1 + E8M0/32) fused MoE decode: gate_up + clamped SwiGLU + routing weight, down + combine.",
+      pybind11::arg("x"), pybind11::arg("x_stride"), pybind11::arg("x_bf16"), pybind11::arg("topk_ids"),
+      pybind11::arg("topk_w"), pybind11::arg("expert_map"), pybind11::arg("T"), pybind11::arg("top_k"),
+      pybind11::arg("w13"), pybind11::arg("s13"), pybind11::arg("w2"), pybind11::arg("s2"), pybind11::arg("inter"),
+      pybind11::arg("out"), pybind11::arg("out_stride"), pybind11::arg("out_fmt"), pybind11::arg("I"),
+      pybind11::arg("H"), pybind11::arg("limit"), pybind11::arg("model_bf16"), pybind11::arg("stream"),
+      pybind11::arg("down_part") = 0);
   m.def("gemv_skinny", [](std::uintptr_t x, std::int64_t x_stride, bool x_bf16, std::uintptr_t w, bool w_bf16, int M,
                           int N, int K, int splits, std::uintptr_t partial, std::uintptr_t out, std::int64_t out_stride,
                           bool out_bf16, std::uintptr_t stream) {

@@ -177,9 +177,14 @@ class StrixCommunicator(CudaCommunicator):
         self._usb4 = _acquire(cpu_group, self.rank_in_group, self._key)
 
     # -- helpers ----------------------------------------------------------------------------
-    @staticmethod
-    def _stream() -> int:
-        return torch.cuda.current_stream().cuda_stream
+    def _stream(self) -> int:
+        cur = torch.cuda.current_stream()
+        prev = getattr(self, "_last_stream", None)
+        if not torch.cuda.is_current_stream_capturing():
+            if prev is not None and prev.cuda_stream != cur.cuda_stream:
+                cur.wait_stream(prev)
+            self._last_stream = cur
+        return cur.cuda_stream
 
     def _swap(self, dst: torch.Tensor, src: torch.Tensor) -> None:
         self._usb4.swap(dst.data_ptr(), src.data_ptr(), src.numel() * src.element_size(), self._stream())

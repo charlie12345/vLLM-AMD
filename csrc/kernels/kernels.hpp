@@ -67,6 +67,7 @@ struct MoeMx {  // MXFP4 routed experts (DeepSeek-V4.1), see mxfp4.hip
   const std::uint8_t* w2 = nullptr;   // [E][H][I/2]
   const std::uint8_t* s2 = nullptr;   // [E][H][I/32]
   void* inter = nullptr;              // workspace f16 [T*top_k][I]
+  float* down_part = nullptr;         // optional workspace f32 [T*top_k][H] for T>=2 expert dedup
   void* out = nullptr;                // [T][H]: out_fmt 0 f16, 1 bf16, 2 f32
   std::int64_t out_stride = 0;
   int out_fmt = 1;

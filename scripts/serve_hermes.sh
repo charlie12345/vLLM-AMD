@@ -3,13 +3,15 @@
 # OpenAI API on 127.0.0.1:8080 (the port hermes-model-tunnel forwards to amd-halo:18090), 262K context,
 # prefix caching, Qwen3 tool calls, EAGLE3 k=1. Production Inkling must be down (held by the
 # inkling-pair-abl 99-hold drop-in while this runs).
-#   serve_hermes.sh up [w4|dwq]    (default w4)
+#   serve_hermes.sh up [w4|dwq|ds41]    (default w4)
 #   serve_hermes.sh down
 set -uo pipefail
 cd /home/caf/vllm-strix
 AWQ=/home/caf/models/Qwen3-235B-A22B-Instruct-2507-AWQ
 DWQ=/home/caf/models/Qwen3-235B-A22B-Instruct-2507-3bit-DWQ
 EAGLE=/home/caf/models/Qwen3-235B-A22B-Instruct-2507-eagle3
+DS41=/home/caf/models/DeepSeek-V4.1-Flash-1017-strix
+DS41_DSPARK=/home/caf/models/DeepSeek-V4.1-Flash-1017-dspark
 NAME=qwen3-235b-a22b-strix
 LOGDIR=/home/caf/vllm-strix/bench/serve
 mkdir -p "$LOGDIR"
@@ -21,23 +23,36 @@ case "${1:-}" in
   up)
     variant=${2:-w4}
     systemctl --user is-active -q inkling-pair-abl && { log "inkling-pair-abl is running; stop it first"; exit 1; }
-    mount_ro "$AWQ" || { log "sshfs mount failed"; exit 1; }
-    export PORT=8080 TAG=serve LOGDIR VLLM_STRIX_LOAD_CLONE=1 VLLM_STRIX_MOE_SPLIT=1
-    if [ "$variant" = dwq ]; then
-      mount_ro "$DWQ" || { log "sshfs mount (dwq) failed"; exit 1; }
-      export VLLM_STRIX_W3_MLX=$DWQ
-    fi
-    ARGS="--served-model-name $NAME --max-model-len 262144 --max-num-seqs 4 --kv-cache-memory-bytes 34359738368 \
+    export PORT=8080 TAG=serve LOGDIR VLLM_STRIX_LOAD_CLONE=1
+    if [ "$variant" = ds41 ]; then
+      NAME=deepseek-v4.1-flash-strix
+      SPEC_K=${DS41_SPEC_K:-3}
+      MODEL=$DS41
+      ARGS="--served-model-name $NAME --max-model-len 65536 --max-num-seqs 2 --max-num-batched-tokens 8192 \
+--kv-cache-memory-bytes 4294967296 --limit-mm-per-prompt '{\"image\":0}' --safetensors-load-strategy eager \
+--enable-auto-tool-choice --tool-call-parser deepseek_v41 --distributed-timeout-seconds 7200 \
+--speculative-config '{\"method\":\"dspark\",\"model\":\"$DS41_DSPARK\",\"num_speculative_tokens\":$SPEC_K}'"
+    else
+      mount_ro "$AWQ" || { log "sshfs mount failed"; exit 1; }
+      export VLLM_STRIX_MOE_SPLIT=1
+      MODEL=$AWQ
+      if [ "$variant" = dwq ]; then
+        mount_ro "$DWQ" || { log "sshfs mount (dwq) failed"; exit 1; }
+        export VLLM_STRIX_W3_MLX=$DWQ
+      fi
+      ARGS="--served-model-name $NAME --max-model-len 262144 --max-num-seqs 4 --kv-cache-memory-bytes 34359738368 \
 --safetensors-load-strategy eager --enable-auto-tool-choice --tool-call-parser hermes --distributed-timeout-seconds 7200 \
 --speculative-config '{\"model\":\"$EAGLE\",\"num_speculative_tokens\":1}'"
+    fi
     log "starting $variant ($NAME) on :8080"
-    scripts/strix_pair.sh up $AWQ $ARGS
+    scripts/strix_pair.sh up $MODEL $ARGS
     # memory watchdog while loading (a load once grew GPU memory until the OOM killer hit Firefox)
+    min_mem=30; [ "$variant" = ds41 ] && min_mem=12
     for i in $(seq 3600); do
       curl -sf localhost:8080/health >/dev/null && { log "up after ${i}s"; exit 0; }
       systemctl --user is-active -q vllm-strix-r0 || { log "rank 0 exited; see $LOGDIR/serve-r0.log"; exit 1; }
       ma=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
-      if [ "$ma" -lt 30 ]; then log "WATCHDOG: MemAvailable ${ma}G, killing rank 0"; systemctl --user kill -s SIGKILL vllm-strix-r0; exit 1; fi
+      if [ "$ma" -lt "$min_mem" ]; then log "WATCHDOG: MemAvailable ${ma}G (<${min_mem}G), stopping pair"; TAG=serve LOGDIR=$LOGDIR scripts/strix_pair.sh down; exit 1; fi
       sleep 1
     done
     log "not up after an hour"; exit 1
