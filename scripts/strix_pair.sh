@@ -30,7 +30,8 @@ envs() {  # $1 = this node's IP
 ${GPU_PINNED_MIN_XFER_SIZE:+--setenv=GPU_PINNED_MIN_XFER_SIZE=$GPU_PINNED_MIN_XFER_SIZE} \
 ${VLLM_STRIX_STACK_DUMP:+--setenv=VLLM_STRIX_STACK_DUMP=$VLLM_STRIX_STACK_DUMP} \
 ${VLLM_STRIX_LOAD_CLONE:+--setenv=VLLM_STRIX_LOAD_CLONE=$VLLM_STRIX_LOAD_CLONE} \
-${VLLM_STRIX_W3_MLX:+--setenv=VLLM_STRIX_W3_MLX=$VLLM_STRIX_W3_MLX}"
+${VLLM_STRIX_W3_MLX:+--setenv=VLLM_STRIX_W3_MLX=$VLLM_STRIX_W3_MLX} \
+${VLLM_STRIX_MOE_SPLIT:+--setenv=VLLM_STRIX_MOE_SPLIT=$VLLM_STRIX_MOE_SPLIT}"
 }
 
 case "${1:-}" in
@@ -41,6 +42,10 @@ case "${1:-}" in
 --tensor-parallel-size 2 $*"
     # segmented-attention launch autotune (persistent per shape; prefill 7K +1.7%), unless the
     # caller passes its own --kernel-config or STRIX_SEG_AUTOTUNE=0
+    # long real-checkpoint loads: the desktop rank can take >30 min (sshfs); vLLM's gloo CPU groups
+    # default to torch's 30-min timeout (a halo rank timed out in the mq barrier on 2026-11-25)
+    case "$*" in *--cpu-distributed-timeout-seconds*) ;; *) common="$common --cpu-distributed-timeout-seconds 7200" ;; esac
+    case " $*" in *" --distributed-timeout-seconds"*) ;; *) common="$common --distributed-timeout-seconds 7200" ;; esac
     case "$*" in *--kernel-config*) ;; *)
       [ "${STRIX_SEG_AUTOTUNE:-1}" = 1 ] && common="$common --kernel-config '{\"enable_rocm_segmented_attn_autotune\":true}'" ;;
     esac

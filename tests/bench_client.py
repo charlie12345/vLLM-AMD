@@ -62,7 +62,11 @@ def main():
     ttft, dec, n = run(ids(7000), 128)
     print(json.dumps({"test": "decode_after_7k", "tokens": n, "decode_tok_s": round(dec, 2)}), flush=True)
     for q in ("Write a detailed explanation of how a hash map works, with a Python example.",
-              "Tell a long story about a lighthouse keeper who finds a message in a bottle."):
+              "Tell a long story about a lighthouse keeper who finds a message in a bottle.",
+              "Explain step by step how to solve the quadratic equation 3x^2 - 5x - 2 = 0.",
+              "Write a bash script that backs up a directory into a dated tar.gz and keeps the last 7 backups.",
+              "Summarise the causes and consequences of the French Revolution in about 200 words.",
+              "Write a JSON schema for a user profile with name, email, age, and a list of addresses."):
         ttft, dec, n = run(None, 256, chat=q)
         print(json.dumps({"test": "decode_chat", "tokens": n, "decode_tok_s": round(dec, 2)}), flush=True)
 

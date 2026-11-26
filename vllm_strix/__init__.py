@@ -11,6 +11,7 @@ __version__ = "0.1.0"
 def register_general() -> None:
     import os
 
+    _patch_distributed_timeout()
     sd = int(os.environ.get("VLLM_STRIX_STACK_DUMP", "0"))
     if sd > 0:  # diagnosis: dump every thread's stack every sd seconds to stderr
         import faulthandler
@@ -43,6 +44,33 @@ def register_general() -> None:
     attn.register()
 
 
+def _patch_distributed_timeout() -> None:
+    """Let implicit group timeouts inherit vLLM's configured startup timeout.
+
+    vLLM creates CPU groups with timeout=None even when --distributed-timeout-seconds
+    is set. Their message-queue barrier can expire while another rank loads over sshfs.
+    Explicit per-group timeouts and PyTorch's unconfigured default are preserved.
+    """
+    from functools import wraps
+
+    import torch.distributed as dist
+
+    if getattr(dist.new_group, "_strix_timeout", False):
+        return
+    orig = dist.new_group
+
+    @wraps(orig)
+    def new_group(ranks=None, timeout=None, *args, **kwargs):
+        if timeout is None:
+            from vllm.distributed.utils import get_distributed_timeout_or_none
+
+            timeout = get_distributed_timeout_or_none()
+        return orig(ranks, timeout, *args, **kwargs)
+
+    new_group._strix_timeout = True
+    dist.new_group = new_group
+
+
 def _patch_weight_clone() -> None:
     """Give every CPU weight tensor its own allocation before vLLM copies it to the GPU.
 
@@ -50,11 +78,26 @@ def _patch_weight_clone() -> None:
     .to(device) copies from those views grew GPU-visible (GTT) memory by ~35 GiB per shard on
     gfx1151 / ROCm 10.2 (2026-11-25, OOM while loading Qwen3-235B over sshfs). Small private
     copies keep each transfer's source small and short-lived."""
+    import os
+
     import vllm.model_executor.model_loader.default_loader as dl
 
     if getattr(dl, "_strix_clone", False):
         return
     orig = dl.safetensors_weights_iterator
+    # Distilled 3-bit experts come from the MLX checkpoint (VLLM_STRIX_W3_MLX): the main checkpoint's
+    # routed experts (~95% of its bytes) would only be loaded to be discarded, so skip them and tell
+    # vLLM's load tracking that the expert parameters are accounted for.
+    skip_experts = bool(os.environ.get("VLLM_STRIX_W3_MLX"))
+    if skip_experts:
+        orig_track = dl.DefaultModelLoader.track_weights_loading
+
+        def track_weights_loading(self, model, loaded_weights, quantized=False):
+            if loaded_weights is not None:
+                loaded_weights = set(loaded_weights) | {n for n, _ in model.named_parameters() if ".mlp.experts." in n}
+            return orig_track(self, model, loaded_weights, quantized)
+
+        dl.DefaultModelLoader.track_weights_loading = track_weights_loading
 
     def safetensors_weights_iterator(*args, **kwargs):
         import torch
@@ -62,6 +105,8 @@ def _patch_weight_clone() -> None:
 
         log = init_logger("vllm.strix.load")
         for i, (name, t) in enumerate(orig(*args, **kwargs)):
+            if skip_experts and ".mlp.experts." in name:
+                continue
             yield name, (t.clone() if t.device.type == "cpu" else t)
             if i % 256 == 255:
                 a, r = torch.cuda.memory_allocated() / 2**30, torch.cuda.memory_reserved() / 2**30
