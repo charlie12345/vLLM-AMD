@@ -31,12 +31,18 @@ def patch_wo_a() -> None:
 
     def _o_proj(self, attn_out, positions):
         wo_a = self.wo_a
-        if not hasattr(wo_a, "strix_s") or not isinstance(attn_out, torch.Tensor):
+        if not isinstance(attn_out, torch.Tensor) or (getattr(wo_a, "strix_s", None) is None
+                                                      and getattr(wo_a, "strix_w4", None) is None):
             return orig(self, attn_out, positions)
         G, R = self.n_local_groups, self.o_lora_rank
         o = attn_out[:, : self.n_local_heads, :]
         T = o.shape[0]
         og = o.reshape(T, G, -1)
+        if getattr(wo_a, "strix_w4", None) is not None:  # VLLM_STRIX_DS41_DENSE4: INT4 g128 rows per group
+            w4, s4, z4 = wo_a.strix_w4, wo_a.strix_s4, wo_a.strix_z4
+            z = torch.stack([torch.ops.strix.w4_linear(og[:, g], w4[g * R:(g + 1) * R], s4[g * R:(g + 1) * R],
+                                                       z4[g * R:(g + 1) * R], 2, 128, None) for g in range(G)], dim=1)
+            return self._wo_b_after_wo_a(z.flatten(1))
         bn = wo_a.strix_bn
         w, s = wo_a.weight, wo_a.strix_s
         z = torch.stack([torch.ops.strix.w8_linear(og[:, g], w[g * R:(g + 1) * R], 0, s[g * R // bn:(g + 1) * R // bn],

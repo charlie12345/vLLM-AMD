@@ -31,6 +31,21 @@ class StrixMxfp8LinearMethod(ModelOptLinearMethod):
                                     s.to(torch.int32) - 127).contiguous()
         layer.strix_bn = bn
         layer.weight_scale = None  # the expanded uint8 copy is no longer needed
+        from vllm_strix.ds41 import dense4
+
+        if dense4.wanted(getattr(layer, "prefix", ""), K):
+            w4, z4, s4 = dense4.requantize(w, layer.strix_s, bn)
+            layer.strix_w4, layer.strix_z4, layer.strix_s4 = w4, z4, s4
+            layer.weight = None  # drop the FP8 bytes; apply() and the wo_a patch use the INT4 copy
+            layer.strix_s = None
+            from vllm.logger import init_logger
+
+            init_logger("vllm.strix.ds41").info("strix ds41 dense4: %s %s -> INT4 g128", getattr(layer, "prefix", "?"),
+                                                tuple(w.shape))
 
     def apply(self, layer, x, bias=None):
+        if getattr(layer, "strix_w4", None) is not None:
+            if bias is not None and bias.dtype != x.dtype:
+                bias = bias.to(x.dtype)
+            return torch.ops.strix.w4_linear(x, layer.strix_w4, layer.strix_s4, layer.strix_z4, 2, 128, bias)
         return torch.ops.strix.w8_linear(x, layer.weight, 0, layer.strix_s, 2, layer.strix_bn, 32, bias)
