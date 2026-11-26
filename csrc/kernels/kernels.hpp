@@ -81,6 +81,27 @@ struct MxConfig {  // MXFP4 MoE decode launch shape
   int dn_waves = 8;             // waves per down block (0 = one per slot)
 };
 
+struct MhcSeam {  // fused DeepSeek-V4.1 mHC seam (hc_mult 4), see mhc.hip
+  const std::uint16_t* res = nullptr;      // [T][4][H] bf16 residual streams
+  const std::uint16_t* sub = nullptr;      // [T][H] previous sublayer output (null: no post step)
+  const float* post_prev = nullptr;        // [T][4]
+  const float* comb_prev = nullptr;        // [T][4][4]
+  std::uint16_t* res_out = nullptr;        // [T][4][H] post-mixed residual (when sub != null)
+  const float* fn = nullptr;               // [24][4H] hc_fn
+  const float* pre_mix = nullptr;          // [T][4] carried pre-mix (null: layer input = stream 0)
+  std::uint16_t* li_out = nullptr;         // [T][H] layer input (normalised in place when norm_w)
+  float* part = nullptr;                   // [C][T][26] workspace
+  const float* hc_scale = nullptr;         // [3]
+  const float* hc_base = nullptr;          // [24]
+  float* post_out = nullptr;               // [T][4]
+  float* comb_out = nullptr;               // [T][4][4]
+  float* pre_out = nullptr;                // [T][4]
+  const std::uint16_t* norm_w = nullptr;   // [H] bf16 RMSNorm weight or null
+  float rms_eps = 0.f, pre_eps = 0.f, sk_eps = 0.f, post_mult = 2.f, norm_eps = 1e-6f;
+  int sk_iters = 20, T = 0, H = 0, C = 40;
+  bool do_mix = true;                      // false: post step only (standalone mhc_post)
+};
+
 struct W8Gemv {
   const std::uint16_t* x = nullptr;  // [M][K]
   std::int64_t x_stride = 0;
@@ -149,6 +170,9 @@ void w8_dequant(const std::uint8_t* w, int fmt, const float* scale, int smode, i
                 int N, int K, bool bf16, hipStream_t s);
 void moe_w4(const MoeW4& a, hipStream_t s);
 void moe_mxfp4(const MoeMx& a, hipStream_t s);
+void mhc_seam(const MhcSeam& a, hipStream_t s);
+void gemv_skinny(const void* x, std::int64_t x_stride, bool x_bf16, const void* w, bool w_bf16, int M, int N, int K,
+                 int splits, float* partial, void* out, std::int64_t out_stride, bool out_bf16, hipStream_t s);
 void mx_set_config(const MxConfig& c);
 void mx_dequant(const std::uint8_t* w, const std::uint8_t* sc, std::int64_t N, int K, std::uint16_t* out, bool bf16,
                 hipStream_t s);

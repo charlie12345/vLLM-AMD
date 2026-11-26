@@ -278,6 +278,7 @@ bool TbStreamSet::exchange(const void* tx, void* rx, std::size_t bytes, std::uin
   ++stats_.messages;
   stats_.bytes_out += bytes;
   stats_.bytes_in += bytes;
+  for (auto [stream, len] : layout) stats_.stream_bytes[stream & 7] += 2 * len;
   return true;
 }
 
@@ -302,6 +303,7 @@ bool TbStreamSet::send(const void* tx, std::size_t bytes, std::uint64_t seq, int
   if (!run(parts, timeout_ms)) return false;
   ++stats_.messages;
   stats_.bytes_out += bytes;
+  for (auto [stream, len] : layout) stats_.stream_bytes[stream & 7] += len;
   return true;
 }
 
@@ -333,6 +335,7 @@ bool TbStreamSet::recv(void* rx, std::size_t bytes, std::uint64_t seq, int timeo
   }
   ++stats_.messages;
   stats_.bytes_in += bytes;
+  for (auto [stream, len] : layout) stats_.stream_bytes[stream & 7] += len;
   return true;
 }
 

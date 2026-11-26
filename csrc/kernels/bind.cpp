@@ -325,6 +325,46 @@ void bind(py::module_& m) {
         moe_mxfp4(a, S(stream));
       },
       "MXFP4 (E2M1 + E8M0/32) fused MoE decode: gate_up + clamped SwiGLU + routing weight, down + combine.");
+  m.def("gemv_skinny", [](std::uintptr_t x, std::int64_t x_stride, bool x_bf16, std::uintptr_t w, bool w_bf16, int M,
+                          int N, int K, int splits, std::uintptr_t partial, std::uintptr_t out, std::int64_t out_stride,
+                          bool out_bf16, std::uintptr_t stream) {
+    gemv_skinny(reinterpret_cast<const void*>(x), x_stride, x_bf16, reinterpret_cast<const void*>(w), w_bf16, M, N, K,
+                splits, P<float>(partial), reinterpret_cast<void*>(out), out_stride, out_bf16, S(stream));
+  });
+  m.def("mhc_seam", [](std::uintptr_t res, std::uintptr_t sub, std::uintptr_t post_prev, std::uintptr_t comb_prev,
+                       std::uintptr_t res_out, std::uintptr_t fn, std::uintptr_t pre_mix, std::uintptr_t li_out,
+                       std::uintptr_t part, std::uintptr_t hc_scale, std::uintptr_t hc_base, std::uintptr_t post_out,
+                       std::uintptr_t comb_out, std::uintptr_t pre_out, std::uintptr_t norm_w, float rms_eps,
+                       float pre_eps, float sk_eps, float post_mult, float norm_eps, int sk_iters, int T, int H, int C,
+                       bool do_mix, std::uintptr_t stream) {
+    MhcSeam a;
+    a.res = P<const std::uint16_t>(res);
+    a.sub = P<const std::uint16_t>(sub);
+    a.post_prev = P<const float>(post_prev);
+    a.comb_prev = P<const float>(comb_prev);
+    a.res_out = P<std::uint16_t>(res_out);
+    a.fn = P<const float>(fn);
+    a.pre_mix = P<const float>(pre_mix);
+    a.li_out = P<std::uint16_t>(li_out);
+    a.part = P<float>(part);
+    a.hc_scale = P<const float>(hc_scale);
+    a.hc_base = P<const float>(hc_base);
+    a.post_out = P<float>(post_out);
+    a.comb_out = P<float>(comb_out);
+    a.pre_out = P<float>(pre_out);
+    a.norm_w = P<const std::uint16_t>(norm_w);
+    a.rms_eps = rms_eps;
+    a.pre_eps = pre_eps;
+    a.sk_eps = sk_eps;
+    a.post_mult = post_mult;
+    a.norm_eps = norm_eps;
+    a.sk_iters = sk_iters;
+    a.T = T;
+    a.H = H;
+    a.C = C;
+    a.do_mix = do_mix;
+    mhc_seam(a, S(stream));
+  });
   m.def("mx_set_config", [](int gu_lpr, int gu_inf, int dn_lpr, int dn_inf, int dn_waves) {
     MxConfig c;
     c.gu_lpr = gu_lpr;

@@ -32,7 +32,9 @@ def summarise(path, tokens):
     for e in ev:
         name = e["name"]
         key = name
-        for pat, k in (("finish_sum", "usb4 finish (wait+sum)"), ("post_kernel", "usb4 post"), ("w4_gemv_rr", "strix w4 gemv rr"),
+        for pat, k in (("moe_mx_gate_up", "strix mx gate_up"), ("moe_mx_down", "strix mx down"),
+                       ("mx_dequant", "strix mx dequant"), ("w8_gemv", "strix w8 gemv"), ("w8_dequant", "strix w8 dequant"),
+                       ("finish_sum", "usb4 finish (wait+sum)"), ("post_kernel", "usb4 post"), ("w4_gemv_rr", "strix w4 gemv rr"),
                        ("w4_gemv", "strix w4 gemv"), ("moe_w4_gate_up", "strix moe gate_up"), ("moe_w4_down", "strix moe down"),
                        ("wvSplitK", "wvSplitK (lm_head/unquant)"), ("attention", "attention"), ("paged", "attention"),
                        ("rms", "rmsnorm"), ("rotary", "rope"), ("topk", "router topk"), ("w4_dequant", "strix w4 dequant"),

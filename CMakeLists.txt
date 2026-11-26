@@ -30,6 +30,8 @@ pybind11_add_module(_C MODULE
   csrc/kernels/w8.hip
   csrc/kernels/moe_wmma.hip
   csrc/kernels/mxfp4.hip
+  csrc/kernels/gemv_skinny.hip
+  csrc/kernels/mhc.hip
   csrc/kernels/attn_prefill.hip
 )
 target_include_directories(_C PRIVATE csrc)

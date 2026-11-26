@@ -472,3 +472,75 @@ def _moe_mxfp4_fake(x, topk_weights, topk_ids, w13, s13, w2, s2, expert_map, lim
 
 
 direct_register_custom_op("moe_mxfp4", _moe_mxfp4, fake_impl=_moe_mxfp4_fake, target_lib=strix_lib)
+
+
+# ---------------------------------------------------------------------------------------------
+# Skinny GEMV (M <= 8): small wide projections hipBLASLt handles badly at decode on gfx1151
+# (DeepSeek-V4.1 mHC hc_fn 24 x 20480 fp32, MoE router 384 x 5120).
+SKINNY_MAX_M = 8
+
+
+def _gemv_skinny(x: torch.Tensor, w: torch.Tensor, out_bf16: bool) -> torch.Tensor:
+    M, K = x.shape
+    N = w.shape[0]
+    x = x if x.stride(-1) == 1 else x.contiguous()
+    w = w if w.is_contiguous() else w.contiguous()
+    splits = max(1, min(K // 256, -(-160 // N)))
+    partial = torch.empty((splits, M, N), dtype=torch.float32, device=x.device)
+    out = torch.empty((M, N), dtype=torch.bfloat16 if out_bf16 else torch.float32, device=x.device)
+    if M > 0:
+        _C.gemv_skinny(x.data_ptr(), x.stride(0), x.dtype == torch.bfloat16, w.data_ptr(), w.dtype == torch.bfloat16,
+                       M, N, K, splits, partial.data_ptr(), out.data_ptr(), out.stride(0), out_bf16, _stream())
+    return out
+
+
+def _gemv_skinny_fake(x, w, out_bf16):
+    return torch.empty((x.shape[0], w.shape[0]), dtype=torch.bfloat16 if out_bf16 else torch.float32, device=x.device)
+
+
+direct_register_custom_op("gemv_skinny", _gemv_skinny, fake_impl=_gemv_skinny_fake, target_lib=strix_lib)
+
+
+# ---------------------------------------------------------------------------------------------
+# Fused mHC seam (DeepSeek-V4.1, hc_mult 4): post-mix + hc_fn projections + Sinkhorn + collapse + RMSNorm.
+MHC_MAX_T = int(os.environ.get("VLLM_STRIX_MHC_MAX_T", "64"))
+_MHC_C = 40
+
+
+def _f32(t):
+    return None if t is None else (t if t.dtype == torch.float32 and t.is_contiguous() else t.float().contiguous())
+
+
+def _mhc_seam(residual: torch.Tensor, sub: torch.Tensor | None, post_prev: torch.Tensor | None,
+              comb_prev: torch.Tensor | None, fn: torch.Tensor, pre_mix: torch.Tensor | None, hc_scale: torch.Tensor,
+              hc_base: torch.Tensor, norm_w: torch.Tensor | None, rms_eps: float, pre_eps: float, sk_eps: float,
+              post_mult: float, norm_eps: float, sk_iters: int, do_mix: bool
+              ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    T, HC, H = residual.shape
+    dev = residual.device
+    residual = residual.contiguous()
+    sub = None if sub is None else sub.contiguous()
+    res_out = torch.empty_like(residual) if sub is not None else torch.empty(0, dtype=residual.dtype, device=dev)
+    li = torch.empty((T, H), dtype=residual.dtype, device=dev)
+    post = torch.empty((T, HC), dtype=torch.float32, device=dev)
+    comb = torch.empty((T, HC, HC), dtype=torch.float32, device=dev)
+    pre = torch.empty((T, HC), dtype=torch.float32, device=dev)
+    part = torch.empty((_MHC_C, T, 26), dtype=torch.float32, device=dev)
+    if T > 0:
+        pp, cp, pm = _f32(post_prev), _f32(comb_prev), _f32(pre_mix)
+        _C.mhc_seam(residual.data_ptr(), _ptr(sub), _ptr(pp), _ptr(cp), _ptr(res_out) if sub is not None else 0,
+                    fn.data_ptr(), _ptr(pm), li.data_ptr(), part.data_ptr(), hc_scale.data_ptr(), hc_base.data_ptr(),
+                    post.data_ptr(), comb.data_ptr(), pre.data_ptr(), _ptr(norm_w), rms_eps, pre_eps, sk_eps,
+                    post_mult, norm_eps, sk_iters, T, H, _MHC_C, do_mix, _stream())
+    return res_out, post, comb, li, pre
+
+
+def _mhc_seam_fake(residual, sub, post_prev, comb_prev, fn, pre_mix, hc_scale, hc_base, norm_w, rms_eps, pre_eps,
+                   sk_eps, post_mult, norm_eps, sk_iters, do_mix):
+    T, HC, H = residual.shape
+    e = lambda *s, dt=torch.float32: torch.empty(s, dtype=dt, device=residual.device)  # noqa: E731
+    return (torch.empty_like(residual) if sub is not None else e(0, dt=residual.dtype), e(T, HC), e(T, HC, HC),
+            e(T, H, dt=residual.dtype), e(T, HC))
+
+
+direct_register_custom_op("mhc_seam", _mhc_seam, fake_impl=_mhc_seam_fake, target_lib=strix_lib)

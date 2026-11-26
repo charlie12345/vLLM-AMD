@@ -9,7 +9,9 @@ per rank, or byte ranges inside the GE2 DeepSeek file (identical bytes, verified
 checkpoint). It has no parameters, so the checkpoint needs no Engram tables.
 
 First version: synchronous gather on the host (indices to CPU, memmap rows, upload, dequant on the
-GPU). It is not CUDA-graph capturable; run with --enforce-eager until the io_uring reader lands.
+GPU). The table reports cpu_offload=True so vLLM's Engram runs lookups through its prefetch path, which
+sits behind eager-break boundaries (breakable CUDA graphs) on a side stream; set
+VLLM_STRIX_DS41_ENGRAM_INLINE=1 for the inline (eager-only) path.
 """
 from __future__ import annotations
 
@@ -48,7 +50,10 @@ class StrixEngramEmbedding(nn.Module):
                  use_thp=False):
         super().__init__()
         assert dim == 256 and block_size == 32, (dim, block_size)
-        self.cpu_offload = False  # no prefetch stream: Engram.prepare_embeddings calls lookup() inline
+        # True: Engram.prepare_embeddings goes through _start_prefetch (eager break, side stream), so the
+        # host-side gather stays outside captured graphs
+        self.stub = os.environ.get("VLLM_STRIX_DS41_ENGRAM_STUB", "0") == "1"  # speed experiments only: zeros
+        self.cpu_offload = not self.stub and os.environ.get("VLLM_STRIX_DS41_ENGRAM_INLINE", "0") != "1"
         self.dp_shared_memory = False
         self.dp_size = 1
         self.peer_rows = 0
@@ -90,6 +95,9 @@ class StrixEngramEmbedding(nn.Module):
             raise NotImplementedError("strix ds41 Engram: packed (MXFP8) staging is not supported")
         T = indices.shape[0]
         if T == 0:
+            return
+        if self.stub:
+            out[:T].zero_()
             return
         P = len(self._heads)
         idx = indices[:, self.head_start:self.head_start + P].to("cpu", torch.int64).numpy()

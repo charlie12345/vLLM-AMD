@@ -58,7 +58,14 @@ def patch_indexer() -> None:
         return
     from vllm.utils.torch_utils import _encode_layer_name
 
+    import os
+
+    stub = os.environ.get("VLLM_STRIX_DS41_INDEXER_STUB", "0") == "1"  # speed experiments only: no compressed keys
+
     def forward_hip(self, hidden_states, q_quant, k, weights):
+        if stub:
+            self.topk_indices_buffer[: hidden_states.shape[0]].fill_(-1)
+            return self.topk_indices_buffer
         assert not self.use_fp4_cache, "strix ds41: FP4 indexer cache not supported"
         assert isinstance(q_quant, torch.Tensor)
         return torch.ops.vllm.rocm_aiter_sparse_attn_indexer(

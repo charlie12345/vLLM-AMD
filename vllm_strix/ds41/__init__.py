@@ -38,6 +38,9 @@ def register() -> None:
 
             return StrixDs41MoEMethod(layer.moe_config)
         method = orig(self, layer, prefix)
+        from vllm_strix.quant.w8 import maybe_lm_head
+
+        method = maybe_lm_head(layer, method)  # INT8 output head (VLLM_STRIX_LMHEAD_W8=0 keeps BF16)
         # MXFP8 dense layers -> strix FP8 GEMV/dequant (wo_a stays: vLLM's inverse-RoPE einsum reads it as BF16)
         if (os.environ.get("VLLM_STRIX_DS41_W8", "1") == "1" and type(method).__name__ == "ModelOptLinearMethod"
                 and not prefix.endswith("wo_a") and getattr(method, "spec", None) is not None
@@ -51,10 +54,12 @@ def register() -> None:
     cfg_cls._strix_ds41 = True
     from vllm_strix.ds41 import patches
 
+    from vllm_strix.ds41.decode_gemv import patch_decode_gemv
     from vllm_strix.ds41.dump import patch_dump
+    from vllm_strix.ds41.mhc import patch_mhc
     from vllm_strix.ds41.engram import patch_engram
 
-    for fn in (patches.patch_decode_inv_rope, patches.patch_indexer, patch_engram, patch_dump):
+    for fn in (patches.patch_decode_inv_rope, patches.patch_indexer, patch_engram, patch_dump, patch_decode_gemv, patch_mhc):
         try:
             fn()
         except Exception as e:

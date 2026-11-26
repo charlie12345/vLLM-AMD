@@ -26,6 +26,7 @@ struct StreamStats {
   std::uint64_t bytes_out = 0;
   std::uint64_t bytes_in = 0;
   std::uint64_t polls = 0;
+  std::uint64_t stream_bytes[8] = {};  // payload bytes carried per stream (both directions), for cable checks
 };
 
 class TbStreamSet {
