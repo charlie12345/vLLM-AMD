@@ -95,14 +95,31 @@ def patch_indexer_logits() -> None:
         return
     import vllm_strix.ops  # noqa: F401
 
+    _CHECK = os.environ.get("VLLM_STRIX_DS41_INDEXER_CHECK", "0") == "1"
+
     def rocm_fp8_paged_mqa_logits(q_fp8, kv_cache_fp8, weights, context_lens, block_tables, schedule_metadata,
                                   max_model_len, *, compress_ratio=1):
         if ops._indexer_k_is_c4a_block_flat(compress_ratio) or q_fp8.shape[-1] > 128 or q_fp8.shape[2] > 64:
             return orig(q_fp8, kv_cache_fp8, weights, context_lens, block_tables, schedule_metadata, max_model_len,
                         compress_ratio=compress_ratio)
         shuffled = ops.indexer_k_cache_is_shuffled(kv_cache_fp8.shape[1])
-        return torch.ops.strix.indexer_logits(q_fp8, kv_cache_fp8, weights, context_lens, block_tables,
-                                              max_model_len, shuffled)
+        out = torch.ops.strix.indexer_logits(q_fp8, kv_cache_fp8, weights, context_lens, block_tables,
+                                             max_model_len, shuffled)
+        if _CHECK and not torch.cuda.is_current_stream_capturing():  # debug: compare with vLLM's reference
+            ref = ops.fp8_paged_mqa_logits_torch(q_fp8, kv_cache_fp8, weights, context_lens, block_tables,
+                                                 max_model_len, shuffled=shuffled)
+            fin = torch.isfinite(ref)
+            mism = int((fin != torch.isfinite(out)).sum())
+            d = float((out[fin] - ref[fin]).abs().max()) if bool(fin.any()) else 0.0
+            k = min(512, int(fin.sum(-1).min()))
+            ov = 1.0
+            if k > 0:
+                a, b = out.topk(k, -1).indices.sort(-1).values, ref.topk(k, -1).indices.sort(-1).values
+                ov = float((a == b).float().mean())
+            logger.warning("strix ds41 indexer check: rows=%d next_n=%d ctx=%s max|diff|=%.3g mask_mismatch=%d "
+                           "top%d_overlap=%.4f", out.shape[0], q_fp8.shape[1], context_lens.flatten()[:4].tolist(),
+                           d, mism, k, ov)
+        return out
 
     rocm_fp8_paged_mqa_logits._strix = True
     ops.rocm_fp8_paged_mqa_logits = rocm_fp8_paged_mqa_logits
@@ -145,3 +162,41 @@ def patch_indexer_logits() -> None:
         _fp8_mqa_logits_tiled._strix = True
         ops.fp8_mqa_logits_torch = _fp8_mqa_logits_tiled
         ops.rocm_fp8_mqa_logits = _fp8_mqa_logits_tiled
+
+
+def patch_decoder_replay() -> None:
+    """Keep vLLM's DeepSeek-V4.1 "decoder SWA bounded replay" off where its attention side is off.
+
+    For long eager prefills, DeepseekV4Model replays layers after the last KV-source layer (21-39) on each
+    request's last sliding-window tokens only. The attention layers disable their half of it on ROCm GPUs that
+    are not CDNA3/4 ("relies on the AITER sparse-MLA and Triton gather paths clamping to replay_start"), but
+    the model-level replay stays on, so on gfx1151 those layers read sliding-window KV rows that were never
+    written. Result: prompts longer than decoder_replay_trim_threshold (768) were corrupted (a 1.3K-token
+    needle test answered with wrong digits, 15K tokens could not read the last line). VLLM_STRIX_DS41_REPLAY=1
+    forces the stock behaviour.
+    """
+    import os
+
+    if os.environ.get("VLLM_STRIX_DS41_REPLAY", "0") == "1":
+        return
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_rocm():
+        return
+    from vllm.platforms.rocm import get_cdna_version
+
+    if get_cdna_version() in (3, 4):
+        return
+    from vllm.models.deepseek_v41.amd import model as m
+
+    cls = m.DeepseekV4Model
+    if getattr(cls._decoder_replay_supported, "_strix", False):
+        return
+
+    def _decoder_replay_supported(self, vllm_config, cut):
+        logger.warning_once("strix ds41: decoder SWA bounded replay disabled (sliding-window gathers on this GPU "
+                            "do not clamp to replay_start; replay would read unwritten KV rows)")
+        return False
+
+    _decoder_replay_supported._strix = True
+    cls._decoder_replay_supported = _decoder_replay_supported

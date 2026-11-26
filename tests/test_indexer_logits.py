@@ -11,7 +11,13 @@ torch.manual_seed(0)
 H, D, bs, nb = 32, 128, 64, 96
 vals = (torch.randn(nb, bs * D, device="cuda") * 0.5).to(torch.float8_e4m3fn).view(torch.uint8)
 scales = (torch.rand(nb, bs, device="cuda") + 0.5).float().view(torch.uint8).view(nb, bs * 4)
-cache = torch.cat([vals, scales], 1).view(nb, bs, 1, D + 4).contiguous()
+cache_packed = torch.cat([vals, scales], 1)
+# vLLM pads each block to its page alignment: test with a padded block stride like the real cache
+pad = 192
+cache_pad = torch.zeros(nb, bs * (D + 4) + pad, dtype=torch.uint8, device="cuda")
+cache_pad[:, : bs * (D + 4)] = cache_packed
+cache = cache_pad[:, : bs * (D + 4)].view(nb, bs, 1, D + 4)
+assert cache.stride(0) == bs * (D + 4) + pad
 for B, next_n, maxlen in ((1, 1, 2048), (2, 3, 4096)):
     q = (torch.randn(B, next_n, H, D, device="cuda")).to(torch.float8_e4m3fn)
     w = torch.rand(B * next_n, H, device="cuda")

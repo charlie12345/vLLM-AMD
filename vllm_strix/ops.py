@@ -568,6 +568,9 @@ def _indexer_logits(q_fp8: torch.Tensor, kv_cache: torch.Tensor, weights: torch.
                     block_tables: torch.Tensor, max_model_len: int, shuffled: bool) -> torch.Tensor:
     B, next_n, H, D = q_fp8.shape
     nb, block_size = kv_cache.shape[0], kv_cache.shape[1]
+    # vLLM pads each cache block to its page alignment (indexer K: 64 x 132 B rows -> 8640 B blocks), so the
+    # block stride is the tensor's, not block_size * row bytes; rows inside a block are packed.
+    assert kv_cache[0].is_contiguous(), "strix indexer_logits: rows inside a cache block must be packed"
     q = q_fp8.contiguous().view(torch.uint8)
     w = (weights if weights.dtype == torch.float32 else weights.float()).contiguous()
     ctx = context_lens.to(torch.int32).contiguous()
@@ -576,7 +579,7 @@ def _indexer_logits(q_fp8: torch.Tensor, kv_cache: torch.Tensor, weights: torch.
     logits = torch.empty((B * next_n, max_model_len), dtype=torch.float32, device=q_fp8.device)
     if B > 0:
         _C.indexer_logits(q.data_ptr(), kv_cache.data_ptr(), w.data_ptr(), ctx.data_ptr(), per_row, bt.data_ptr(),
-                          bt.stride(0), B, next_n, H, D, block_size, kv_cache[0].numel() * kv_cache.element_size(),
+                          bt.stride(0), B, next_n, H, D, block_size, kv_cache.stride(0) * kv_cache.element_size(),
                           max_model_len, shuffled, logits.data_ptr(), _stream())
     return logits
 
