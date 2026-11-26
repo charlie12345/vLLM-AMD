@@ -118,7 +118,7 @@ __global__ __launch_bounds__(kThreads) void mhc_seam_partial_kernel(
 // Prefill variant: grid (ceil(T / kTPB), C) with chunk = H / C <= 128. The block stages its 24 x 4 x chunk
 // slice of hc_fn in LDS once; each wave then takes its own tokens (4 hidden columns per lane) and reduces
 // with shuffles only, so there is no block barrier per token.
-constexpr int kTPB = 64;
+constexpr int kTPB = 256;
 constexpr int kChunkMT = 128;
 __global__ __launch_bounds__(kThreads) void mhc_seam_partial_mt_kernel(
     const std::uint16_t* __restrict__ res, const std::uint16_t* __restrict__ sub, const float* __restrict__ post_prev,
@@ -128,9 +128,24 @@ __global__ __launch_bounds__(kThreads) void mhc_seam_partial_mt_kernel(
   __shared__ float fs[kMix][kHC][kChunkMT];
   const int c = blockIdx.y, k0 = c * chunk;
   const int kc = min(chunk, H - k0);
-  for (int i = threadIdx.x; i < kMix * kHC * kChunkMT; i += kThreads) {
-    const int n = i / (kHC * kChunkMT), j = (i / kChunkMT) % kHC, kk = i % kChunkMT;
-    fs[n][j][kk] = kk < kc ? fn[static_cast<std::int64_t>(n) * kHC * H + j * H + k0 + kk] : 0.f;
+  {
+    // 96 rows (n, j) x 128 floats = 3072 float4, 12 per thread, all loads issued before the LDS stores
+    constexpr int kVec = kMix * kHC * kChunkMT / 4 / kThreads;
+    float4 v[kVec];
+#pragma unroll
+    for (int q = 0; q < kVec; ++q) {
+      const int i = threadIdx.x + q * kThreads;  // float4 index
+      const int row = i / (kChunkMT / 4), c4 = (i % (kChunkMT / 4)) * 4;
+      const int n = row / kHC, j = row % kHC;
+      v[q] = (c4 + 3 < kc) ? *reinterpret_cast<const float4*>(fn + static_cast<std::int64_t>(n) * kHC * H + j * H + k0 + c4)
+                           : float4{0.f, 0.f, 0.f, 0.f};
+    }
+#pragma unroll
+    for (int q = 0; q < kVec; ++q) {
+      const int i = threadIdx.x + q * kThreads;
+      const int row = i / (kChunkMT / 4), c4 = (i % (kChunkMT / 4)) * 4;
+      *reinterpret_cast<float4*>(&fs[row / kHC][row % kHC][c4]) = v[q];
+    }
   }
   __syncthreads();
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;

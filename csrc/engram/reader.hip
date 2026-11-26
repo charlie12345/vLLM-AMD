@@ -32,6 +32,7 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr int kRow = 264;
+constexpr std::size_t kPoolMinRows = 256;
 
 void check(hipError_t e, const char* what) {
   if (e != hipSuccess) throw std::runtime_error(std::string("strix_engram: ") + what + ": " + hipGetErrorString(e));
@@ -182,6 +183,8 @@ Reader::Reader(const std::vector<Table>& tables, int max_tokens, int threads) : 
 
 Reader::~Reader() {
   stop_.store(true);
+  job_seq_.fetch_add(1, std::memory_order_release);  // wake workers blocked in wait(); they see stop_ and exit
+  job_seq_.notify_all();
   if (thread_.joinable()) thread_.join();
   for (auto& t : pool_) {
     if (t.joinable()) t.join();
@@ -209,10 +212,13 @@ void Reader::worker_loop(int wid) {
   while (!stop_.load(std::memory_order_relaxed)) {
     const std::uint64_t seq = job_seq_.load(std::memory_order_acquire);
     if (seq == seen) {
-      if (Clock::now() - last > std::chrono::milliseconds(20))
-        std::this_thread::sleep_for(std::chrono::microseconds(50));
-      else
+      // short spin for back-to-back prefill jobs, then block (futex): idle workers must not burn cores
+      // that vLLM, the USB4 progress thread and the reader's main thread need during decode
+      if (Clock::now() - last < std::chrono::microseconds(200)) {
         __builtin_ia32_pause();
+      } else {
+        job_seq_.wait(seen, std::memory_order_acquire);
+      }
       continue;
     }
     const std::size_t n = job_n_;
@@ -240,11 +246,12 @@ void Reader::loop() {
     }
     const int table = static_cast<int>(ctl_->req_table);
     const std::size_t n = static_cast<std::size_t>(ctl_->req_t) * tables_[table].heads.size();
-    if (workers_ > 1 && n >= 4) {
+    if (workers_ > 1 && n >= kPoolMinRows) {  // prefill-sized jobs only; decode rows (12/token) stay here
       job_table_ = table;
       job_n_ = n;
       job_done_.store(0, std::memory_order_relaxed);
       job_seq_.store(seq, std::memory_order_release);
+      job_seq_.notify_all();
       const std::size_t per = (n + workers_ - 1) / workers_;
       gather(table, 0, std::min(n, per));
       while (job_done_.load(std::memory_order_acquire) < workers_ - 1) __builtin_ia32_pause();
