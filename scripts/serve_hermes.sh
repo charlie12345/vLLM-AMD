@@ -30,7 +30,8 @@ case "${1:-}" in
       MODEL=$DS41
       ARGS="--served-model-name $NAME --max-model-len 65536 --max-num-seqs 2 --max-num-batched-tokens 2048 \
 --kv-cache-memory-bytes 2147483648 --limit-mm-per-prompt '{\"image\":0}' --safetensors-load-strategy eager \
---enable-auto-tool-choice --tool-call-parser deepseek_v41 --distributed-timeout-seconds 7200 \
+--enable-auto-tool-choice --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41 \
+--override-generation-config '{\"temperature\":0.6,\"top_p\":0.95}' --distributed-timeout-seconds 7200 \
 --speculative-config '{\"method\":\"dspark\",\"model\":\"$DS41_DSPARK\",\"num_speculative_tokens\":$SPEC_K}'"
     else
       mount_ro "$AWQ" || { log "sshfs mount failed"; exit 1; }
