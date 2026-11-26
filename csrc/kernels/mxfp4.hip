@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: Apache-2.0
+// MXFP4 (OCP microscaling FP4) MoE decode kernels for gfx1151 (RDNA 3.5, wave32): DeepSeek-V4.1 routed
+// experts used exactly as released, no requantisation.
+//
+// Weight layout (the checkpoint's, stacked per expert the way vLLM's fused MoE stores it):
+//   w13 uint8 [E][2I][H/2]   rows [0, I) = w1 (gate), [I, 2I) = w3 (up); byte j of a row holds
+//                            k=2j (low nibble) and k=2j+1 (high nibble), each an E2M1 code
+//   s13 uint8 [E][2I][H/32]  E8M0 exponent per 32 consecutive k (value 2^(e-127))
+//   w2  uint8 [E][H][I/2], s2 uint8 [E][H][I/32]
+//
+// E2M1 -> f16 without a table: placing the code's sign at bit 15 and its three magnitude bits at
+// bits 11..9 of an f16 gives exactly value * 2^-14 for all 16 codes (code 1, 0.5, lands on the f16
+// subnormal 2^-15, so FP16 denormals must be on, which is the gfx11 HIP default; the unit test checks
+// every code). Only the high byte is non-zero, so eight nibbles become four f16 pairs with two
+// byte-parallel mask/shift steps and four v_perm_b32. The 2^14 goes into the per-32 scale, applied to
+// each lane's partial sum in f32 (one lane's 32 k are always one scale block).
+//
+// Activations are staged once per block into LDS as f16 (from bf16 or f16), so v_dot2_f32_f16 does all
+// the arithmetic with f32 accumulation. gate_up applies DeepSeek's SwiGLU (up clamped to +-limit, gate
+// clamped from above, projections rounded to the model dtype first, as the reference does) and the
+// routing weight, and stores the slot's intermediate in f16; down sums the slots in ascending order.
+// Deterministic: fixed lane-reduction order, no atomics.
+#include <hip/hip_runtime.h>
+
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
+#include "kernels.hpp"
+
+namespace strix_kernels {
+namespace {
+
+typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
+
+constexpr int kThreads = 256;
+constexpr int kKPerLane = 32;  // one 16-byte load = 32 codes = one E8M0 block
+constexpr int kInflight = 4;
+
+__device__ inline uint4 load_stream(const std::uint8_t* p) {
+  const u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(p));
+  return uint4{v.x, v.y, v.z, v.w};
+}
+
+// Eight E2M1 codes (one 32-bit word, low nibble first) -> four f16 pairs, each = value * 2^-14.
+__device__ inline void e2m1x8(std::uint32_t w, std::uint32_t out[4]) {
+  const std::uint32_t lo = w & 0x0F0F0F0Fu, hi = (w >> 4) & 0x0F0F0F0Fu;
+  const std::uint32_t xl = ((lo & 0x07070707u) << 1) | ((lo & 0x08080808u) << 4);
+  const std::uint32_t xh = ((hi & 0x07070707u) << 1) | ((hi & 0x08080808u) << 4);
+  // byte 0x0C selects zero; 0..3 pick xl bytes (src1), 4..7 xh bytes (src0)
+  out[0] = __builtin_amdgcn_perm(xh, xl, 0x040C000Cu);
+  out[1] = __builtin_amdgcn_perm(xh, xl, 0x050C010Cu);
+  out[2] = __builtin_amdgcn_perm(xh, xl, 0x060C020Cu);
+  out[3] = __builtin_amdgcn_perm(xh, xl, 0x070C030Cu);
+}
+
+// E8M0 exponent -> f32 2^(e-127), times the 2^14 the f16 decode left out.
+__device__ inline float e8m0_scale(std::uint8_t e) { return __uint_as_float(static_cast<std::uint32_t>(e + 14) << 23); }
+
+__device__ inline float dot32(uint4 wv, const std::uint32_t* x32) {
+  const std::uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
+  float part = 0.f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    std::uint32_t p[4];
+    e2m1x8(words[i], p);
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      part = __builtin_amdgcn_fdot2(__builtin_bit_cast(h2, p[j]), __builtin_bit_cast(h2, x32[i * 4 + j]), part, false);
+  }
+  return part;
+}
+
+template <int LPR>
+__device__ inline float reduce_lanes(float v) {
+#pragma unroll
+  for (int o = 1; o < LPR; o <<= 1) v += __shfl_xor(v, o, LPR);
+  return v;
+}
+
+__device__ inline float bf16_to_f(std::uint16_t v) { return __uint_as_float(static_cast<std::uint32_t>(v) << 16); }
+__device__ inline std::uint16_t f_to_bf16(float v) {
+  std::uint32_t u = __float_as_uint(v);
+  u += 0x7FFFu + ((u >> 16) & 1u);
+  return static_cast<std::uint16_t>(u >> 16);
+}
+__device__ inline float round_model(float v, bool bf) {
+  return bf ? bf16_to_f(f_to_bf16(v)) : static_cast<float>(static_cast<_Float16>(v));
+}
+
+// NR weight rows against one f16 activation row x (LDS or global, 16-byte aligned); acc[r].
+template <int NR, int LPR>
+__device__ inline void rows_dot(const std::uint8_t* const* w_row, const std::uint8_t* const* s_row, int K,
+                                const _Float16* x, int lane, float* acc) {
+  constexpr int kstep = LPR * kKPerLane;
+  for (int kb = lane * kKPerLane; kb < K; kb += kstep * kInflight) {
+    uint4 wv[NR][kInflight];
+#pragma unroll
+    for (int u = 0; u < kInflight; ++u) {
+      const int k0 = kb + u * kstep;
+      if (k0 < K) {
+#pragma unroll
+        for (int r = 0; r < NR; ++r) wv[r][u] = load_stream(w_row[r] + (k0 >> 1));
+      }
+    }
+#pragma unroll
+    for (int u = 0; u < kInflight; ++u) {
+      const int k0 = kb + u * kstep;
+      if (k0 < K) {
+        const std::uint32_t* x32 = reinterpret_cast<const std::uint32_t*>(x + k0);
+#pragma unroll
+        for (int r = 0; r < NR; ++r) acc[r] += dot32(wv[r][u], x32) * e8m0_scale(s_row[r][k0 >> 5]);
+      }
+    }
+  }
+}
+
+// gate_up + SwiGLU + routing weight. One block = rows_per_block intermediate rows of one (token, slot).
+template <int LPR>
+__global__ __launch_bounds__(kThreads) void moe_mx_gate_up_kernel(
+    const std::uint16_t* __restrict__ x, std::int64_t x_stride, bool x_bf16, const std::int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_w, const std::int32_t* __restrict__ expert_map, int top_k,
+    const std::uint8_t* __restrict__ w13, const std::uint8_t* __restrict__ s13, _Float16* __restrict__ inter, int I,
+    int H, float limit, bool model_bf16) {
+  extern __shared__ uint4 xs_dyn[];
+  const int pair = blockIdx.y;
+  int e = topk_ids[pair];
+  if (expert_map) e = e < 0 ? -1 : expert_map[e];
+  constexpr int rows_per_block = (kThreads / 32) * (32 / LPR);
+  const int lane = threadIdx.x % LPR;
+  const int i = blockIdx.x * rows_per_block + threadIdx.x / LPR;
+  _Float16* dst = inter + static_cast<std::int64_t>(pair) * I;
+  if (e < 0) {  // expert owned by another rank: contributes nothing
+    if (i < I && lane == 0) dst[i] = static_cast<_Float16>(0.f);
+    return;
+  }
+  // stage the token's activation row as f16
+  _Float16* xs = reinterpret_cast<_Float16*>(xs_dyn);
+  const std::uint16_t* xr = x + static_cast<std::int64_t>(pair / top_k) * x_stride;
+  for (int k = threadIdx.x; k < H; k += kThreads)
+    xs[k] = x_bf16 ? static_cast<_Float16>(bf16_to_f(xr[k])) : __builtin_bit_cast(_Float16, xr[k]);
+  __syncthreads();
+  if (i >= I) return;
+  const std::int64_t rb = H / 2, sb = H / 32;
+  const std::uint8_t* we = w13 + static_cast<std::int64_t>(e) * 2 * I * rb;
+  const std::uint8_t* se = s13 + static_cast<std::int64_t>(e) * 2 * I * sb;
+  const std::uint8_t* wr[2] = {we + i * rb, we + (i + I) * rb};
+  const std::uint8_t* sr[2] = {se + i * sb, se + (i + I) * sb};
+  float acc[2] = {0.f, 0.f};
+  rows_dot<2, LPR>(wr, sr, H, xs, lane, acc);
+  const float g0 = reduce_lanes<LPR>(acc[0]);
+  const float u0 = reduce_lanes<LPR>(acc[1]);
+  if (lane == 0) {
+    float g = round_model(g0, model_bf16), u = round_model(u0, model_bf16);
+    if (limit > 0.f) {
+      u = fminf(fmaxf(u, -limit), limit);
+      g = fminf(g, limit);
+    }
+    const float a = g / (1.f + __expf(-g)) * u * (topk_w ? topk_w[pair] : 1.f);
+    dst[i] = static_cast<_Float16>(round_model(a, model_bf16));
+  }
+}
+
+// down + combine, slot-parallel: wave w takes slots w, w+8, ... of the same rows; ascending-slot LDS sum.
+template <int LPR>
+__global__ __launch_bounds__(kThreads) void moe_mx_down_kernel(
+    const _Float16* __restrict__ inter, const std::int32_t* __restrict__ topk_ids,
+    const std::int32_t* __restrict__ expert_map, int top_k, const std::uint8_t* __restrict__ w2,
+    const std::uint8_t* __restrict__ s2, void* __restrict__ out, std::int64_t out_stride, int out_fmt, int I, int H) {
+  constexpr int kW = kThreads / 32;
+  constexpr int rpw = 32 / LPR;
+  __shared__ float part[kW][rpw];
+  const int t = blockIdx.y;
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x % LPR;
+  const int r = (threadIdx.x & 31) / LPR;
+  const int h = blockIdx.x * rpw + r;
+  const int hh = h < H ? h : 0;
+  const std::int64_t rb = I / 2, sb = I / 32;
+  float total = 0.f;
+  for (int s = wave; s < top_k; s += kW) {
+    const int pair = t * top_k + s;
+    int e = topk_ids[pair];
+    if (expert_map) e = e < 0 ? -1 : expert_map[e];
+    if (e < 0) continue;
+    const std::uint8_t* wr[1] = {w2 + (static_cast<std::int64_t>(e) * H + hh) * rb};
+    const std::uint8_t* sr[1] = {s2 + (static_cast<std::int64_t>(e) * H + hh) * sb};
+    float acc[1] = {0.f};
+    rows_dot<1, LPR>(wr, sr, I, inter + static_cast<std::int64_t>(pair) * I, lane, acc);
+    total += reduce_lanes<LPR>(acc[0]);
+  }
+  if (lane == 0) part[wave][r] = total;
+  __syncthreads();
+  if (threadIdx.x < rpw) {
+    const int hr = blockIdx.x * rpw + threadIdx.x;
+    float v = 0.f;
+#pragma unroll
+    for (int w = 0; w < kW; ++w) v += part[w][threadIdx.x];
+    if (hr < H) {
+      const std::int64_t o = static_cast<std::int64_t>(t) * out_stride + hr;
+      if (out_fmt == 2) static_cast<float*>(out)[o] = v;
+      else if (out_fmt == 1) static_cast<std::uint16_t*>(out)[o] = f_to_bf16(v);
+      else static_cast<_Float16*>(out)[o] = static_cast<_Float16>(v);
+    }
+  }
+}
+
+// Dequantise rows [0, N) of an MXFP4 matrix to 16-bit floats (prefill fallback / tests).
+__global__ __launch_bounds__(kThreads) void mx_dequant_kernel(const std::uint8_t* __restrict__ w,
+                                                              const std::uint8_t* __restrict__ s, std::int64_t N, int K,
+                                                              std::uint16_t* __restrict__ out, bool bf) {
+  const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * kThreads + threadIdx.x;  // one 8-code word each
+  const std::int64_t words = N * (K / 8);
+  if (idx >= words) return;
+  const std::int64_t n = idx / (K / 8);
+  const int k0 = static_cast<int>(idx % (K / 8)) * 8;
+  std::uint32_t p[4];
+  e2m1x8(reinterpret_cast<const std::uint32_t*>(w)[idx], p);
+  const float sc = e8m0_scale(s[n * (K / 32) + (k0 >> 5)]);
+  std::uint16_t* o = out + n * K + k0;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const h2 v = __builtin_bit_cast(h2, p[j]);
+    const float a = static_cast<float>(v.x) * sc, b = static_cast<float>(v.y) * sc;
+    o[2 * j] = bf ? f_to_bf16(a) : __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(a));
+    o[2 * j + 1] = bf ? f_to_bf16(b) : __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(b));
+  }
+}
+
+void check(const char* what) {
+  const hipError_t e = hipGetLastError();
+  if (e != hipSuccess) throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e));
+}
+
+}  // namespace
+
+void moe_mxfp4(const MoeMx& a, hipStream_t s) {
+  if (a.H % 256 != 0 || a.I % 32 != 0) throw std::runtime_error("moe_mxfp4: H must be a multiple of 256, I of 32");
+  constexpr int LPR = 8;
+  constexpr int rpb = (kThreads / 32) * (32 / LPR);
+  const int pairs = a.T * a.top_k;
+  if (pairs == 0) return;
+  hipLaunchKernelGGL(moe_mx_gate_up_kernel<LPR>, dim3((a.I + rpb - 1) / rpb, pairs), dim3(kThreads),
+                     a.H * sizeof(_Float16), s, a.x, a.x_stride, a.x_bf16, a.topk_ids, a.topk_w, a.expert_map,
+                     a.top_k, a.w13, a.s13, reinterpret_cast<_Float16*>(a.inter), a.I, a.H, a.limit, a.model_bf16);
+  check("moe_mx_gate_up");
+  constexpr int rpw = 32 / LPR;
+  hipLaunchKernelGGL(moe_mx_down_kernel<LPR>, dim3((a.H + rpw - 1) / rpw, a.T), dim3(kThreads), 0, s,
+                     reinterpret_cast<const _Float16*>(a.inter), a.topk_ids, a.expert_map, a.top_k, a.w2, a.s2, a.out,
+                     a.out_stride, a.out_fmt, a.I, a.H);
+  check("moe_mx_down");
+}
+
+void mx_dequant(const std::uint8_t* w, const std::uint8_t* sc, std::int64_t N, int K, std::uint16_t* out, bool bf16,
+                hipStream_t s) {
+  if (K % 32 != 0) throw std::runtime_error("mx_dequant: K must be a multiple of 32");
+  const std::int64_t words = N * (K / 8);
+  hipLaunchKernelGGL(mx_dequant_kernel, dim3(static_cast<unsigned>((words + kThreads - 1) / kThreads)),
+                     dim3(kThreads), 0, s, w, sc, N, K, out, bf16);
+  check("mx_dequant");
+}
+
+}  // namespace strix_kernels

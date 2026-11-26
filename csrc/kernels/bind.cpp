@@ -295,6 +295,40 @@ void bind(py::module_& m) {
     w4_tune(variant, P<const std::uint16_t>(x), P<const std::uint8_t>(w), P<const std::uint16_t>(s),
             P<const std::uint8_t>(z), P<std::uint16_t>(out), N, K, G, S(stream));
   });
+  m.def(
+      "moe_mxfp4",
+      [](std::uintptr_t x, std::int64_t x_stride, bool x_bf16, std::uintptr_t topk_ids, std::uintptr_t topk_w,
+         std::uintptr_t expert_map, int T, int top_k, std::uintptr_t w13, std::uintptr_t s13, std::uintptr_t w2,
+         std::uintptr_t s2, std::uintptr_t inter, std::uintptr_t out, std::int64_t out_stride, int out_fmt, int I, int H,
+         float limit, bool model_bf16, std::uintptr_t stream) {
+        MoeMx a;
+        a.x = P<const std::uint16_t>(x);
+        a.x_stride = x_stride;
+        a.x_bf16 = x_bf16;
+        a.topk_ids = P<const std::int32_t>(topk_ids);
+        a.topk_w = P<const float>(topk_w);
+        a.expert_map = P<const std::int32_t>(expert_map);
+        a.T = T;
+        a.top_k = top_k;
+        a.w13 = P<const std::uint8_t>(w13);
+        a.s13 = P<const std::uint8_t>(s13);
+        a.w2 = P<const std::uint8_t>(w2);
+        a.s2 = P<const std::uint8_t>(s2);
+        a.inter = reinterpret_cast<void*>(inter);
+        a.out = reinterpret_cast<void*>(out);
+        a.out_stride = out_stride;
+        a.out_fmt = out_fmt;
+        a.I = I;
+        a.H = H;
+        a.limit = limit;
+        a.model_bf16 = model_bf16;
+        moe_mxfp4(a, S(stream));
+      },
+      "MXFP4 (E2M1 + E8M0/32) fused MoE decode: gate_up + clamped SwiGLU + routing weight, down + combine.");
+  m.def("mx_dequant", [](std::uintptr_t w, std::uintptr_t s, std::int64_t N, int K, std::uintptr_t out, bool bf16,
+                         std::uintptr_t stream) {
+    mx_dequant(P<const std::uint8_t>(w), P<const std::uint8_t>(s), N, K, P<std::uint16_t>(out), bf16, S(stream));
+  });
   m.def("read_bw", [](std::uintptr_t p, std::uint64_t bytes, std::uintptr_t sink, int blocks, bool nt, std::uintptr_t stream) {
     read_bw(P<const std::uint8_t>(p), bytes, P<std::uint32_t>(sink), blocks, nt, S(stream));
   });

@@ -54,6 +54,27 @@ struct MoeW4 {
   float* w_out = nullptr;             // [T][top_k]
 };
 
+struct MoeMx {  // MXFP4 routed experts (DeepSeek-V4.1), see mxfp4.hip
+  const std::uint16_t* x = nullptr;  // [T][H] bf16 (x_bf16) or f16
+  std::int64_t x_stride = 0;
+  bool x_bf16 = true;
+  const std::int32_t* topk_ids = nullptr;    // [T][top_k]
+  const float* topk_w = nullptr;             // [T][top_k], applied before down (null = 1)
+  const std::int32_t* expert_map = nullptr;  // [E_global] -> local expert or -1, or null
+  int T = 0, top_k = 0;
+  const std::uint8_t* w13 = nullptr;  // [E][2I][H/2] E2M1
+  const std::uint8_t* s13 = nullptr;  // [E][2I][H/32] E8M0
+  const std::uint8_t* w2 = nullptr;   // [E][H][I/2]
+  const std::uint8_t* s2 = nullptr;   // [E][H][I/32]
+  void* inter = nullptr;              // workspace f16 [T*top_k][I]
+  void* out = nullptr;                // [T][H]: out_fmt 0 f16, 1 bf16, 2 f32
+  std::int64_t out_stride = 0;
+  int out_fmt = 1;
+  int I = 0, H = 0;
+  float limit = 0.f;                  // SwiGLU clamp (DeepSeek swiglu_limit), 0 = none
+  bool model_bf16 = true;             // round projections/intermediate like the model dtype
+};
+
 struct W8Gemv {
   const std::uint16_t* x = nullptr;  // [M][K]
   std::int64_t x_stride = 0;
@@ -121,6 +142,9 @@ void w8_gemv(const W8Gemv& a, hipStream_t s);
 void w8_dequant(const std::uint8_t* w, int fmt, const float* scale, int smode, int bn, int bk, std::uint16_t* out,
                 int N, int K, bool bf16, hipStream_t s);
 void moe_w4(const MoeW4& a, hipStream_t s);
+void moe_mxfp4(const MoeMx& a, hipStream_t s);
+void mx_dequant(const std::uint8_t* w, const std::uint8_t* sc, std::int64_t N, int K, std::uint16_t* out, bool bf16,
+                hipStream_t s);
 void w4_dequant(const std::uint8_t* w, const std::uint16_t* scales, const std::uint8_t* zeros, int zmode,
                 std::uint16_t* out, int N, int K, int G, bool bf16, hipStream_t s);
 
