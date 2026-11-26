@@ -43,8 +43,8 @@ log "inkling down; GTT desktop $(gtt)"
 ping_streams() {
   local bad=0
   for k in 0 1 2 3; do
-    ssh amd-halo "timeout 30 python3 ~/inference-lab/hy4/stream_ping.py /dev/tbstream$k 1 4194304 15" > "$OUT/ping$k-r1.txt" 2>&1 &
-    timeout 30 python3 /home/caf/inference-lab/hy4/tools/stream_ping.py /dev/tbstream$k 0 4194304 15 > "$OUT/ping$k-r0.txt" 2>&1 || bad=1
+    ssh amd-halo "timeout 30 python3 ~/vllm-strix/tests/stream_ping.py /dev/tbstream$k 1 4194304 15" > "$OUT/ping$k-r1.txt" 2>&1 &
+    timeout 30 python3 /home/caf/vllm-strix/tests/stream_ping.py /dev/tbstream$k 0 4194304 15 > "$OUT/ping$k-r0.txt" 2>&1 || bad=1
     wait || bad=1
     log "stream $k: $(tail -1 "$OUT/ping$k-r0.txt")"
   done
@@ -137,24 +137,6 @@ for st in $STAGES; do
       ;;
     ceiling)
       timeout 900 $VPY tests/ceiling_wmma.py > "$OUT/ceiling.txt" 2>&1; log "ceiling rc=$?"
-      ;;
-    hy4prof)
-      R101=/home/caf/rocm101/lib/python3.12/site-packages/_rocm_sdk_devel
-      G=/home/caf/models/Hy4-flash-GGUF
-      LD_LIBRARY_PATH=$R101/lib timeout 1500 $R101/bin/rocprofv3 --kernel-trace --output-format csv -d $OUT/hy4prof -- \
-        /home/caf/inference-lab/hy4/bin/strix-hy4-rows $G/Hy4-flash-Q4_K_M-00001-of-00002.gguf $G/Hy4-flash-Q4_K_M-00002-of-00002.gguf \
-        --ids-file /home/caf/inference-lab/hy4/spec_code.ids --context 4096 --reps 5 > "$OUT/hy4prof.txt" 2>&1
-      log "hy4prof rc=$? $(grep -E 'step median' "$OUT/hy4prof.txt")"
-      python3 tests/hy4_prof_summary.py $OUT/hy4prof > "$OUT/hy4prof-summary.txt" 2>&1
-      ;;
-    hy4pre)
-      R101=/home/caf/rocm101/lib/python3.12/site-packages/_rocm_sdk_devel
-      G=/home/caf/models/Hy4-flash-GGUF
-      LD_LIBRARY_PATH=$R101/lib timeout 1500 $R101/bin/rocprofv3 --kernel-trace --output-format csv -d $OUT/hy4pre -- \
-        /home/caf/inference-lab/hy4/bin/strix-hy4-rows $G/Hy4-flash-Q4_K_M-00001-of-00002.gguf $G/Hy4-flash-Q4_K_M-00002-of-00002.gguf \
-        --content long=/home/caf/vllm-strix/tests/models/hy4_long6k.ids --prompt-rows 2048 --context 8192 --spec 8 > "$OUT/hy4pre.txt" 2>&1
-      log "hy4pre rc=$? $(grep -E 'PRIME|PLAIN|prefill' "$OUT/hy4pre.txt" | head -3 | tr '\n' ' ')"
-      python3 tests/hy4_prof_summary.py $OUT/hy4pre > "$OUT/hy4pre-summary.txt" 2>&1
       ;;
     inkprof)
       R101=/home/caf/rocm101/lib/python3.12/site-packages/_rocm_sdk_devel
