@@ -26,7 +26,7 @@ case "${1:-}" in
     export PORT=8080 TAG=serve LOGDIR VLLM_STRIX_LOAD_CLONE=1
     if [ "$variant" = ds41 ]; then
       NAME=deepseek-v4.1-flash-strix
-      SPEC_K=${DS41_SPEC_K:-3}
+      SPEC_K=${DS41_SPEC_K:-4}
       # decoder SWA bounded replay incl. attention side (layers 21-39 prefill only the last 128 tokens): ~1.8x prefill
       export VLLM_STRIX_DS41_REPLAY=${DS41_REPLAY:-2}
       MODEL=$DS41
@@ -35,9 +35,10 @@ case "${1:-}" in
 --enable-auto-tool-choice --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41 \
 --override-generation-config '{\"temperature\":0.6,\"top_p\":0.95}' --distributed-timeout-seconds 7200"
       # DS41_SPEC_K=0: no speculative decoding
-      # DS41_PROF_DIR=dir: enable the torch profiler (/start_profile, /stop_profile); idle cost is nil
-      [ -n "${DS41_PROF_DIR:-}" ] && ARGS="$ARGS --profiler-config '{\"profiler\":\"torch\",\"torch_profiler_dir\":\"$DS41_PROF_DIR\"}'"
-      [ "$SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"dspark\",\"model\":\"$DS41_DSPARK\",\"num_speculative_tokens\":$SPEC_K}'"
+      # DS41_PROF_DIR=dir: torch profiler (/start_profile, /stop_profile), GPU-only, no stacks. A full CPU+stack trace
+      # of a 4K prefill OOM-killed rank 0 (2026-11-26); keep profiled runs short
+      [ -n "${DS41_PROF_DIR:-}" ] && ARGS="$ARGS --profiler-config '{\"profiler\":\"torch\",\"torch_profiler_dir\":\"$DS41_PROF_DIR\",\"torch_profiler_with_stack\":false,\"torch_profiler_activities\":[\"CUDA\"]}'"
+      [ "$SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"dspark\",\"model\":\"$DS41_DSPARK\",\"num_speculative_tokens\":$SPEC_K,\"enable_adaptive_verification\":${DS41_SPEC_ADAPTIVE:-true}}'"
     else
       mount_ro "$AWQ" || { log "sshfs mount failed"; exit 1; }
       export VLLM_STRIX_MOE_SPLIT=1
