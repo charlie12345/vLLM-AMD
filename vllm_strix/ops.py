@@ -544,3 +544,61 @@ def _mhc_seam_fake(residual, sub, post_prev, comb_prev, fn, pre_mix, hc_scale, h
 
 
 direct_register_custom_op("mhc_seam", _mhc_seam, fake_impl=_mhc_seam_fake, target_lib=strix_lib)
+
+
+# ---------------------------------------------------------------------------------------------
+# DeepSeek-V4.1 indexer: paged FP8 MQA logits (decode / spec verify), graph-capturable.
+def _indexer_logits(q_fp8: torch.Tensor, kv_cache: torch.Tensor, weights: torch.Tensor, context_lens: torch.Tensor,
+                    block_tables: torch.Tensor, max_model_len: int, shuffled: bool) -> torch.Tensor:
+    B, next_n, H, D = q_fp8.shape
+    nb, block_size = kv_cache.shape[0], kv_cache.shape[1]
+    q = q_fp8.contiguous().view(torch.uint8)
+    w = (weights if weights.dtype == torch.float32 else weights.float()).contiguous()
+    ctx = context_lens.to(torch.int32).contiguous()
+    per_row = ctx.dim() > 1 and ctx.shape[-1] == next_n and next_n > 1
+    bt = block_tables.to(torch.int32)
+    logits = torch.empty((B * next_n, max_model_len), dtype=torch.float32, device=q_fp8.device)
+    if B > 0:
+        _C.indexer_logits(q.data_ptr(), kv_cache.data_ptr(), w.data_ptr(), ctx.data_ptr(), per_row, bt.data_ptr(),
+                          bt.stride(0), B, next_n, H, D, block_size, kv_cache[0].numel() * kv_cache.element_size(),
+                          max_model_len, shuffled, logits.data_ptr(), _stream())
+    return logits
+
+
+def _indexer_logits_fake(q_fp8, kv_cache, weights, context_lens, block_tables, max_model_len, shuffled):
+    B, next_n = q_fp8.shape[:2]
+    return torch.empty((B * next_n, max_model_len), dtype=torch.float32, device=q_fp8.device)
+
+
+direct_register_custom_op("indexer_logits", _indexer_logits, fake_impl=_indexer_logits_fake, target_lib=strix_lib)
+
+
+# ---------------------------------------------------------------------------------------------
+# DeepSeek-V4.1 Engram row reader (K7): graph-capturable GPU <-> host mmap lookup + E4M3/E8M0 dequant.
+_ENGRAM_READERS: list = []
+
+
+def register_engram_reader(reader) -> int:
+    rid = len(_ENGRAM_READERS)
+    _ENGRAM_READERS.append(reader)
+    return rid
+
+
+def _engram_lookup(reader_id: int, table: int, indices: torch.Tensor, head_start: int,
+                   out: torch.Tensor) -> None:
+    T = indices.shape[0]
+    if T == 0:
+        return
+    ids = indices if (indices.dtype == torch.int64 and indices.stride(-1) == 1) else indices.to(torch.int64).contiguous()
+    assert out.dtype == torch.bfloat16 and out.stride(-1) == 1 and out.stride(1) == 256, (out.dtype, out.stride())
+    _ENGRAM_READERS[reader_id].lookup(table, ids.data_ptr(), ids.stride(0), T, head_start,
+                                      out.data_ptr(), out.stride(0), _stream())
+
+
+def _engram_lookup_fake(reader_id: int, table: int, indices: torch.Tensor, head_start: int,
+                        out: torch.Tensor) -> None:
+    return None
+
+
+direct_register_custom_op("engram_lookup", _engram_lookup, mutates_args=["out"],
+                          fake_impl=_engram_lookup_fake, target_lib=strix_lib)

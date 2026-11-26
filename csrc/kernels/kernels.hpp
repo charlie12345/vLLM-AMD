@@ -171,6 +171,10 @@ void w8_dequant(const std::uint8_t* w, int fmt, const float* scale, int smode, i
 void moe_w4(const MoeW4& a, hipStream_t s);
 void moe_mxfp4(const MoeMx& a, hipStream_t s);
 void mhc_seam(const MhcSeam& a, hipStream_t s);
+void indexer_logits(const std::uint8_t* q, const std::uint8_t* cache, const float* w, const std::int32_t* ctx,
+                    bool ctx_per_row, const std::int32_t* block_tables, int bt_stride, int B, int next_n, int H, int D,
+                    int block_size, std::int64_t block_bytes, int max_len, bool shuffled, float* logits,
+                    hipStream_t s);
 void gemv_skinny(const void* x, std::int64_t x_stride, bool x_bf16, const void* w, bool w_bf16, int M, int N, int K,
                  int splits, float* partial, void* out, std::int64_t out_stride, bool out_bf16, hipStream_t s);
 void mx_set_config(const MxConfig& c);

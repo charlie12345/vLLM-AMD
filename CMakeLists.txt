@@ -24,6 +24,7 @@ pybind11_add_module(_C MODULE
   csrc/bindings.cpp
   csrc/usb4/tbstream_set.cpp
   csrc/usb4/channel.hip
+  csrc/engram/reader.hip
   csrc/kernels/bind.cpp
   csrc/kernels/w4.hip
     csrc/kernels/w3.hip
@@ -32,6 +33,7 @@ pybind11_add_module(_C MODULE
   csrc/kernels/mxfp4.hip
   csrc/kernels/gemv_skinny.hip
   csrc/kernels/mhc.hip
+  csrc/kernels/indexer.hip
   csrc/kernels/attn_prefill.hip
 )
 target_include_directories(_C PRIVATE csrc)

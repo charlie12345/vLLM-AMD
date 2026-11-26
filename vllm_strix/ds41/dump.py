@@ -55,3 +55,47 @@ def patch_dump() -> None:
 
     forward._strix_dump = True
     cls.forward = forward
+
+
+def patch_selfbench() -> None:
+    """VLLM_STRIX_DS41_SELFBENCH=1: after the first 1-token forward, time strix::moe_mxfp4 on layer 0's real
+    expert weights in the worker (standalone, random routing) and log it; isolates in-model vs kernel speed."""
+    if os.environ.get("VLLM_STRIX_DS41_SELFBENCH", "0") != "1":
+        return
+    from vllm.distributed import get_tensor_model_parallel_rank
+    from vllm.logger import init_logger
+    from vllm.models.deepseek_v41.amd import model as m
+
+    log = init_logger("vllm.strix.ds41")
+    cls = m.DeepseekV4Model
+    orig = cls.forward
+    state = {"done": False}
+
+    def forward(self, input_ids, positions, *args, **kwargs):
+        out = orig(self, input_ids, positions, *args, **kwargs)
+        if (not state["done"] and positions.shape[0] == 1 and not torch.cuda.is_current_stream_capturing()):
+            state["done"] = True
+            ex = next((mod for mod in self.layers[0].ffn.modules() if hasattr(mod, "w13_weight")), None)
+            if ex is None:
+                log.warning("strix selfbench: no expert weights found")
+                return out
+            w13, s13, w2, s2 = ex.w13_weight, ex.w13_weight_scale, ex.w2_weight, ex.w2_weight_scale
+            E, H = w13.shape[0], w13.shape[2] * 2
+            x = torch.randn(1, H, device=w13.device).bfloat16()
+            tw = torch.rand(1, 6, device=w13.device)
+            g = torch.Generator(device="cpu").manual_seed(0)
+            ids = [torch.randperm(E, generator=g)[:6].int().view(1, 6).to(w13.device) for _ in range(32)]
+            ts = []
+            for i in range(80):
+                a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                a.record()
+                torch.ops.strix.moe_mxfp4(x, tw, ids[i % 32], w13, s13, w2, s2, None, 10.0)
+                b.record()
+                ts.append((a, b))
+            torch.cuda.synchronize()
+            d = sorted(a.elapsed_time(b) * 1000 for a, b in ts[10:])
+            log.info("strix selfbench rank %d: moe_mxfp4 layer0 real weights median %.0f us (p90 %.0f), w13 %s",
+                     get_tensor_model_parallel_rank(), d[len(d) // 2], d[int(len(d) * 0.9)], tuple(w13.shape))
+        return out
+
+    cls.forward = forward

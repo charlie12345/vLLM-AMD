@@ -77,3 +77,32 @@ def patch_indexer() -> None:
 
     forward_hip._strix = True
     sai.SparseAttnIndexer.forward_hip = forward_hip
+
+
+def patch_indexer_logits() -> None:
+    """Paged FP8 MQA logits for the indexer's decode/verify path on gfx1151 (strix::indexer_logits): replaces
+    vLLM's torch fallback, which syncs with the host per sequence and breaks CUDA-graph capture."""
+    import os
+
+    if os.environ.get("VLLM_STRIX_DS41_INDEXER", "1") != "1":
+        return
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as ops
+
+    if getattr(ops, "_ON_GFX942", False) or getattr(ops, "_ON_GFX950", False):
+        return
+    orig = ops.rocm_fp8_paged_mqa_logits
+    if getattr(orig, "_strix", False):
+        return
+    import vllm_strix.ops  # noqa: F401
+
+    def rocm_fp8_paged_mqa_logits(q_fp8, kv_cache_fp8, weights, context_lens, block_tables, schedule_metadata,
+                                  max_model_len, *, compress_ratio=1):
+        if ops._indexer_k_is_c4a_block_flat(compress_ratio) or q_fp8.shape[-1] > 128 or q_fp8.shape[2] > 64:
+            return orig(q_fp8, kv_cache_fp8, weights, context_lens, block_tables, schedule_metadata, max_model_len,
+                        compress_ratio=compress_ratio)
+        shuffled = ops.indexer_k_cache_is_shuffled(kv_cache_fp8.shape[1])
+        return torch.ops.strix.indexer_logits(q_fp8, kv_cache_fp8, weights, context_lens, block_tables,
+                                              max_model_len, shuffled)
+
+    rocm_fp8_paged_mqa_logits._strix = True
+    ops.rocm_fp8_paged_mqa_logits = rocm_fp8_paged_mqa_logits

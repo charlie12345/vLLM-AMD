@@ -5,10 +5,12 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include "engram/reader.hpp"
 #include "kernels/kernels.hpp"
 #include "usb4/channel.hpp"
 
 namespace py = pybind11;
+using strix_engram::Reader;
 using strix_usb4::Channel;
 
 namespace {
@@ -64,6 +66,28 @@ PYBIND11_MODULE(_C, m) {
       .def("check_healthy", &Channel::check_healthy)
       .def("stats", &Channel::stats)
       .def_property_readonly("rank", &Channel::rank);
+
+  py::class_<strix_engram::Head>(m, "EngramHead")
+      .def(py::init<>())
+      .def_readwrite("path", &strix_engram::Head::path)
+      .def_readwrite("offset", &strix_engram::Head::offset)
+      .def_readwrite("rows", &strix_engram::Head::rows)
+      .def_readwrite("first_row", &strix_engram::Head::first_row);
+
+  py::class_<strix_engram::Table>(m, "EngramTable")
+      .def(py::init<>())
+      .def_readwrite("heads", &strix_engram::Table::heads);
+
+  py::class_<Reader>(m, "EngramReader")
+      .def(py::init<const std::vector<strix_engram::Table>&, int, int>(),
+           py::arg("tables"), py::arg("max_tokens"), py::arg("threads") = 4)
+      .def("lookup",
+           [](Reader& r, int table, std::uintptr_t ids, int ids_stride, int T, int head_start,
+              std::uintptr_t out, std::int64_t out_t_stride, std::uintptr_t s) {
+             r.lookup(table, reinterpret_cast<const std::int64_t*>(ids), ids_stride, T, head_start,
+                      reinterpret_cast<std::uint16_t*>(out), out_t_stride, S(s));
+           })
+      .def("status", &Reader::status);
 
   strix_kernels::bind(m);
 }

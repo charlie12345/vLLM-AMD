@@ -53,7 +53,9 @@ class StrixEngramEmbedding(nn.Module):
         # True: Engram.prepare_embeddings goes through _start_prefetch (eager break, side stream), so the
         # host-side gather stays outside captured graphs
         self.stub = os.environ.get("VLLM_STRIX_DS41_ENGRAM_STUB", "0") == "1"  # speed experiments only: zeros
-        self.cpu_offload = not self.stub and os.environ.get("VLLM_STRIX_DS41_ENGRAM_INLINE", "0") != "1"
+        self.use_k7 = not self.stub and os.environ.get("VLLM_STRIX_DS41_ENGRAM_K7", "1") == "1"
+        self.cpu_offload = (not self.stub and not self.use_k7
+                            and os.environ.get("VLLM_STRIX_DS41_ENGRAM_INLINE", "0") != "1")
         self.dp_shared_memory = False
         self.dp_size = 1
         self.peer_rows = 0
@@ -73,15 +75,45 @@ class StrixEngramEmbedding(nn.Module):
             raise RuntimeError(f"strix ds41: no Engram table with these {len(head_sizes)} head sizes in the manifest")
         by_head = {e["head"]: e for e in layer["heads"]}
         self._heads = []  # (first_row, rows, memmap) for this rank's heads, in order
-        for h in range(self.head_start, head_end):
-            e = by_head.get(h)
-            if e is None:
-                raise RuntimeError(f"strix ds41: Engram head {h} is not in the manifest of this node")
-            assert e["first_row"] == sum(head_sizes[:h]) and e["rows"] == head_sizes[h], (h, e)
-            mm = np.memmap(e["path"], np.uint8, "r", offset=e["offset"], shape=(e["rows"], ROW))
-            self._heads.append((e["first_row"], e["rows"], mm))
-        logger.info_once("strix ds41: Engram rows read from disk (heads %d-%d of %d per table, row264)",
-                         self.head_start, head_end - 1, self.n_hash_cols)
+        self._reader_id: int | None = None
+        self._k7_max_tokens = 0
+        if self.use_k7:
+            from vllm_strix import _C
+            from vllm_strix.ops import register_engram_reader
+
+            tbl = _C.EngramTable()
+            heads = []
+            for h in range(self.head_start, head_end):
+                e = by_head.get(h)
+                if e is None:
+                    raise RuntimeError(f"strix ds41: Engram head {h} is not in the manifest of this node")
+                assert e["first_row"] == sum(head_sizes[:h]) and e["rows"] == head_sizes[h], (h, e)
+                hd = _C.EngramHead()
+                hd.path = e["path"]
+                hd.offset = int(e["offset"])
+                hd.rows = int(e["rows"])
+                hd.first_row = int(e["first_row"])
+                heads.append(hd)
+            tbl.heads = heads
+            self._n_local_heads = len(heads)
+            max_tok = int(os.environ.get("VLLM_STRIX_ENGRAM_MAX_TOKENS", "8192"))
+            threads = int(os.environ.get("VLLM_STRIX_ENGRAM_THREADS", "6"))
+            self._reader = _C.EngramReader([tbl], max_tok, threads)
+            self._reader_id = register_engram_reader(self._reader)
+            self._k7_max_tokens = max_tok
+            logger.info_once("strix ds41: Engram K7 graph-capturable reader (heads %d-%d of %d, max_tok=%d, threads=%d)",
+                             self.head_start, head_end - 1, self.n_hash_cols, max_tok, threads)
+        else:
+            for h in range(self.head_start, head_end):
+                e = by_head.get(h)
+                if e is None:
+                    raise RuntimeError(f"strix ds41: Engram head {h} is not in the manifest of this node")
+                assert e["first_row"] == sum(head_sizes[:h]) and e["rows"] == head_sizes[h], (h, e)
+                mm = np.memmap(e["path"], np.uint8, "r", offset=e["offset"], shape=(e["rows"], ROW))
+                self._heads.append((e["first_row"], e["rows"], mm))
+            self._n_local_heads = len(self._heads)
+            logger.info_once("strix ds41: Engram rows read from disk (heads %d-%d of %d per table, row264)",
+                             self.head_start, head_end - 1, self.n_hash_cols)
 
     @property
     def _uses_small_host_pages(self) -> bool:
@@ -98,6 +130,17 @@ class StrixEngramEmbedding(nn.Module):
             return
         if self.stub:
             out[:T].zero_()
+            return
+        if self._reader_id is not None:
+            P = self._n_local_heads
+            if T <= self._k7_max_tokens:
+                torch.ops.strix.engram_lookup(self._reader_id, 0, indices, self.head_start, out[:T])
+            else:
+                for s in range(0, T, self._k7_max_tokens):
+                    e = min(T, s + self._k7_max_tokens)
+                    torch.ops.strix.engram_lookup(self._reader_id, 0, indices[s:e], self.head_start, out[s:e])
+            if out.shape[1] > P:
+                out[:T, P:].zero_()
             return
         P = len(self._heads)
         idx = indices[:, self.head_start:self.head_start + P].to("cpu", torch.int64).numpy()

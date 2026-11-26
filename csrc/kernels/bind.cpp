@@ -365,6 +365,14 @@ void bind(py::module_& m) {
     a.do_mix = do_mix;
     mhc_seam(a, S(stream));
   });
+  m.def("indexer_logits", [](std::uintptr_t q, std::uintptr_t cache, std::uintptr_t w, std::uintptr_t ctx,
+                             bool ctx_per_row, std::uintptr_t bt, int bt_stride, int B, int next_n, int H, int D,
+                             int block_size, std::int64_t block_bytes, int max_len, bool shuffled,
+                             std::uintptr_t logits, std::uintptr_t stream) {
+    indexer_logits(P<const std::uint8_t>(q), P<const std::uint8_t>(cache), P<const float>(w),
+                   P<const std::int32_t>(ctx), ctx_per_row, P<const std::int32_t>(bt), bt_stride, B, next_n, H, D,
+                   block_size, block_bytes, max_len, shuffled, P<float>(logits), S(stream));
+  });
   m.def("mx_set_config", [](int gu_lpr, int gu_inf, int dn_lpr, int dn_inf, int dn_waves) {
     MxConfig c;
     c.gu_lpr = gu_lpr;

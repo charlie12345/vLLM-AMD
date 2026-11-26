@@ -8,6 +8,12 @@ from vllm.logger import init_logger
 logger = init_logger("vllm.strix.ds41")
 
 
+def _wo_a_fp8() -> bool:
+    from vllm_strix.ds41 import wo_a
+
+    return wo_a.ENABLED
+
+
 def register() -> None:
     if os.environ.get("VLLM_STRIX_DS41", "1") == "0":
         return
@@ -43,7 +49,7 @@ def register() -> None:
         method = maybe_lm_head(layer, method)  # INT8 output head (VLLM_STRIX_LMHEAD_W8=0 keeps BF16)
         # MXFP8 dense layers -> strix FP8 GEMV/dequant (wo_a stays: vLLM's inverse-RoPE einsum reads it as BF16)
         if (os.environ.get("VLLM_STRIX_DS41_W8", "1") == "1" and type(method).__name__ == "ModelOptLinearMethod"
-                and not prefix.endswith("wo_a") and getattr(method, "spec", None) is not None
+                and (not prefix.endswith("wo_a") or _wo_a_fp8()) and getattr(method, "spec", None) is not None
                 and method.spec.weight == kMxfp8Static):
             from vllm_strix.ds41.linear import StrixMxfp8LinearMethod
 
@@ -55,11 +61,12 @@ def register() -> None:
     from vllm_strix.ds41 import patches
 
     from vllm_strix.ds41.decode_gemv import patch_decode_gemv
-    from vllm_strix.ds41.dump import patch_dump
+    from vllm_strix.ds41.dump import patch_dump, patch_selfbench
     from vllm_strix.ds41.mhc import patch_mhc
+    from vllm_strix.ds41.wo_a import patch_wo_a
     from vllm_strix.ds41.engram import patch_engram
 
-    for fn in (patches.patch_decode_inv_rope, patches.patch_indexer, patch_engram, patch_dump, patch_decode_gemv, patch_mhc):
+    for fn in (patches.patch_decode_inv_rope, patches.patch_indexer, patches.patch_indexer_logits, patch_engram, patch_dump, patch_decode_gemv, patch_mhc, patch_wo_a, patch_selfbench):
         try:
             fn()
         except Exception as e:
