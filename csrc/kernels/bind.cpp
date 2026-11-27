@@ -118,6 +118,15 @@ void bind(py::module_& m) {
       pybind11::arg("fmt"), pybind11::arg("scale"), pybind11::arg("smode"), pybind11::arg("bn"), pybind11::arg("bk"),
       pybind11::arg("bias"), pybind11::arg("out"), pybind11::arg("out_stride"), pybind11::arg("M"), pybind11::arg("N"),
       pybind11::arg("K"), pybind11::arg("bf16"), pybind11::arg("stream"), pybind11::arg("ldw") = 0);
+  m.def("iq_dequant", [](int type, std::uintptr_t src, std::int64_t row_bytes, int rows, int K, std::uintptr_t out,
+                         std::uintptr_t stream) {
+    iq_dequant(type, P<const std::uint8_t>(src), row_bytes, rows, K, P<std::uint16_t>(out), S(stream));
+  }, "llama.cpp i-quant (IQ1_M=29, IQ2_XXS=16, IQ2_XS=17) rows -> bf16.");
+  m.def("iq_gemv", [](int type, std::uintptr_t x, std::int64_t x_stride, std::uintptr_t w, std::int64_t row_bytes,
+                      std::uintptr_t out, std::int64_t out_stride, int M, int N, int K, std::uintptr_t stream) {
+    iq_gemv(type, P<const std::uint16_t>(x), x_stride, P<const std::uint8_t>(w), row_bytes, P<std::uint16_t>(out),
+            out_stride, M, N, K, S(stream));
+  }, "i-quant weight GEMV for M <= 8 rows (bf16 activations/output).");
   m.def("w8_dequant", [](std::uintptr_t w, int fmt, std::uintptr_t scale, int smode, int bn, int bk, std::uintptr_t out,
                          int N, int K, bool bf16, std::uintptr_t stream, std::int64_t ldw) {
     w8_dequant(P<const std::uint8_t>(w), fmt, P<const float>(scale), smode, bn, bk, P<std::uint16_t>(out), N, K, bf16,

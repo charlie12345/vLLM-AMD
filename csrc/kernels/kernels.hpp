@@ -168,6 +168,12 @@ void moe_align_split(const std::int32_t* ids, int nv, int E, const std::int32_t*
                      std::int32_t* ntp_tail, int cap_tail_rows, int cap_full_rows, hipStream_t s);
 void w4_gemv(const W4Gemv& a, hipStream_t s);
 void w8_gemv(const W8Gemv& a, hipStream_t s);
+// llama.cpp i-quant weights (iq.hip): GGUF type ids
+constexpr int kIqIQ2XXS = 16, kIqIQ2XS = 17, kIqIQ1M = 29;
+void iq_dequant(int type, const std::uint8_t* src, std::int64_t row_bytes, int rows, int K, std::uint16_t* out,
+                hipStream_t s);
+void iq_gemv(int type, const std::uint16_t* x, std::int64_t x_stride, const std::uint8_t* w, std::int64_t row_bytes,
+             std::uint16_t* out, std::int64_t out_stride, int M, int N, int K, hipStream_t s);
 void w8_dequant(const std::uint8_t* w, int fmt, const float* scale, int smode, int bn, int bk, std::uint16_t* out,
                 int N, int K, bool bf16, hipStream_t s, std::int64_t ldw = 0);
 void moe_w4(const MoeW4& a, hipStream_t s);
