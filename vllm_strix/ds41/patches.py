@@ -128,36 +128,45 @@ def patch_indexer_logits() -> None:
     ops.rocm_fp8_paged_mqa_logits = rocm_fp8_paged_mqa_logits
 
     # Prefill indexer logits: vLLM's torch fallback materializes [H, M, N] fp32 (28+ GiB at 12K ctx,
-    # 136+ GiB at 64K ctx), which OOM-kills amd-halo on long prompts. Tile over (M, N) so peak
-    # scratch stays <= 64 MiB at any context length with exact parity.
+    # 136+ GiB at 64K ctx), which OOM-kills amd-halo on long prompts. Tile over (N, M) so peak
+    # scratch stays <= 64 MiB at any context length with exact parity, and reuse one flat output
+    # buffer across prefill chunks so varying (M, N) sizes do not fragment GTT up to 256K+.
     orig_prefill = ops.rocm_fp8_mqa_logits
     if not getattr(orig_prefill, "_strix", False):
+        _logits_buf: list[torch.Tensor | None] = [None]
+
         def _fp8_mqa_logits_tiled(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke):
             k_fp8, scale = kv
             M, H, _ = q.shape
             N = k_fp8.shape[0]
             device = q.device
-            out = torch.empty((M, N), dtype=torch.float32, device=device)
-            if M == 0 or N == 0:
-                return out
-            k_bf16 = k_fp8.to(torch.bfloat16)
+            need = M * N
+            if need == 0:
+                return torch.empty((M, N), dtype=torch.float32, device=device)
+            buf = _logits_buf[0]
+            if buf is None or buf.device != device or buf.numel() < need:
+                buf = torch.empty(need, dtype=torch.float32, device=device)
+                _logits_buf[0] = buf
+            out = buf[:need].view(M, N)
             q_bf16 = q.to(torch.bfloat16)
             s_flat = scale.reshape(-1)
             bm, bn = 64, 4096
-            for ms in range(0, M, bm):
-                me = min(ms + bm, M)
-                qm = q_bf16[ms:me].transpose(0, 1)  # [H, bm, D]
-                wm = weights[ms:me].transpose(0, 1).unsqueeze(-1)  # [H, bm, 1]
-                ks_m = cu_seqlen_ks[ms:me, None]
-                ke_m = cu_seqlen_ke[ms:me, None]
-                for ns in range(0, N, bn):
-                    ne = min(ns + bn, N)
-                    score = torch.matmul(qm, k_bf16[ns:ne].t()).float()
-                    score.mul_(s_flat[ns:ne])
+            for ns in range(0, N, bn):
+                ne = min(ns + bn, N)
+                kn_t = k_fp8[ns:ne].to(torch.bfloat16).t().contiguous()
+                sn = s_flat[ns:ne]
+                cols = torch.arange(ns, ne, device=device)[None, :]
+                for ms in range(0, M, bm):
+                    me = min(ms + bm, M)
+                    qm = q_bf16[ms:me].transpose(0, 1)  # [H, bm, D]
+                    wm = weights[ms:me].transpose(0, 1).unsqueeze(-1)  # [H, bm, 1]
+                    score = torch.matmul(qm, kn_t).float()
+                    score.mul_(sn)
                     score.relu_()
                     score.mul_(wm)
                     tile = score.sum(dim=0)
-                    cols = torch.arange(ns, ne, device=device)[None, :]
+                    ks_m = cu_seqlen_ks[ms:me, None]
+                    ke_m = cu_seqlen_ke[ms:me, None]
                     tile.masked_fill_((cols < ks_m) | (cols >= ke_m), float("-inf"))
                     out[ms:me, ns:ne] = tile
             return out
@@ -165,6 +174,29 @@ def patch_indexer_logits() -> None:
         _fp8_mqa_logits_tiled._strix = True
         ops.fp8_mqa_logits_torch = _fp8_mqa_logits_tiled
         ops.rocm_fp8_mqa_logits = _fp8_mqa_logits_tiled
+
+
+def patch_prefill_chunk_size() -> None:
+    """Cap DeepseekV4Attention.PREFILL_CHUNK_SIZE on non-CDNA GPUs (gfx1151).
+
+    Stock PREFILL_CHUNK_SIZE=4 reserves a (4, M, 512) bf16 gather workspace (~1.08 GiB at 256K)
+    even when max_num_seqs <= 2. Capping to 1 cuts that workspace 4x with identical outputs.
+    """
+    import os
+
+    from vllm.platforms import current_platform
+    if not current_platform.is_rocm():
+        return
+    from vllm.platforms.rocm import get_cdna_version
+    if get_cdna_version() in (3, 4):
+        return
+    chunk = int(os.environ.get("VLLM_STRIX_DS41_PREFILL_CHUNK", "1"))
+    if chunk <= 0:
+        return
+    from vllm.models.deepseek_v41 import attention as a
+    if getattr(a.DeepseekV4Attention, "PREFILL_CHUNK_SIZE", 4) > chunk:
+        a.DeepseekV4Attention.PREFILL_CHUNK_SIZE = chunk
+        logger.info("strix ds41: capped DeepseekV4Attention.PREFILL_CHUNK_SIZE to %d", chunk)
 
 
 def patch_decoder_replay() -> None:

@@ -38,8 +38,18 @@ case "${1:-}" in
       # FP8 dense rows that are a multiple of 4 KiB (wo_b K=8192, wo_a K=4096) padded by 128 B at load: no DRAM/MALL
       # channel aliasing in the GEMV (160 -> 220 GB/s; DSpark step -6%). DS41_W8_PAD=0 disables.
       export VLLM_STRIX_W8_PAD=${DS41_W8_PAD:-1}
+      # Bound prefill indexer logits buffer (reused across chunks in patches.py) and enable expandable
+      # HIP allocator segments so long prompts (up to 256K) never fragment GTT on amd-halo.
+      export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=${DS41_INDEXER_LOGITS_MB:-256}
+      export PYTORCH_HIP_ALLOC_CONF=${DS41_HIP_ALLOC_CONF:-expandable_segments:True}
+      # Opt-in calibrated GPTQ INT4 dense weights (DS41_DENSE4=gptq -> bench/ds41/gptq, KLD 0.023, ~12% faster decode).
+      if [ "${DS41_DENSE4:-}" = gptq ]; then
+        export VLLM_STRIX_DS41_DENSE4=gptq:/home/caf/vllm-strix/bench/ds41/gptq
+      elif [ -n "${DS41_DENSE4:-}" ]; then
+        export VLLM_STRIX_DS41_DENSE4=$DS41_DENSE4
+      fi
       MODEL=$DS41
-      ARGS="--served-model-name $NAME --max-model-len ${DS41_MAXLEN:-65536} --max-num-seqs 2 --max-num-batched-tokens ${DS41_MNBT:-2048} \
+      ARGS="--served-model-name $NAME --max-model-len ${DS41_MAXLEN:-262144} --max-num-seqs 2 --max-num-batched-tokens ${DS41_MNBT:-2048} \
 --kv-cache-memory-bytes 2147483648 --limit-mm-per-prompt '{\"image\":${DS41_IMAGES:-2}}' --mm-encoder-tp-mode ${DS41_MM_TP:-data} --mm-encoder-attn-backend ${DS41_MM_ATTN:-TRITON_ATTN} --safetensors-load-strategy eager \
 --enable-auto-tool-choice --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41 \
 --override-generation-config '{\"temperature\":0.6,\"top_p\":0.95}' --distributed-timeout-seconds 7200"
