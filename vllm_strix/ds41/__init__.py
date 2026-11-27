@@ -65,8 +65,9 @@ def register() -> None:
     from vllm_strix.ds41.mhc import patch_mhc
     from vllm_strix.ds41.wo_a import patch_wo_a
     from vllm_strix.ds41.engram import patch_engram
+    from vllm_strix.ds41.dfly_w8 import patch_dfly_w8
 
-    for fn in (patches.patch_decode_inv_rope, patches.patch_indexer, patches.patch_indexer_logits, patches.patch_decoder_replay, patches.patch_reasoning_effort_aliases, patch_engram, patch_dump, patch_decode_gemv, patch_mhc, patch_wo_a, patch_selfbench):
+    for fn in (patches.patch_decode_inv_rope, patches.patch_indexer, patches.patch_indexer_logits, patches.patch_decoder_replay, patches.patch_reasoning_effort_aliases, patch_engram, patch_dump, patch_decode_gemv, patch_mhc, patch_wo_a, patch_selfbench, patch_dfly_w8):
         try:
             fn()
         except Exception as e:

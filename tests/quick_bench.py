@@ -2,6 +2,7 @@
 """Short speed probe: prefill TTFT at one length and plain decode tok/s (token-id prompts, ignore_eos).
   python3 quick_bench.py URL [prefill_len] [decode_tokens]"""
 import json
+import os
 import random
 import sys
 import time
@@ -13,7 +14,7 @@ PLEN = int(sys.argv[2]) if len(sys.argv) > 2 else 2048
 NDEC = int(sys.argv[3]) if len(sys.argv) > 3 else 128
 DCTX = int(sys.argv[4]) if len(sys.argv) > 4 else 32
 model = requests.get(f"{URL}/v1/models", timeout=10).json()["data"][0]["id"]
-rnd = random.Random(0)
+rnd = random.Random(int(os.environ.get("QB_SEED", "0")))  # vary per run in one server: same prompt = prefix-cache hit
 
 
 def run(n_prompt, n_out):

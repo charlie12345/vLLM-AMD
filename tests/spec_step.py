@@ -9,7 +9,13 @@ import urllib.request
 
 URL = sys.argv[1] if len(sys.argv) > 1 else "http://localhost:8080"
 N = int(sys.argv[2]) if len(sys.argv) > 2 else 400
-PROMPTS = {"code": "Write a complete Python implementation of a binary search tree class with insert, delete, search and "
+LONG_SRC = open("/usr/lib/python3.14/argparse.py", encoding="utf-8").read()[:26000]
+PROMPTS = {"long-code": "Here is a Python module:\n\n" + LONG_SRC + "\n\nWrite a new subclass of ArgumentParser "
+                        "named StrictParser that rejects abbreviated long options and duplicate flags, using the "
+                        "helpers defined above. Output code only.",
+           "long-qa": "Here is a Python module:\n\n" + LONG_SRC + "\n\nExplain step by step how parse_known_args "
+                      "processes the command line in this module, naming the functions involved.",
+           "code": "Write a complete Python implementation of a binary search tree class with insert, delete, search and "
                    "in-order traversal, with docstrings. Output code only.",
            "prose": "Write a detailed essay about the history of the printing press and its effect on European society."}
 
