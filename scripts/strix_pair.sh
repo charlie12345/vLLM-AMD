@@ -7,7 +7,7 @@
 #   strix_pair.sh down
 set -euo pipefail
 
-VPY=/home/caf/vllm-usb4/venv/bin/python
+VPY=${VPY:-/home/caf/vllm-usb4/venv/bin/python}
 ROCM=/home/caf/rocm10.2/lib/python3.12/site-packages/_rocm_sdk_devel
 MASTER=${MASTER:-192.168.68.68}
 PORT=${PORT:-8000}
