@@ -22,10 +22,162 @@ logger = init_logger("vllm.strix.ds41")
 
 
 def patch_decode_inv_rope() -> None:
+    """Fix decode inverse-RoPE on gfx1151 (non-CDNA), with opt-in split-K sparse MLA decode.
+
+    On architectures other than gfx942/gfx950, vLLM's _rocm_sparse_attn_decode_ragged_triton
+    returns early via a single-pass kernel that skips fused inverse-RoPE, yet
+    rocm_sparse_attn_decode still reports every decode row as rotated. By default
+    (VLLM_STRIX_DS41_SPLITK=0), clear inv_rope_positions so the caller's 1.6 us standalone
+    inverse-RoPE covers those rows cleanly (fastest across short/SWA-only and mixed decode
+    where single-pass averages 84 us). Set VLLM_STRIX_DS41_SPLITK=1 to opt into pure-Triton
+    split-K + fused inverse-RoPE (tuned for 80 WGs on gfx1151, 1.6-2.25x faster on standalone
+    full SWA=128+TopK=512 sparse layers).
+    """
+    import os
+
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as ops
 
     if getattr(ops, "_ON_GFX942", False) or getattr(ops, "_ON_GFX950", False):
         return
+
+    if os.environ.get("VLLM_STRIX_DS41_SPLITK", "0") == "1":
+        orig_ragged = ops._rocm_sparse_attn_decode_ragged_triton
+        if getattr(orig_ragged, "_strix_splitk", False):
+            return
+
+        def _rocm_sparse_attn_decode_ragged_triton_splitk(
+            q,
+            main_cache,
+            main_indices,
+            main_indptr,
+            scale,
+            attn_sink,
+            nope_head_dim,
+            rope_head_dim,
+            extra_cache=None,
+            extra_indices=None,
+            extra_indptr=None,
+            out=None,
+            extra_cache_nan_free=False,
+            adaptive_splits=False,
+            inv_rope_positions=None,
+            inv_rope_cos_sin_cache=None,
+            out_mxfp8=None,
+        ):
+            if out_mxfp8 is not None or extra_cache_nan_free:
+                return orig_ragged(
+                    q, main_cache, main_indices, main_indptr, scale, attn_sink,
+                    nope_head_dim, rope_head_dim, extra_cache=extra_cache,
+                    extra_indices=extra_indices, extra_indptr=extra_indptr, out=out,
+                    extra_cache_nan_free=extra_cache_nan_free,
+                    adaptive_splits=adaptive_splits,
+                    inv_rope_positions=inv_rope_positions,
+                    inv_rope_cos_sin_cache=inv_rope_cos_sin_cache,
+                    out_mxfp8=out_mxfp8,
+                )
+            import triton
+            from vllm.platforms import current_platform
+
+            main_indices = ops._as_int32_contiguous_1d(main_indices)
+            main_indptr = ops._as_int32_contiguous_1d(main_indptr)
+            has_attn_sink = attn_sink is not None
+            if attn_sink is None:
+                attn_sink = torch.empty(1, device=q.device, dtype=torch.float32)
+            else:
+                attn_sink = attn_sink.contiguous()
+            num_queries, num_heads, head_dim = q.shape
+            has_extra = (
+                extra_cache is not None
+                and extra_indices is not None
+                and extra_indptr is not None
+            )
+            if has_extra:
+                extra_indices = ops._as_int32_contiguous_1d(extra_indices)
+                extra_indptr = ops._as_int32_contiguous_1d(extra_indptr)
+            else:
+                out_res = orig_ragged(
+                    q, main_cache, main_indices, main_indptr, scale, attn_sink,
+                    nope_head_dim, rope_head_dim, out=out,
+                )
+                if inv_rope_positions is not None:
+                    ops.rocm_inverse_rope_rows_(
+                        out_res, inv_rope_positions, inv_rope_cos_sin_cache, rope_head_dim
+                    )
+                return out_res
+            if out is None:
+                out = torch.empty_like(q, dtype=torch.bfloat16)
+
+            block_h = 16
+            block_k = 32
+            heads_blocks = triton.cdiv(num_heads, block_h)
+            nope_block = triton.next_power_of_2(nope_head_dim)
+            comb_dim = nope_head_dim + rope_head_dim
+            is_fnuz = current_platform.is_fp8_fnuz()
+
+            inv_q = 1.0 / max(1, num_queries)
+            avg_main_len = main_indices.numel() * inv_q
+            avg_extra_len = (extra_indices.numel() * inv_q) if has_extra else 0.0
+            # On RDNA 3.5 (gfx1151), multi_processor_count reports WGPs (20), each containing
+            # 2 CUs (40 CUs total) that each run 2+ 4-warp workgroups concurrently (~80 WGs).
+            # Stock _decode_num_splits targets 1 WG per reported WGP, which under-splits T=5
+            # speculative verify to s=2 (466 us vs 209 us at s=8). Target 4 * WGP = 80 WGs
+            # with power-of-2 splits (even division + zero SPLITS_PAD waste), capped by available
+            # K blocks so very short prompts do not over-split.
+            base = max(1, num_queries * heads_blocks)
+            target_wgs = max(1, ops._decode_cu_count() * 4)
+            max_by_cu = max(1, min(16, target_wgs // base))
+            total_k_blocks = max(
+                1,
+                int((avg_main_len + block_k - 1) // block_k)
+                + (int((avg_extra_len + block_k - 1) // block_k) if has_extra else 0),
+            )
+            limit = min(max_by_cu, total_k_blocks)
+            num_splits = 1 << (limit.bit_length() - 1)
+
+            part_m = torch.empty((num_queries, num_splits, num_heads), dtype=torch.float32, device=q.device)
+            part_l = torch.empty_like(part_m)
+            part_acc = torch.empty((num_queries, num_splits, num_heads, comb_dim), dtype=torch.float32, device=q.device)
+
+            ops._sparse_attn_decode_partial_kernel[(num_queries, num_splits, heads_blocks)](
+                q, main_cache, main_indices, main_indptr,
+                extra_cache, extra_indices, extra_indptr,
+                part_m, part_l, part_acc,
+                q.stride(0), q.stride(1),
+                main_cache.stride(0), extra_cache.stride(0),
+                part_m.stride(0), part_m.stride(1),
+                part_acc.stride(0), part_acc.stride(1), part_acc.stride(2),
+                main_cache.shape[0] * main_cache.shape[1],
+                extra_cache.shape[0] * extra_cache.shape[1],
+                main_cache.shape[1], extra_cache.shape[1],
+                scale, num_heads,
+                HAS_EXTRA=has_extra, NOPE_DIM=nope_head_dim, NOPE_BLOCK=nope_block,
+                ROPE_DIM=rope_head_dim, IS_FNUZ_MAIN=is_fnuz, IS_FNUZ_EXTRA=False,
+                BLOCK_H=block_h, BLOCK_K=block_k, NUM_SPLITS=num_splits,
+                NUM_STAGES=1, num_warps=4,
+            )
+
+            fuse_inv_rope = inv_rope_positions is not None
+            ops._sparse_attn_decode_reduce_kernel[(num_queries, num_heads)](
+                part_m, part_l, part_acc, attn_sink, out,
+                inv_rope_positions, inv_rope_cos_sin_cache, None,
+                out.stride(0), out.stride(1), 0, head_dim // 32,
+                part_m.stride(0), part_m.stride(1),
+                part_acc.stride(0), part_acc.stride(1), part_acc.stride(2),
+                inv_rope_cos_sin_cache.stride(0) if inv_rope_cos_sin_cache is not None else 0,
+                num_heads,
+                HAS_ATTN_SINK=has_attn_sink, ADAPTIVE_SPLITS=False,
+                COMB_DIM=comb_dim, BLOCK_H=1, NUM_SPLITS=num_splits,
+                SPLITS_PAD=triton.next_power_of_2(num_splits),
+                FUSE_INV_ROPE=fuse_inv_rope, NOPE=nope_head_dim,
+                HALF=rope_head_dim // 2, QUANT_OUT=False, num_warps=4,
+            )
+            return out
+
+        _rocm_sparse_attn_decode_ragged_triton_splitk._strix_splitk = True
+        ops._rocm_sparse_attn_decode_ragged_triton = _rocm_sparse_attn_decode_ragged_triton_splitk
+        logger.info("strix ds41: enabled split-K + fused inverse-RoPE sparse MLA decode on gfx1151")
+        return
+
     orig = ops.rocm_sparse_attn_decode
     if getattr(orig, "_strix", False):
         return
@@ -128,16 +280,81 @@ def patch_indexer_logits() -> None:
     ops.rocm_fp8_paged_mqa_logits = rocm_fp8_paged_mqa_logits
 
     # Prefill indexer logits: vLLM's torch fallback materializes [H, M, N] fp32 (28+ GiB at 12K ctx,
-    # 136+ GiB at 64K ctx), which OOM-kills amd-halo on long prompts. Tile over (N, M) so peak
-    # scratch stays <= 64 MiB at any context length with exact parity, and reuse one flat output
-    # buffer across prefill chunks so varying (M, N) sizes do not fragment GTT up to 256K+.
+    # 136+ GiB at 64K ctx), which OOM-kills amd-halo on long prompts, and tiled PyTorch matmul+elementwise
+    # passes thrash ~19 GB/layer of HBM traffic (~54 ms/layer at 8K, ~215 ms/layer at 32K).
+    # Use a fused Triton BF16-WMMA kernel that keeps [H, BN] scores in registers (zero [H, M, N] memory
+    # traffic + in-kernel causal tile skipping -> 12-15x faster) while reusing one flat output buffer
+    # across prefill chunks so varying (M, N) sizes do not fragment GTT up to 256K+.
     orig_prefill = ops.rocm_fp8_mqa_logits
     if not getattr(orig_prefill, "_strix", False):
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _mqa_logits_bf16_kernel(
+            Q, K, S, W, KS, KE, OUT,
+            stride_qm, stride_qh,
+            stride_kn,
+            stride_wm,
+            stride_om,
+            M, N,
+            H: tl.constexpr, H_PAD: tl.constexpr, D: tl.constexpr,
+            BM: tl.constexpr, BN: tl.constexpr,
+        ):
+            pid_m = tl.program_id(0)
+            pid_n = tl.program_id(1)
+            m0 = pid_m * BM
+            n0 = pid_n * BN
+
+            offs_m = m0 + tl.arange(0, BM)
+            offs_n = n0 + tl.arange(0, BN)
+            m_mask = offs_m < M
+            n_mask = offs_n < N
+
+            ks = tl.load(KS + offs_m, mask=m_mask, other=N)
+            ke = tl.load(KE + offs_m, mask=m_mask, other=0)
+            max_ke = tl.max(ke, axis=0)
+            min_ks = tl.min(ks, axis=0)
+            if (n0 >= max_ke) | (n0 + BN <= min_ks):
+                neg_inf = tl.full((BM, BN), float("-inf"), dtype=tl.float32)
+                tl.store(OUT + offs_m[:, None] * stride_om + offs_n[None, :], neg_inf,
+                         mask=m_mask[:, None] & n_mask[None, :])
+                return
+
+            offs_d = tl.arange(0, D)
+            offs_h = tl.arange(0, H_PAD)
+            h_mask = offs_h < H
+
+            k_tile = tl.load(K + offs_n[:, None] * stride_kn + offs_d[None, :],
+                             mask=n_mask[:, None], other=0.0)
+            k_t = tl.trans(k_tile)  # [D, BN]
+            s_tile = tl.load(S + offs_n, mask=n_mask, other=0.0)  # [BN]
+
+            for mi in range(BM):
+                m = m0 + mi
+                if m < M:
+                    ks_i = tl.load(KS + m)
+                    ke_i = tl.load(KE + m)
+                    if (n0 >= ke_i) | (n0 + BN <= ks_i):
+                        neg = tl.full((BN,), float("-inf"), dtype=tl.float32)
+                        tl.store(OUT + m * stride_om + offs_n, neg, mask=n_mask)
+                    else:
+                        q_m = tl.load(Q + m * stride_qm + offs_h[:, None] * stride_qh + offs_d[None, :],
+                                      mask=h_mask[:, None], other=0.0)  # [H_PAD, D] bf16
+                        w_m = tl.load(W + m * stride_wm + offs_h, mask=h_mask, other=0.0)  # [H_PAD] fp32
+                        scores = tl.dot(q_m, k_t, out_dtype=tl.float32)  # [H_PAD, BN]
+                        scores = tl.maximum(scores * s_tile[None, :], 0.0)
+                        acc = tl.sum(scores * w_m[:, None], axis=0)  # [BN]
+                        valid = (offs_n >= ks_i) & (offs_n < ke_i)
+                        acc = tl.where(valid, acc, float("-inf"))
+                        tl.store(OUT + m * stride_om + offs_n, acc, mask=n_mask)
+
         _logits_buf: list[torch.Tensor | None] = [None]
+        _use_triton_mqa = os.environ.get("VLLM_STRIX_DS41_MQA_TRITON", "1") == "1"
 
         def _fp8_mqa_logits_tiled(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke):
             k_fp8, scale = kv
-            M, H, _ = q.shape
+            M, H, D = q.shape
             N = k_fp8.shape[0]
             device = q.device
             need = M * N
@@ -148,8 +365,26 @@ def patch_indexer_logits() -> None:
                 buf = torch.empty(need, dtype=torch.float32, device=device)
                 _logits_buf[0] = buf
             out = buf[:need].view(M, N)
-            q_bf16 = q.to(torch.bfloat16)
-            s_flat = scale.reshape(-1)
+            q_bf16 = q.to(torch.bfloat16).contiguous()
+            s_flat = scale.reshape(-1).contiguous()
+            if _use_triton_mqa and H <= 64 and D <= 128 and (D & (D - 1)) == 0 and D >= 16:
+                k_bf16 = k_fp8.to(torch.bfloat16).contiguous()
+                w = weights.contiguous()
+                bm = 16
+                bn = 128 if H <= 32 else 64
+                h_pad = max(16, triton.next_power_of_2(H))
+                grid = (triton.cdiv(M, bm), triton.cdiv(N, bn))
+                _mqa_logits_bf16_kernel[grid](
+                    q_bf16, k_bf16, s_flat, w, cu_seqlen_ks, cu_seqlen_ke, out,
+                    q_bf16.stride(0), q_bf16.stride(1),
+                    k_bf16.stride(0),
+                    w.stride(0),
+                    out.stride(0),
+                    M, N,
+                    H=H, H_PAD=h_pad, D=D,
+                    BM=bm, BN=bn, num_warps=4,
+                )
+                return out
             bm, bn = 64, 4096
             for ns in range(0, N, bn):
                 ne = min(ns + bn, N)
