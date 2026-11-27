@@ -29,8 +29,9 @@ case "${1:-}" in
       SPEC_K=${DS41_SPEC_K:-4}
       # decoder SWA bounded replay incl. attention side (layers 21-39 prefill only the last 128 tokens): ~1.8x prefill
       export VLLM_STRIX_DS41_REPLAY=${DS41_REPLAY:-2}
-      # spec verify rows (5 x 5120 bf16 = 51 KB) on the fused one-kernel all-reduce: -5..7% per decode step
-      export VLLM_STRIX_USB4_FUSED_MAX=${DS41_USB4_FUSED_MAX:-65536}
+      # fused one-kernel all-reduce cutoff (bytes). 64 KB (spec verify rows on the fused path) measured equal to
+      # 16 KB once both are warmed up (2026-11-27): keep the C++ default unless DS41_USB4_FUSED_MAX is set.
+      [ -n "${DS41_USB4_FUSED_MAX:-}" ] && export VLLM_STRIX_USB4_FUSED_MAX=$DS41_USB4_FUSED_MAX
       MODEL=$DS41
       ARGS="--served-model-name $NAME --max-model-len 65536 --max-num-seqs 2 --max-num-batched-tokens ${DS41_MNBT:-2048} \
 --kv-cache-memory-bytes 2147483648 --limit-mm-per-prompt '{\"image\":0}' --safetensors-load-strategy eager \
