@@ -88,6 +88,7 @@ class Channel {
   int progress_cpu_ = -1;
   unsigned max_blocks_ = 80;
   bool fused_small_ = true;
+  std::size_t fused_max_ = 16384;
   std::uint64_t wall_khz_ = 100000;
 
   HostCtl* ctl_ = nullptr;

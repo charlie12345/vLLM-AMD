@@ -175,7 +175,24 @@ __global__ void allreduce_small_kernel(typename E::bits* __restrict__ out, const
   }
   __syncthreads();
   if (!wait_rx(ctl, st, timeout_ticks)) return;
-  for (std::uint64_t i = threadIdx.x; i < n; i += blockDim.x) out[i] = E::store(E::load(a[i]) + E::load(rx[i]));
+  // 16-byte loads from the uncached RX buffer (element loads are slow once messages exceed a few KiB)
+  constexpr int kPer = 16 / sizeof(typename E::bits);
+  const bool aligned = ((reinterpret_cast<std::uintptr_t>(out) | reinterpret_cast<std::uintptr_t>(a)) & 15u) == 0;
+  const std::uint64_t nvec = aligned ? n / kPer : 0;
+  const uint4* r4 = reinterpret_cast<const uint4*>(rx);
+  uint4* o4 = reinterpret_cast<uint4*>(out);
+  for (std::uint64_t i = threadIdx.x; i < nvec; i += blockDim.x) {
+    const uint4 av = s4[i], rv = r4[i];
+    uint4 ov;
+    const auto* ae = reinterpret_cast<const typename E::bits*>(&av);
+    const auto* re = reinterpret_cast<const typename E::bits*>(&rv);
+    auto* oe = reinterpret_cast<typename E::bits*>(&ov);
+#pragma unroll
+    for (int k = 0; k < kPer; ++k) oe[k] = E::store(E::load(ae[k]) + E::load(re[k]));
+    o4[i] = ov;
+  }
+  for (std::uint64_t i = nvec * kPer + threadIdx.x; i < n; i += blockDim.x)
+    out[i] = E::store(E::load(a[i]) + E::load(rx[i]));
 }
 
 // Decode all-reduce fused with the residual add and RMSNorm that follow it (vLLM's native
@@ -348,6 +365,7 @@ void Channel::init_buffers() {
   progress_cpu_ = env_int("VLLM_STRIX_USB4_PROGRESS_CPU", -1);
   max_blocks_ = static_cast<unsigned>(env_int("VLLM_STRIX_USB4_MAX_BLOCKS", 80));
   fused_small_ = env_int("VLLM_STRIX_USB4_FUSED_SMALL", 1) != 0;
+  fused_max_ = static_cast<std::size_t>(env_int("VLLM_STRIX_USB4_FUSED_MAX", 16384));  // bytes; spec verify rows exceed 16 KiB
   const unsigned coherent = hipHostMallocMapped | hipHostMallocCoherent;
   check(hipHostMalloc(reinterpret_cast<void**>(&ctl_), sizeof(HostCtl), coherent), "hipHostMalloc ctl");
   std::memset(ctl_, 0, sizeof(HostCtl));
@@ -474,7 +492,7 @@ void Channel::all_reduce(void* out, const void* in, std::size_t numel, int dtype
     const std::size_t n = std::min(per_chunk, numel - off);
     const auto* a = static_cast<const std::uint8_t*>(in) + off * esize;
     auto* o = static_cast<std::uint8_t*>(out) + off * esize;
-    if (n * esize <= 16384 && fused_small_ && !split_wait) {  // decode: one fused single-block kernel
+    if (n * esize <= fused_max_ && fused_small_ && !split_wait) {  // decode: one fused single-block kernel
       switch (dtype) {
         case kBF16:
           hipLaunchKernelGGL(allreduce_small_kernel<BF16>, dim3(1), dim3(256), 0, s, reinterpret_cast<std::uint16_t*>(o),
