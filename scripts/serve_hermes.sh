@@ -38,6 +38,8 @@ case "${1:-}" in
       # DS41_PROF_DIR=dir: torch profiler (/start_profile, /stop_profile), GPU-only, no stacks. A full CPU+stack trace
       # of a 4K prefill OOM-killed rank 0 (2026-11-26); keep profiled runs short
       [ -n "${DS41_PROF_DIR:-}" ] && ARGS="$ARGS --profiler-config '{\"profiler\":\"torch\",\"torch_profiler_dir\":\"$DS41_PROF_DIR\",\"torch_profiler_with_stack\":false,\"torch_profiler_activities\":[\"CUDA\"]}'"
+      # DS41_EXTRA_ARGS: appended verbatim (e.g. --enforce-eager for in-process checks)
+      [ -n "${DS41_EXTRA_ARGS:-}" ] && ARGS="$ARGS $DS41_EXTRA_ARGS"
       # DS41_SPEC_JSON='{...}': explicit speculative config (e.g. DFly2), overrides DS41_SPEC_K
       if [ -n "${DS41_SPEC_JSON:-}" ]; then ARGS="$ARGS --speculative-config '$DS41_SPEC_JSON'"; SPEC_K=0; fi
       [ "$SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"dspark\",\"model\":\"$DS41_DSPARK\",\"num_speculative_tokens\":$SPEC_K,\"enable_adaptive_verification\":${DS41_SPEC_ADAPTIVE:-true}}'"

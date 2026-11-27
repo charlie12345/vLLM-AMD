@@ -70,6 +70,26 @@ def patch_decode_gemv() -> None:
         forward._strix = True
         GateLinear.forward = forward
 
+    # Unquantized BF16 linears at decode/verify batch sizes (compressor wkv/wgate, indexer weights_proj/wk, ...):
+    # hipBLASLt picks poor kernels for M <= 8 on gfx1151; strix::gemv_skinny streams the weight once.
+    if os.environ.get("VLLM_STRIX_DS41_BF16_SKINNY", "0") == "1":
+        from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+        if not getattr(UnquantizedLinearMethod.apply, "_strix", False):
+            orig_apply = UnquantizedLinearMethod.apply
+
+            def apply(self, layer, x, bias=None):
+                w = layer.weight
+                if (bias is None and x.dtype == torch.bfloat16 and w.dtype == torch.bfloat16 and w.dim() == 2
+                        and x.shape[-1] == w.shape[1] and w.shape[1] % 256 == 0):
+                    x2 = x.reshape(-1, x.shape[-1])
+                    if 0 < x2.shape[0] <= SKINNY_MAX_M:
+                        return torch.ops.strix.gemv_skinny(x2, w, True).reshape(*x.shape[:-1], w.shape[0])
+                return orig_apply(self, layer, x, bias)
+
+            apply._strix = True
+            UnquantizedLinearMethod.apply = apply
+
     from vllm.models.deepseek_v41.amd import model as am
 
     cls = am.DeepseekV41LLMForCausalLM
