@@ -47,6 +47,7 @@ template <>
 struct Fmt<false> {  // f16
   static constexpr std::uint32_t magic = 0x64006400u;  // 1024 + n
   static constexpr std::uint32_t base = 0x6400u;
+  template <bool X_F16 = true>
   __device__ static inline float dot(std::uint32_t a, std::uint32_t b, float c) {
     return __builtin_amdgcn_fdot2(__builtin_bit_cast(h2, a), __builtin_bit_cast(h2, b), c, false);
   }
@@ -57,18 +58,24 @@ struct Fmt<false> {  // f16
   __device__ static inline std::uint16_t from_f(float v) { return __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(v)); }
 };
 template <>
-struct Fmt<true> {  // bf16
-  static constexpr std::uint32_t magic = 0x43004300u;  // 128 + n
-  static constexpr std::uint32_t base = 0x4300u;
+struct Fmt<true> {  // bf16 activations/scales/outputs; weights unpacked as exact f16 (n - z) via v_pk_sub_f16
+  static constexpr std::uint32_t magic = 0x64006400u;  // 1024 + n in f16
+  static constexpr std::uint32_t base = 0x6400u;
+  template <bool X_F16 = false>
   __device__ static inline float dot(std::uint32_t a, std::uint32_t b, float c) {
-    return __builtin_amdgcn_fdot2_f32_bf16(__builtin_bit_cast(b2, a), __builtin_bit_cast(b2, b), c, false);
+    if constexpr (X_F16) {
+      return __builtin_amdgcn_fdot2(__builtin_bit_cast(h2, a), __builtin_bit_cast(h2, b), c, false);
+    } else {
+      // Normal bf16 in [2^-14, 65504] has 7-bit mantissa and converts to f16 (10-bit mantissa) exactly.
+      const float f0 = __uint_as_float(b << 16);
+      const float f1 = __uint_as_float(b & 0xFFFF0000u);
+      std::uint32_t bh;
+      asm("v_cvt_pkrtz_f16_f32 %0, %1, %2" : "=v"(bh) : "v"(f0), "v"(f1));
+      return __builtin_amdgcn_fdot2(__builtin_bit_cast(h2, a), __builtin_bit_cast(h2, bh), c, false);
+    }
   }
   __device__ static inline std::uint32_t sub(std::uint32_t a, std::uint32_t zz) {
-    // (128+n) - (128+z) is exact in bf16 for n,z in 0..15; do it in f32 and repack.
-    const float a0 = __uint_as_float(a << 16), a1 = __uint_as_float(a & 0xFFFF0000u);
-    const float z0 = __uint_as_float(zz << 16);
-    const std::uint32_t r0 = __float_as_uint(a0 - z0) >> 16, r1 = __float_as_uint(a1 - z0) & 0xFFFF0000u;
-    return r0 | r1;
+    return __builtin_bit_cast(std::uint32_t, __builtin_bit_cast(h2, a) - __builtin_bit_cast(h2, zz));
   }
   __device__ static inline float to_f(std::uint16_t v) { return __uint_as_float(static_cast<std::uint32_t>(v) << 16); }
   __device__ static inline std::uint16_t from_f(float v) {
@@ -94,7 +101,7 @@ __device__ inline int zero_of(const std::uint8_t* zeros, int zmode, std::int64_t
 }
 
 // Partial dot of one 32-element stretch of a weight row with MT activation rows.
-template <bool BF, int MT>
+template <bool BF, int MT, bool X_F16 = false>
 __device__ inline void dot32(const uint4 wv, std::uint32_t zz, float scale, const std::uint16_t* const* xrow,
                              int k0, int mcount, float* acc) {
   std::uint32_t wq[16];
@@ -114,10 +121,10 @@ __device__ inline void dot32(const uint4 wv, std::uint32_t zz, float scale, cons
 #pragma unroll
     for (int v = 0; v < 4; ++v) {
       const uint4 xv = xp[v];
-      part = Fmt<BF>::dot(wq[v * 4 + 0], xv.x, part);
-      part = Fmt<BF>::dot(wq[v * 4 + 1], xv.y, part);
-      part = Fmt<BF>::dot(wq[v * 4 + 2], xv.z, part);
-      part = Fmt<BF>::dot(wq[v * 4 + 3], xv.w, part);
+      part = Fmt<BF>::template dot<X_F16>(wq[v * 4 + 0], xv.x, part);
+      part = Fmt<BF>::template dot<X_F16>(wq[v * 4 + 1], xv.y, part);
+      part = Fmt<BF>::template dot<X_F16>(wq[v * 4 + 2], xv.z, part);
+      part = Fmt<BF>::template dot<X_F16>(wq[v * 4 + 3], xv.w, part);
     }
     acc[m] += part * scale;
   }
@@ -144,7 +151,7 @@ __device__ inline uint4 load_stream(const std::uint8_t* p) {
 }
 
 // NR rows (sharing the same activations) against MT tokens; acc[r*MT + m].
-template <bool BF, int MT, int NR, int LPR>
+template <bool BF, int MT, int NR, int LPR, bool X_F16 = false>
 __device__ inline void rows_dot(const std::uint8_t* const* w_row, const std::uint16_t* const* s_row,
                                 const std::uint8_t* zeros, int zmode, std::int64_t z_e, const int* n, int K, int G,
                                 const std::uint16_t* const* xrow, int mcount, int lane, float* acc) {
@@ -180,7 +187,8 @@ __device__ inline void rows_dot(const std::uint8_t* const* w_row, const std::uin
       const int k0 = kb + u * kstep;
       if (k0 < K) {
 #pragma unroll
-        for (int r = 0; r < NR; ++r) dot32<BF, MT>(wv[r][u], zz[r][u], sc[r][u], xrow, k0, mcount, acc + r * MT);
+        for (int r = 0; r < NR; ++r)
+          dot32<BF, MT, X_F16>(wv[r][u], zz[r][u], sc[r][u], xrow, k0, mcount, acc + r * MT);
       }
     }
   }
@@ -222,14 +230,14 @@ __device__ inline void rows_dot_x(const std::uint8_t* const* w_row, const std::u
   }
 }
 
-template <bool BF, int MT, int LPR>
+template <bool BF, int MT, int LPR, bool X_F16 = false>
 __device__ inline void row_dot(const std::uint8_t* __restrict__ w_row, const std::uint16_t* __restrict__ s_row,
                                const std::uint8_t* zeros, int zmode, std::int64_t z_e, int n, int K, int G,
                                const std::uint16_t* const* xrow, int mcount, int lane, float* acc) {
   const std::uint8_t* w1[1] = {w_row};
   const std::uint16_t* s1[1] = {s_row};
   const int n1[1] = {n};
-  rows_dot<BF, MT, 1, LPR>(w1, s1, zeros, zmode, z_e, n1, K, G, xrow, mcount, lane, acc);
+  rows_dot<BF, MT, 1, LPR, X_F16>(w1, s1, zeros, zmode, z_e, n1, K, G, xrow, mcount, lane, acc);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -244,12 +252,12 @@ __device__ inline const std::uint16_t* stage_row(const std::uint16_t* src, int n
   return reinterpret_cast<const std::uint16_t*>(lds);
 }
 
-template <bool BF, int MT, int LPR, bool XL = false>
+template <bool BF, int MT, int LPR, bool XL = false, bool X_F16 = false>
 __global__ __launch_bounds__(kThreads) void w4_gemv_kernel(
     const std::uint16_t* __restrict__ x, std::int64_t x_stride, const std::uint8_t* __restrict__ w,
     const std::uint16_t* __restrict__ scales, const std::uint8_t* __restrict__ zeros, int zmode,
     const std::uint16_t* __restrict__ bias, std::uint16_t* __restrict__ out, std::int64_t out_stride, int M, int N,
-    int K, int G) {
+    int K, int G, std::int64_t ldw) {
   constexpr int rows_per_block = (kThreads / 32) * (32 / LPR);
   const int lane = threadIdx.x % LPR;
   const int n = blockIdx.x * rows_per_block + threadIdx.x / LPR;
@@ -266,8 +274,8 @@ __global__ __launch_bounds__(kThreads) void w4_gemv_kernel(
 #pragma unroll
   for (int m = 0; m < MT; ++m) acc[m] = 0.f;
   if (n < N) {
-    row_dot<BF, MT, LPR>(w + static_cast<std::int64_t>(n) * (K / 2), scales + static_cast<std::int64_t>(n) * (K / G),
-                         zeros, zmode, 0, n, K, G, xrow, mcount, lane, acc);
+    row_dot<BF, MT, LPR, X_F16>(w + static_cast<std::int64_t>(n) * ldw, scales + static_cast<std::int64_t>(n) * (K / G),
+                                zeros, zmode, 0, n, K, G, xrow, mcount, lane, acc);
   }
 #pragma unroll
   for (int m = 0; m < MT; ++m) acc[m] = reduce_lanes<LPR>(acc[m]);
@@ -286,7 +294,7 @@ template <bool BF, int LPR, int NR>
 __global__ __launch_bounds__(kThreads) void w4_gemv_nr_kernel(
     const std::uint16_t* __restrict__ x, const std::uint8_t* __restrict__ w, const std::uint16_t* __restrict__ scales,
     const std::uint8_t* __restrict__ zeros, int zmode, const std::uint16_t* __restrict__ bias,
-    std::uint16_t* __restrict__ out, int N, int K, int G) {
+    std::uint16_t* __restrict__ out, int N, int K, int G, std::int64_t ldw) {
   constexpr int groups_per_block = (kThreads / 32) * (32 / LPR);
   const int lane = threadIdx.x % LPR;
   const int n0 = (blockIdx.x * groups_per_block + threadIdx.x / LPR) * NR;
@@ -297,7 +305,7 @@ __global__ __launch_bounds__(kThreads) void w4_gemv_nr_kernel(
 #pragma unroll
   for (int r = 0; r < NR; ++r) {
     const int n = min(n0 + r, N - 1);  // clamp: out-of-range rows recompute row N-1, never stored
-    wr[r] = w + static_cast<std::int64_t>(n) * (K / 2);
+    wr[r] = w + static_cast<std::int64_t>(n) * ldw;
     sr[r] = scales + static_cast<std::int64_t>(n) * (K / G);
     nr[r] = n;
   }
@@ -330,7 +338,7 @@ __global__ __launch_bounds__(kThreads) void w4_gemv_rr_kernel(
     const std::uint16_t* __restrict__ x, std::int64_t x_stride, const std::uint8_t* __restrict__ w,
     const std::uint16_t* __restrict__ scales, const std::uint8_t* __restrict__ zeros, int zmode,
     const std::uint16_t* __restrict__ bias, std::uint16_t* __restrict__ out, std::int64_t out_stride, int M, int N,
-    int K, int G) {
+    int K, int G, std::int64_t ldw) {
   const int lane = threadIdx.x % 32;
   const int row0 = blockIdx.x * kRowsPerBlockRR + (threadIdx.x / 32) * kRR;
   const int m0 = blockIdx.y * MT;
@@ -349,7 +357,7 @@ __global__ __launch_bounds__(kThreads) void w4_gemv_rr_kernel(
 #pragma unroll
     for (int r = 0; r < kRR; ++r) {
       const int n = min(row0 + r, N - 1);  // clamp: rows past N compute garbage that is not stored
-      const uint4 wv = load_stream(w + static_cast<std::int64_t>(n) * (K / 2) + (k0 >> 1));
+      const uint4 wv = load_stream(w + static_cast<std::int64_t>(n) * ldw + (k0 >> 1));
       sc[r] = Fmt<BF>::to_f(scales[static_cast<std::int64_t>(n) * groups + g]);
       const std::uint32_t zb = Fmt<BF>::base + static_cast<std::uint32_t>(zero_of(zeros, zmode, 0, n, groups, g));
       const std::uint32_t zz = zb | (zb << 16);
@@ -646,14 +654,14 @@ template <bool BF>
 __global__ __launch_bounds__(kThreads) void w4_dequant_kernel(const std::uint8_t* __restrict__ w,
                                                               const std::uint16_t* __restrict__ scales,
                                                               const std::uint8_t* __restrict__ zeros, int zmode,
-                                                              std::uint16_t* __restrict__ out, int N, int K, int G) {
-  const std::int64_t bytes_per_row = K / 2;
+                                                              std::uint16_t* __restrict__ out, int N, int K, int G,
+                                                              std::int64_t ldw) {
   const std::int64_t idx = (blockIdx.x * static_cast<std::int64_t>(kThreads) + threadIdx.x);  // one byte pair = 8 k
   const std::int64_t words_per_row = K / 8;
   const std::int64_t n = idx / words_per_row;
   if (n >= N) return;
   const int k0 = static_cast<int>(idx % words_per_row) * 8;
-  const std::uint32_t wv = *reinterpret_cast<const std::uint32_t*>(w + n * bytes_per_row + k0 / 2);
+  const std::uint32_t wv = *reinterpret_cast<const std::uint32_t*>(w + n * ldw + k0 / 2);
   const int groups = K / G;
   const int g = k0 / G;
   const float s = Fmt<BF>::to_f(scales[n * groups + g]);
@@ -751,23 +759,24 @@ bool xlds_enabled() {
   return v && *v == '1';  // measured slower for dense (62 -> 75 us) and neutral for MoE: off by default
 }
 
-template <bool BF, int MT, int LPR>
+template <bool BF, int MT, int LPR, bool X_F16 = false>
 void launch_gemv_lpr(const W4Gemv& a, hipStream_t s) {
+  const std::int64_t ldw = a.ldw > 0 ? a.ldw : a.K / 2;
   const dim3 grid((a.N + rows_per_block<LPR>() - 1) / rows_per_block<LPR>(), (a.M + MT - 1) / MT);
   if (MT == 1 && xlds_enabled() && a.K <= 16384)
-    hipLaunchKernelGGL((w4_gemv_kernel<BF, MT, LPR, true>), grid, dim3(kThreads), a.K * 2, s, a.x, a.x_stride, a.w,
-                       a.scales, a.zeros, a.zmode, a.bias, a.out, a.out_stride, a.M, a.N, a.K, a.G);
+    hipLaunchKernelGGL((w4_gemv_kernel<BF, MT, LPR, true, X_F16>), grid, dim3(kThreads), a.K * 2, s, a.x, a.x_stride,
+                       a.w, a.scales, a.zeros, a.zmode, a.bias, a.out, a.out_stride, a.M, a.N, a.K, a.G, ldw);
   else
-    hipLaunchKernelGGL((w4_gemv_kernel<BF, MT, LPR>), grid, dim3(kThreads), 0, s, a.x, a.x_stride, a.w, a.scales,
-                       a.zeros, a.zmode, a.bias, a.out, a.out_stride, a.M, a.N, a.K, a.G);
+    hipLaunchKernelGGL((w4_gemv_kernel<BF, MT, LPR, false, X_F16>), grid, dim3(kThreads), 0, s, a.x, a.x_stride, a.w,
+                       a.scales, a.zeros, a.zmode, a.bias, a.out, a.out_stride, a.M, a.N, a.K, a.G, ldw);
 }
 
-template <bool BF, int MT>
+template <bool BF, int MT, bool X_F16 = false>
 void launch_gemv(const W4Gemv& a, hipStream_t s) {
   switch (pick_lpr(a.K)) {
-    case 32: launch_gemv_lpr<BF, MT, 32>(a, s); break;
-    case 16: launch_gemv_lpr<BF, MT, 16>(a, s); break;
-    default: launch_gemv_lpr<BF, MT, 8>(a, s); break;
+    case 32: launch_gemv_lpr<BF, MT, 32, X_F16>(a, s); break;
+    case 16: launch_gemv_lpr<BF, MT, 16, X_F16>(a, s); break;
+    default: launch_gemv_lpr<BF, MT, 8, X_F16>(a, s); break;
   }
 }
 
@@ -854,22 +863,28 @@ void validate(int K, int G) {
 
 template <bool BF, int MT>
 void launch_gemv_rr(const W4Gemv& a, hipStream_t s) {
+  const std::int64_t ldw = a.ldw > 0 ? a.ldw : a.K / 2;
   const dim3 grid((a.N + kRowsPerBlockRR - 1) / kRowsPerBlockRR, (a.M + MT - 1) / MT);
   hipLaunchKernelGGL((w4_gemv_rr_kernel<BF, MT>), grid, dim3(kThreads), 0, s, a.x, a.x_stride, a.w, a.scales,
-                     a.zeros, a.zmode, a.bias, a.out, a.out_stride, a.M, a.N, a.K, a.G);
+                     a.zeros, a.zmode, a.bias, a.out, a.out_stride, a.M, a.N, a.K, a.G, ldw);
 }
 
 void w4_gemv(const W4Gemv& a, hipStream_t s) {
   validate(a.K, a.G);
   if (a.M <= 0) return;
+  const std::int64_t ldw = a.ldw > 0 ? a.ldw : a.K / 2;
   // 1-2 tokens: one row per lane group (tuned lanes per row). 3+ tokens: either the same kernel
   // with up to 8 tokens per pass, or the row-reuse kernel (VLLM_STRIX_W4_RR_MIN, default 3).
   static const char* rr_env = nullptr;
   rr_env = std::getenv("VLLM_STRIX_W4_RR_MIN");
   const int rr_min = (rr_env && *rr_env) ? std::atoi(rr_env) : 99;  // row-reuse lost to the tuned kernel at every M
-#define STRIX_GEMV(MT)                              \
-  if (a.bf16) launch_gemv<true, MT>(a, s);         \
-  else launch_gemv<false, MT>(a, s);
+#define STRIX_GEMV(MT)                                       \
+  if (a.bf16) {                                              \
+    if (a.x_f16) launch_gemv<true, MT, true>(a, s);          \
+    else launch_gemv<true, MT, false>(a, s);                 \
+  } else {                                                   \
+    launch_gemv<false, MT, true>(a, s);                      \
+  }
 #define STRIX_GEMV_RR(MT)                           \
   if (a.bf16) launch_gemv_rr<true, MT>(a, s);      \
   else launch_gemv_rr<false, MT>(a, s);
@@ -890,10 +905,10 @@ void w4_gemv(const W4Gemv& a, hipStream_t s) {
     const dim3 grid((a.N + gpb * NRV - 1) / (gpb * NRV));                                                     \
     if (a.bf16)                                                                                                 \
       hipLaunchKernelGGL((w4_gemv_nr_kernel<true, LPRV, NRV>), grid, dim3(kThreads), 0, s, a.x, a.w, a.scales, \
-                         a.zeros, a.zmode, a.bias, a.out, a.N, a.K, a.G);                                      \
+                         a.zeros, a.zmode, a.bias, a.out, a.N, a.K, a.G, ldw);                                 \
     else                                                                                                        \
       hipLaunchKernelGGL((w4_gemv_nr_kernel<false, LPRV, NRV>), grid, dim3(kThreads), 0, s, a.x, a.w, a.scales, \
-                         a.zeros, a.zmode, a.bias, a.out, a.N, a.K, a.G);                                      \
+                         a.zeros, a.zmode, a.bias, a.out, a.N, a.K, a.G, ldw);                                 \
   }
     if (lpr == 32 && nr == 2) STRIX_NR(32, 2)
     else if (lpr == 32) STRIX_NR(32, 4)
@@ -912,6 +927,8 @@ void w4_gemv(const W4Gemv& a, hipStream_t s) {
   } else if (a.M < rr_min) {
     if (a.M <= 4) {
       STRIX_GEMV(4)
+    } else if (a.M == 5 || a.M == 10) {
+      STRIX_GEMV(5)
     } else {
       STRIX_GEMV(8)
     }
@@ -937,14 +954,15 @@ void moe_w4(const MoeW4& a, hipStream_t s) {
 }
 
 void w4_dequant(const std::uint8_t* w, const std::uint16_t* scales, const std::uint8_t* zeros, int zmode,
-                std::uint16_t* out, int N, int K, int G, bool bf16, hipStream_t s) {
+                std::uint16_t* out, int N, int K, int G, bool bf16, hipStream_t s, std::int64_t ldw) {
   validate(K, G);
+  if (ldw <= 0) ldw = K / 2;
   const std::int64_t words = static_cast<std::int64_t>(N) * (K / 8);
   const dim3 grid(static_cast<unsigned>((words + kThreads - 1) / kThreads));
   if (bf16)
-    hipLaunchKernelGGL(w4_dequant_kernel<true>, grid, dim3(kThreads), 0, s, w, scales, zeros, zmode, out, N, K, G);
+    hipLaunchKernelGGL(w4_dequant_kernel<true>, grid, dim3(kThreads), 0, s, w, scales, zeros, zmode, out, N, K, G, ldw);
   else
-    hipLaunchKernelGGL(w4_dequant_kernel<false>, grid, dim3(kThreads), 0, s, w, scales, zeros, zmode, out, N, K, G);
+    hipLaunchKernelGGL(w4_dequant_kernel<false>, grid, dim3(kThreads), 0, s, w, scales, zeros, zmode, out, N, K, G, ldw);
   check_launch("w4_dequant");
 }
 

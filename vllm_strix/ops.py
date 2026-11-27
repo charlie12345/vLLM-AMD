@@ -49,11 +49,14 @@ def _w4_linear(
     if M <= GEMV_MAX_M:
         out = torch.empty((M, N), dtype=x.dtype, device=x.device)
         if M > 0:
-            _C.w4_gemv(x2.data_ptr(), x2.stride(0), w.data_ptr(), scales.data_ptr(), _ptr(zeros), zmode, _ptr(bias),
-                       out.data_ptr(), N, M, N, K, group, bf16, _stream())
+            x_f16 = bf16 and M >= 2
+            xin = x2.to(torch.float16) if x_f16 else x2
+            _C.w4_gemv(xin.data_ptr(), xin.stride(0), w.data_ptr(), scales.data_ptr(), _ptr(zeros), zmode, _ptr(bias),
+                       out.data_ptr(), N, M, N, K, group, bf16, _stream(), w.stride(0), x_f16)
     else:
         wd = torch.empty((N, K), dtype=x.dtype, device=x.device)
-        _C.w4_dequant(w.data_ptr(), scales.data_ptr(), _ptr(zeros), zmode, wd.data_ptr(), N, K, group, bf16, _stream())
+        _C.w4_dequant(w.data_ptr(), scales.data_ptr(), _ptr(zeros), zmode, wd.data_ptr(), N, K, group, bf16, _stream(),
+                      w.stride(0))
         out = torch.nn.functional.linear(x2, wd, bias)
     return out.reshape(x.shape[:-1] + (N,))
 

@@ -17,7 +17,7 @@ void bind(py::module_& m) {
       "w4_gemv",
       [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t w, std::uintptr_t scales, std::uintptr_t zeros,
          int zmode, std::uintptr_t bias, std::uintptr_t out, std::int64_t out_stride, int M, int N, int K, int G,
-         bool bf16, std::uintptr_t stream) {
+         bool bf16, std::uintptr_t stream, std::int64_t ldw, bool x_f16) {
         W4Gemv a;
         a.x = P<const std::uint16_t>(x);
         a.x_stride = x_stride;
@@ -33,9 +33,15 @@ void bind(py::module_& m) {
         a.K = K;
         a.G = G;
         a.bf16 = bf16;
+        a.ldw = ldw;
+        a.x_f16 = x_f16;
         w4_gemv(a, S(stream));
       },
-      "W4A16 GEMV for small M (decode).");
+      "W4A16 GEMV for small M (decode).", pybind11::arg("x"), pybind11::arg("x_stride"), pybind11::arg("w"),
+      pybind11::arg("scales"), pybind11::arg("zeros"), pybind11::arg("zmode"), pybind11::arg("bias"),
+      pybind11::arg("out"), pybind11::arg("out_stride"), pybind11::arg("M"), pybind11::arg("N"),
+      pybind11::arg("K"), pybind11::arg("G"), pybind11::arg("bf16"), pybind11::arg("stream"),
+      pybind11::arg("ldw") = 0, pybind11::arg("x_f16") = false);
   m.def(
       "moe_w4",
       [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t topk_ids, std::uintptr_t topk_w,
@@ -85,11 +91,14 @@ void bind(py::module_& m) {
   m.def(
       "w4_dequant",
       [](std::uintptr_t w, std::uintptr_t scales, std::uintptr_t zeros, int zmode, std::uintptr_t out, int N, int K,
-         int G, bool bf16, std::uintptr_t stream) {
+         int G, bool bf16, std::uintptr_t stream, std::int64_t ldw) {
         w4_dequant(P<const std::uint8_t>(w), P<const std::uint16_t>(scales), P<const std::uint8_t>(zeros), zmode,
-                   P<std::uint16_t>(out), N, K, G, bf16, S(stream));
+                   P<std::uint16_t>(out), N, K, G, bf16, S(stream), ldw);
       },
-      "Dequantise NK4 weights to a dense [N][K] matrix.");
+      "Dequantise NK4 weights to a dense [N][K] matrix.", pybind11::arg("w"), pybind11::arg("scales"),
+      pybind11::arg("zeros"), pybind11::arg("zmode"), pybind11::arg("out"), pybind11::arg("N"),
+      pybind11::arg("K"), pybind11::arg("G"), pybind11::arg("bf16"), pybind11::arg("stream"),
+      pybind11::arg("ldw") = 0);
   m.def(
       "w8_gemv",
       [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t w, int fmt, std::uintptr_t scale, int smode, int bn,

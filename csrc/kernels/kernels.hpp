@@ -24,6 +24,8 @@ struct W4Gemv {
   std::int64_t out_stride = 0;
   int M = 0, N = 0, K = 0, G = 128;
   bool bf16 = false;
+  std::int64_t ldw = 0;  // weight row stride in bytes (0 = K/2); padded rows avoid 4 KiB channel aliasing
+  bool x_f16 = false;    // when bf16=true: x was pre-converted to f16 (scales/bias/out stay bf16)
 };
 
 struct MoeW4 {
@@ -196,7 +198,7 @@ void mx_set_config(const MxConfig& c);
 void mx_dequant(const std::uint8_t* w, const std::uint8_t* sc, std::int64_t N, int K, std::uint16_t* out, bool bf16,
                 hipStream_t s);
 void w4_dequant(const std::uint8_t* w, const std::uint16_t* scales, const std::uint8_t* zeros, int zmode,
-                std::uint16_t* out, int N, int K, int G, bool bf16, hipStream_t s);
+                std::uint16_t* out, int N, int K, int G, bool bf16, hipStream_t s, std::int64_t ldw = 0);
 
 void w4_tune(int variant, const std::uint16_t* x, const std::uint8_t* w, const std::uint16_t* scales,
              const std::uint8_t* zeros, std::uint16_t* out, int N, int K, int G, hipStream_t s);

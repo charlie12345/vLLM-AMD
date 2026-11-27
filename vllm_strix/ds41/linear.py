@@ -60,6 +60,10 @@ class StrixMxfp8LinearMethod(ModelOptLinearMethod):
             else:
                 w4, z4, s4 = dense4.requantize(w, layer.strix_s, bn)
                 kind = "RTN"
+            if _PAD and w4.shape[1] % 2048 == 0:
+                padded = torch.empty((N, w4.shape[1] + 128), dtype=w4.dtype, device=w4.device)
+                padded[:, :w4.shape[1]].copy_(w4)
+                w4 = padded[:, :w4.shape[1]]
             layer.strix_w4, layer.strix_z4, layer.strix_s4 = w4, z4, s4
             layer.weight = None  # drop the FP8 bytes; apply() and the wo_a patch use the INT4 copy
             layer.strix_s = None
