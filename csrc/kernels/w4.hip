@@ -113,20 +113,37 @@ __device__ inline void dot32(const uint4 wv, std::uint32_t zz, float scale, cons
 #pragma unroll
     for (int j = 0; j < 4; ++j) wq[i * 4 + j] = Fmt<BF>::sub(p[j], zz);
   }
+  if (mcount == MT) {
 #pragma unroll
-  for (int m = 0; m < MT; ++m) {
-    if (m >= mcount) break;
-    const uint4* xp = reinterpret_cast<const uint4*>(xrow[m] + k0);
-    float part = 0.f;
+    for (int m = 0; m < MT; ++m) {
+      const uint4* xp = reinterpret_cast<const uint4*>(xrow[m] + k0);
+      float part = 0.f;
 #pragma unroll
-    for (int v = 0; v < 4; ++v) {
-      const uint4 xv = xp[v];
-      part = Fmt<BF>::template dot<X_F16>(wq[v * 4 + 0], xv.x, part);
-      part = Fmt<BF>::template dot<X_F16>(wq[v * 4 + 1], xv.y, part);
-      part = Fmt<BF>::template dot<X_F16>(wq[v * 4 + 2], xv.z, part);
-      part = Fmt<BF>::template dot<X_F16>(wq[v * 4 + 3], xv.w, part);
+      for (int v = 0; v < 4; ++v) {
+        const uint4 xv = xp[v];
+        part = Fmt<BF>::template dot<X_F16>(wq[v * 4 + 0], xv.x, part);
+        part = Fmt<BF>::template dot<X_F16>(wq[v * 4 + 1], xv.y, part);
+        part = Fmt<BF>::template dot<X_F16>(wq[v * 4 + 2], xv.z, part);
+        part = Fmt<BF>::template dot<X_F16>(wq[v * 4 + 3], xv.w, part);
+      }
+      acc[m] += part * scale;
     }
-    acc[m] += part * scale;
+  } else {
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+      if (m >= mcount) break;
+      const uint4* xp = reinterpret_cast<const uint4*>(xrow[m] + k0);
+      float part = 0.f;
+#pragma unroll
+      for (int v = 0; v < 4; ++v) {
+        const uint4 xv = xp[v];
+        part = Fmt<BF>::template dot<X_F16>(wq[v * 4 + 0], xv.x, part);
+        part = Fmt<BF>::template dot<X_F16>(wq[v * 4 + 1], xv.y, part);
+        part = Fmt<BF>::template dot<X_F16>(wq[v * 4 + 2], xv.z, part);
+        part = Fmt<BF>::template dot<X_F16>(wq[v * 4 + 3], xv.w, part);
+      }
+      acc[m] += part * scale;
+    }
   }
 }
 
@@ -333,7 +350,7 @@ constexpr int kRR = 4;                                   // rows per wave
 constexpr int kRowsPerBlockRR = (kThreads / 32) * kRR;   // 32
 constexpr int kKPerStepRR = 32 * kKPerLane;              // 1024
 
-template <bool BF, int MT>
+template <bool BF, int MT, bool X_F16 = false>
 __global__ __launch_bounds__(kThreads) void w4_gemv_rr_kernel(
     const std::uint16_t* __restrict__ x, std::int64_t x_stride, const std::uint8_t* __restrict__ w,
     const std::uint16_t* __restrict__ scales, const std::uint8_t* __restrict__ zeros, int zmode,
@@ -381,7 +398,7 @@ __global__ __launch_bounds__(kThreads) void w4_gemv_rr_kernel(
       for (int r = 0; r < kRR; ++r) {
         float part = 0.f;
 #pragma unroll
-        for (int j = 0; j < 16; ++j) part = Fmt<BF>::dot(wq[r][j], xv[j], part);
+        for (int j = 0; j < 16; ++j) part = Fmt<BF>::template dot<X_F16>(wq[r][j], xv[j], part);
         acc[r][m] += part * sc[r];
       }
     }
@@ -861,11 +878,11 @@ void validate(int K, int G) {
 
 }  // namespace
 
-template <bool BF, int MT>
+template <bool BF, int MT, bool X_F16 = false>
 void launch_gemv_rr(const W4Gemv& a, hipStream_t s) {
   const std::int64_t ldw = a.ldw > 0 ? a.ldw : a.K / 2;
   const dim3 grid((a.N + kRowsPerBlockRR - 1) / kRowsPerBlockRR, (a.M + MT - 1) / MT);
-  hipLaunchKernelGGL((w4_gemv_rr_kernel<BF, MT>), grid, dim3(kThreads), 0, s, a.x, a.x_stride, a.w, a.scales,
+  hipLaunchKernelGGL((w4_gemv_rr_kernel<BF, MT, X_F16>), grid, dim3(kThreads), 0, s, a.x, a.x_stride, a.w, a.scales,
                      a.zeros, a.zmode, a.bias, a.out, a.out_stride, a.M, a.N, a.K, a.G, ldw);
 }
 
@@ -874,10 +891,13 @@ void w4_gemv(const W4Gemv& a, hipStream_t s) {
   if (a.M <= 0) return;
   const std::int64_t ldw = a.ldw > 0 ? a.ldw : a.K / 2;
   // 1-2 tokens: one row per lane group (tuned lanes per row). 3+ tokens: either the same kernel
-  // with up to 8 tokens per pass, or the row-reuse kernel (VLLM_STRIX_W4_RR_MIN, default 3).
+  // with up to 8 tokens per pass, or the row-reuse kernel (wins by 7-30% when K >= 4096 and
+  // K % kKPerStepRR == 0, while tuned GEMV stays faster on small-K projections like wq_b K=1536).
   static const char* rr_env = nullptr;
   rr_env = std::getenv("VLLM_STRIX_W4_RR_MIN");
-  const int rr_min = (rr_env && *rr_env) ? std::atoi(rr_env) : 99;  // row-reuse lost to the tuned kernel at every M
+  const bool rr_explicit = (rr_env && *rr_env);
+  const int rr_min = rr_explicit ? std::atoi(rr_env) : 4;
+  const bool use_rr = (a.M >= rr_min) && (rr_explicit || (a.K >= 4096 && (a.K % kKPerStepRR == 0)));
 #define STRIX_GEMV(MT)                                       \
   if (a.bf16) {                                              \
     if (a.x_f16) launch_gemv<true, MT, true>(a, s);          \
@@ -885,9 +905,13 @@ void w4_gemv(const W4Gemv& a, hipStream_t s) {
   } else {                                                   \
     launch_gemv<false, MT, true>(a, s);                      \
   }
-#define STRIX_GEMV_RR(MT)                           \
-  if (a.bf16) launch_gemv_rr<true, MT>(a, s);      \
-  else launch_gemv_rr<false, MT>(a, s);
+#define STRIX_GEMV_RR(MT)                                    \
+  if (a.bf16) {                                              \
+    if (a.x_f16) launch_gemv_rr<true, MT, true>(a, s);       \
+    else launch_gemv_rr<true, MT, false>(a, s);              \
+  } else {                                                   \
+    launch_gemv_rr<false, MT, true>(a, s);                   \
+  }
   static const int nr_env = [] {
     const char* v = std::getenv("VLLM_STRIX_W4_NR");
     return (v && *v) ? std::atoi(v) : 1;
@@ -924,7 +948,7 @@ void w4_gemv(const W4Gemv& a, hipStream_t s) {
     STRIX_GEMV(1)
   } else if (a.M == 2) {
     STRIX_GEMV(2)
-  } else if (a.M < rr_min) {
+  } else if (!use_rr) {
     if (a.M <= 4) {
       STRIX_GEMV(4)
     } else if (a.M == 5 || a.M == 10) {
@@ -934,6 +958,8 @@ void w4_gemv(const W4Gemv& a, hipStream_t s) {
     }
   } else if (a.M <= 4) {
     STRIX_GEMV_RR(4)
+  } else if (a.M == 5 || a.M == 10) {
+    STRIX_GEMV_RR(5)
   } else {
     STRIX_GEMV_RR(8)  // MT=16 spills to scratch; more than 8 tokens run several passes
   }
