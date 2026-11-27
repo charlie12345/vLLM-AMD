@@ -127,6 +127,12 @@ void bind(py::module_& m) {
     iq_gemv(type, P<const std::uint16_t>(x), x_stride, P<const std::uint8_t>(w), row_bytes, P<std::uint16_t>(out),
             out_stride, M, N, K, S(stream));
   }, "i-quant weight GEMV for M <= 8 rows (bf16 activations/output).");
+  m.def("iq_gemv_q8", [](int type, std::uintptr_t x, std::int64_t x_stride, std::uintptr_t w, std::int64_t row_bytes,
+                         std::uintptr_t out, std::int64_t out_stride, int M, int N, int K, std::uintptr_t ws,
+                         std::uintptr_t stream) {
+    iq_gemv_q8(type, P<const std::uint16_t>(x), x_stride, P<const std::uint8_t>(w), row_bytes, P<std::uint16_t>(out),
+               out_stride, M, N, K, reinterpret_cast<void*>(ws), S(stream));
+  }, "i-quant GEMV with int8 activations (v_dot4); ws = M*K*(1 + 4/32 + 4/8) bytes.");
   m.def("w8_dequant", [](std::uintptr_t w, int fmt, std::uintptr_t scale, int smode, int bn, int bk, std::uintptr_t out,
                          int N, int K, bool bf16, std::uintptr_t stream, std::int64_t ldw) {
     w8_dequant(P<const std::uint8_t>(w), fmt, P<const float>(scale), smode, bn, bk, P<std::uint16_t>(out), N, K, bf16,

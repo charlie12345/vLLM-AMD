@@ -172,6 +172,8 @@ void w8_gemv(const W8Gemv& a, hipStream_t s);
 constexpr int kIqIQ2XXS = 16, kIqIQ2XS = 17, kIqIQ1M = 29;
 void iq_dequant(int type, const std::uint8_t* src, std::int64_t row_bytes, int rows, int K, std::uint16_t* out,
                 hipStream_t s);
+void iq_gemv_q8(int type, const std::uint16_t* x, std::int64_t x_stride, const std::uint8_t* w, std::int64_t row_bytes,
+                std::uint16_t* out, std::int64_t out_stride, int M, int N, int K, void* ws, hipStream_t s);
 void iq_gemv(int type, const std::uint16_t* x, std::int64_t x_stride, const std::uint8_t* w, std::int64_t row_bytes,
              std::uint16_t* out, std::int64_t out_stride, int M, int N, int K, hipStream_t s);
 void w8_dequant(const std::uint8_t* w, int fmt, const float* scale, int smode, int bn, int bk, std::uint16_t* out,

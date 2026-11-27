@@ -51,4 +51,16 @@ for name, m in meta.items():
         dt = (time.perf_counter() - t0) / n
         mx = rows * K * (0.5 + 1 / 32) / 205e9  # MXFP4 time at the measured 205 GB/s
         line += (f" | M={M}: rel {rel:.1e} {dt * 1e6:6.0f} us {raw.size / dt / 1e9:5.0f} GB/s ({mx / dt:.2f}x vs MXFP4 at roofline)")
+        ws = torch.empty(M * K * 2, dtype=torch.uint8, device="cuda")
+        a8 = (TYPE_ID[m["type"]], xc.data_ptr(), xc.stride(0), w.data_ptr(), row_bytes, y.data_ptr(), y.stride(0), M,
+              rows, K, ws.data_ptr(), stream)
+        _C.iq_gemv_q8(*a8)
+        torch.cuda.synchronize()
+        rel8 = ((y.cpu().float() - exp).norm() / exp.norm()).item()
+        t0 = time.perf_counter()
+        for _ in range(n):
+            _C.iq_gemv_q8(*a8)
+        torch.cuda.synchronize()
+        dt8 = (time.perf_counter() - t0) / n
+        line += f" || q8 M={M}: rel {rel8:.1e} {dt8 * 1e6:6.0f} us {raw.size / dt8 / 1e9:5.0f} GB/s ({mx / dt8:.2f}x vs MXFP4)"
     print(line, flush=True)
