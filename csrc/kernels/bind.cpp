@@ -133,6 +133,14 @@ void bind(py::module_& m) {
     iq_gemv_q8(type, P<const std::uint16_t>(x), x_stride, P<const std::uint8_t>(w), row_bytes, P<std::uint16_t>(out),
                out_stride, M, N, K, reinterpret_cast<void*>(ws), S(stream));
   }, "i-quant GEMV with int8 activations (v_dot4); ws = M*K*(1 + 4/32 + 4/8) bytes.");
+  m.def("iq_moe_q8", [](int tg, int td, std::uintptr_t x, std::int64_t x_stride, int T, int H, std::uintptr_t ids,
+                        std::uintptr_t tw, int top_k, std::uintptr_t gate, std::uintptr_t up, std::int64_t gu_row_bytes,
+                        std::uintptr_t down, std::int64_t dn_row_bytes, int I, float limit, std::uintptr_t out,
+                        std::int64_t out_stride, std::uintptr_t ws, std::uintptr_t stream) {
+    iq_moe_q8(tg, td, P<const std::uint16_t>(x), x_stride, T, H, P<const std::int32_t>(ids), P<const float>(tw), top_k,
+              P<const std::uint8_t>(gate), P<const std::uint8_t>(up), gu_row_bytes, P<const std::uint8_t>(down),
+              dn_row_bytes, I, limit, P<std::uint16_t>(out), out_stride, reinterpret_cast<void*>(ws), S(stream));
+  }, "MoE decode on i-quant experts (gate/up one type, down its own), int8 activations, clamped SwiGLU.");
   m.def("w8_dequant", [](std::uintptr_t w, int fmt, std::uintptr_t scale, int smode, int bn, int bk, std::uintptr_t out,
                          int N, int K, bool bf16, std::uintptr_t stream, std::int64_t ldw) {
     w8_dequant(P<const std::uint8_t>(w), fmt, P<const float>(scale), smode, bn, bk, P<std::uint16_t>(out), N, K, bf16,

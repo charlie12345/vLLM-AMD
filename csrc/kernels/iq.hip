@@ -182,40 +182,37 @@ __device__ inline int sdot4(std::uint32_t a, std::uint32_t b, int c) {  // gfx11
   return __builtin_amdgcn_sudot4(true, static_cast<int>(a), true, static_cast<int>(b), c, false);
 }
 
-template <int TYPE, int MT>
-__global__ __launch_bounds__(256) void iq_gemv_q8_kernel(const std::int8_t* __restrict__ xq, const float* __restrict__ xd,
-                                                         const std::int32_t* __restrict__ xsum8,
-                                                         const std::uint8_t* __restrict__ w, std::int64_t row_bytes,
-                                                         std::uint16_t* __restrict__ out, std::int64_t out_stride, int M,
-                                                         int N, int K) {
-  constexpr int kBlockBytes = TYPE == kIqIQ2XXS ? 66 : (TYPE == kIqIQ2XS ? 74 : 56);
-  constexpr int kGridBytes = TYPE == kIqIQ2XXS ? 256 * 8 : (TYPE == kIqIQ2XS ? 512 * 8 : 2048 * 8);
-  __shared__ __align__(16) std::uint8_t sgrid[kGridBytes];
-  __shared__ __align__(16) std::uint64_t smask[128];  // 7-bit sign index -> 8 byte masks (0xFF = negative)
-  {
-    const std::uint8_t* src = TYPE == kIqIQ2XXS ? kIQ2XXSGrid
-                              : TYPE == kIqIQ2XS ? kIQ2XSGrid
-                                                 : reinterpret_cast<const std::uint8_t*>(kIQ1Grid);
-    for (int i = threadIdx.x; i < kGridBytes / 4; i += 256)
-      reinterpret_cast<std::uint32_t*>(sgrid)[i] = reinterpret_cast<const std::uint32_t*>(src)[i];
-    if (threadIdx.x < 128) {
-      const int sg = kKSigns[threadIdx.x];
-      std::uint64_t mk = 0;
-      for (int e = 0; e < 8; ++e)
-        if ((sg >> e) & 1) mk |= 0xFFull << (8 * e);
-      smask[threadIdx.x] = mk;
-    }
+// LDS tables for the int8-dot kernels: the type's codebook + 7-bit sign index -> 8 byte masks (0xFF = negative)
+template <int TYPE>
+struct IqTables {
+  static constexpr int kGridBytes = TYPE == kIqIQ2XXS ? 256 * 8 : (TYPE == kIqIQ2XS ? 512 * 8 : 2048 * 8);
+  static constexpr int kBlockBytes = TYPE == kIqIQ2XXS ? 66 : (TYPE == kIqIQ2XS ? 74 : 56);
+};
+template <int TYPE>
+__device__ inline void iq_load_tables(std::uint8_t* sgrid, std::uint64_t* smask) {
+  const std::uint8_t* src = TYPE == kIqIQ2XXS ? kIQ2XXSGrid
+                            : TYPE == kIqIQ2XS ? kIQ2XSGrid
+                                               : reinterpret_cast<const std::uint8_t*>(kIQ1Grid);
+  for (int i = threadIdx.x; i < IqTables<TYPE>::kGridBytes / 4; i += blockDim.x)
+    reinterpret_cast<std::uint32_t*>(sgrid)[i] = reinterpret_cast<const std::uint32_t*>(src)[i];
+  if (threadIdx.x < 128) {
+    const int sg = kKSigns[threadIdx.x];
+    std::uint64_t mk = 0;
+    for (int e = 0; e < 8; ++e)
+      if ((sg >> e) & 1) mk |= 0xFFull << (8 * e);
+    smask[threadIdx.x] = mk;
   }
-  __syncthreads();
-  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
-  const int n = blockIdx.x * 8 + wave;
-  if (n >= N) return;
-  const std::uint8_t* wr = w + static_cast<std::int64_t>(n) * row_bytes;
+}
+
+// Per-lane partial dots of one i-quant weight row (K values) with M (<= MT) int8 activation rows (row stride K).
+// Work item = a quarter block (8 groups, 64 values) so all 32 lanes stay busy; the weight scale is constant over
+// kSPS 8-groups (IQ2_XXS 4, IQ2_XS/IQ1_M 2): integer dots accumulate per scale group, then one float FMA per row.
+template <int TYPE, int MT>
+__device__ inline void iq_row_q8(const std::uint8_t* __restrict__ wr, int K, const std::int8_t* __restrict__ xq,
+                                 const float* __restrict__ xd, const std::int32_t* __restrict__ xsum8, int M,
+                                 const std::uint8_t* sgrid, const std::uint64_t* smask, int lane, float (&acc)[MT]) {
+  constexpr int kBlockBytes = IqTables<TYPE>::kBlockBytes;
   const int nblocks = K / 256;
-  float acc[MT];
-#pragma unroll
-  for (int m = 0; m < MT; ++m) acc[m] = 0.f;
-  // work item = a quarter block (8 groups, 64 values): K=5120 has 20 blocks = 80 items, so all 32 lanes stay busy
   for (int item = lane; item < nblocks * 4; item += 32) {
     const int blk = item >> 2, qtr = item & 3;
     const std::uint8_t* b = wr + static_cast<std::int64_t>(blk) * kBlockBytes;
@@ -231,12 +228,9 @@ __global__ __launch_bounds__(256) void iq_gemv_q8_kernel(const std::int8_t* __re
     } else {
       d = h2f(b);
     }
-    // the weight scale is constant over kSPS consecutive 8-groups (IQ2_XXS 4, IQ2_XS 2, IQ1_M 2): integer dot
-    // products accumulate over a scale group, then one float multiply-add per row
     constexpr int kSPS = TYPE == kIqIQ2XXS ? 4 : 2;
     int isum[MT];  // IQ1_M: 8 * dot +- per-8 activation sum (delta = +-1/8 exactly), so it stays integer
-    // full unroll for 1-2 rows; with more rows the hoisted activation loads of 8 groups x MT rows cost occupancy
-    constexpr int kUnroll = MT <= 2 ? 8 : kSPS;
+    constexpr int kUnroll = MT <= 2 ? 8 : kSPS;  // more rows: hoisted activation loads cost occupancy
 #pragma unroll kUnroll
     for (int si = 0; si < 8; ++si) {
       const int sub = qtr * 8 + si;
@@ -286,7 +280,7 @@ __global__ __launch_bounds__(256) void iq_gemv_q8_kernel(const std::int8_t* __re
           isum[m] = sdot4(static_cast<std::uint32_t>(wv8 >> 32), static_cast<std::uint32_t>(xv >> 32), isum[m]);
         }
       }
-      if (si % kSPS == kSPS - 1) {  // close the scale group (all its values share one 32-value activation scale)
+      if (si % kSPS == kSPS - 1) {  // close the scale group (its values share one 32-value activation scale)
 #pragma unroll
         for (int m = 0; m < MT; ++m) {
           if (m >= M) break;
@@ -296,12 +290,104 @@ __global__ __launch_bounds__(256) void iq_gemv_q8_kernel(const std::int8_t* __re
       }
     }
   }
+}
+
+__device__ inline float wave_sum(float a) {
+  for (int o = 16; o > 0; o >>= 1) a += __shfl_xor(a, o, 32);
+  return a;
+}
+
+template <int TYPE, int MT>
+__global__ __launch_bounds__(256) void iq_gemv_q8_kernel(const std::int8_t* __restrict__ xq, const float* __restrict__ xd,
+                                                         const std::int32_t* __restrict__ xsum8,
+                                                         const std::uint8_t* __restrict__ w, std::int64_t row_bytes,
+                                                         std::uint16_t* __restrict__ out, std::int64_t out_stride, int M,
+                                                         int N, int K) {
+  __shared__ __align__(16) std::uint8_t sgrid[IqTables<TYPE>::kGridBytes];
+  __shared__ __align__(16) std::uint64_t smask[128];
+  iq_load_tables<TYPE>(sgrid, smask);
+  __syncthreads();
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+  const int n = blockIdx.x * 8 + wave;
+  if (n >= N) return;
+  float acc[MT];
+#pragma unroll
+  for (int m = 0; m < MT; ++m) acc[m] = 0.f;
+  iq_row_q8<TYPE, MT>(w + static_cast<std::int64_t>(n) * row_bytes, K, xq, xd, xsum8, M, sgrid, smask, lane, acc);
 #pragma unroll
   for (int m = 0; m < MT; ++m) {
-    float a = acc[m];
-    for (int o = 16; o > 0; o >>= 1) a += __shfl_xor(a, o, 32);
+    const float a = wave_sum(acc[m]);
     if (lane == 0 && m < M) out[m * out_stride + n] = f2bf(a);
   }
+}
+
+// ---- MoE decode on i-quant experts: gate+up (same type) with DeepSeek's clamped SwiGLU and the routing weight,
+// then down (its own type) summed over each token's slots in ascending slot order. ----
+template <int TG>
+__global__ __launch_bounds__(256) void iq_moe_gu_kernel(const std::int8_t* __restrict__ xq, const float* __restrict__ xd,
+                                                        const std::int32_t* __restrict__ xsum8,
+                                                        const std::int32_t* __restrict__ ids, const float* __restrict__ tw,
+                                                        int top_k, const std::uint8_t* __restrict__ gate,
+                                                        const std::uint8_t* __restrict__ up, std::int64_t row_bytes,
+                                                        int I, int H, float limit, std::uint16_t* __restrict__ inter) {
+  __shared__ __align__(16) std::uint8_t sgrid[IqTables<TG>::kGridBytes];
+  __shared__ __align__(16) std::uint64_t smask[128];
+  iq_load_tables<TG>(sgrid, smask);
+  __syncthreads();
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+  const int i = blockIdx.x * 8 + wave, p = blockIdx.y, t = p / top_k;
+  if (i >= I) return;
+  const int e = ids[p];
+  std::uint16_t* dst = inter + static_cast<std::int64_t>(p) * I + i;
+  if (e < 0) {
+    if (lane == 0) *dst = 0;
+    return;
+  }
+  const std::int64_t row = (static_cast<std::int64_t>(e) * I + i) * row_bytes;
+  const std::int8_t* xr = xq + static_cast<std::int64_t>(t) * H;
+  const float* xdr = xd + static_cast<std::int64_t>(t) * (H / 32);
+  const std::int32_t* xsr = xsum8 + static_cast<std::int64_t>(t) * (H / 8);
+  float ag[1] = {0.f}, au[1] = {0.f};
+  iq_row_q8<TG, 1>(gate + row, H, xr, xdr, xsr, 1, sgrid, smask, lane, ag);
+  iq_row_q8<TG, 1>(up + row, H, xr, xdr, xsr, 1, sgrid, smask, lane, au);
+  float g = wave_sum(ag[0]), u = wave_sum(au[0]);
+  if (lane == 0) {
+    g = __uint_as_float(static_cast<std::uint32_t>(f2bf(g)) << 16);  // projections rounded to bf16 first
+    u = __uint_as_float(static_cast<std::uint32_t>(f2bf(u)) << 16);
+    if (limit > 0.f) {
+      u = fminf(fmaxf(u, -limit), limit);
+      g = fminf(g, limit);
+    }
+    *dst = f2bf(g / (1.f + __expf(-g)) * u * tw[p]);
+  }
+}
+
+template <int TD>
+__global__ __launch_bounds__(256) void iq_moe_dn_kernel(const std::int8_t* __restrict__ iq, const float* __restrict__ idq,
+                                                        const std::int32_t* __restrict__ isum8,
+                                                        const std::int32_t* __restrict__ ids, int top_k,
+                                                        const std::uint8_t* __restrict__ down, std::int64_t row_bytes,
+                                                        int I, int H, std::uint16_t* __restrict__ out,
+                                                        std::int64_t out_stride) {
+  __shared__ __align__(16) std::uint8_t sgrid[IqTables<TD>::kGridBytes];
+  __shared__ __align__(16) std::uint64_t smask[128];
+  iq_load_tables<TD>(sgrid, smask);
+  __syncthreads();
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+  const int h = blockIdx.x * 8 + wave, t = blockIdx.y;
+  if (h >= H) return;
+  float total = 0.f;
+  for (int s = 0; s < top_k; ++s) {
+    const int p = t * top_k + s;
+    const int e = ids[p];
+    if (e < 0) continue;
+    float a[1] = {0.f};
+    iq_row_q8<TD, 1>(down + (static_cast<std::int64_t>(e) * H + h) * row_bytes, I, iq + static_cast<std::int64_t>(p) * I,
+                     idq + static_cast<std::int64_t>(p) * (I / 32), isum8 + static_cast<std::int64_t>(p) * (I / 8), 1, sgrid,
+                     smask, lane, a);
+    total += wave_sum(a[0]);
+  }
+  if (lane == 0) out[static_cast<std::int64_t>(t) * out_stride + h] = f2bf(total);
 }
 
 }  // namespace
@@ -354,6 +440,58 @@ void iq_gemv_q8(int type, const std::uint16_t* x, std::int64_t x_stride, const s
 #undef G
   const hipError_t e = hipGetLastError();
   if (e != hipSuccess) throw std::runtime_error(std::string("iq_gemv_q8: ") + hipGetErrorString(e));
+}
+
+template <int TG>
+void launch_gu(dim3 grid, hipStream_t s, const std::int8_t* xq, const float* xd, const std::int32_t* xs8,
+               const std::int32_t* ids, const float* tw, int top_k, const std::uint8_t* gate, const std::uint8_t* up,
+               std::int64_t rb, int I, int H, float limit, std::uint16_t* inter) {
+  hipLaunchKernelGGL(iq_moe_gu_kernel<TG>, grid, dim3(256), 0, s, xq, xd, xs8, ids, tw, top_k, gate, up, rb, I, H, limit,
+                     inter);
+}
+template <int TD>
+void launch_dn(dim3 grid, hipStream_t s, const std::int8_t* iq, const float* idq, const std::int32_t* is8,
+               const std::int32_t* ids, int top_k, const std::uint8_t* down, std::int64_t rb, int I, int H,
+               std::uint16_t* out, std::int64_t out_stride) {
+  hipLaunchKernelGGL(iq_moe_dn_kernel<TD>, grid, dim3(256), 0, s, iq, idq, is8, ids, top_k, down, rb, I, H, out, out_stride);
+}
+
+void iq_moe_q8(int tg, int td, const std::uint16_t* x, std::int64_t x_stride, int T, int H, const std::int32_t* ids,
+               const float* tw, int top_k, const std::uint8_t* gate, const std::uint8_t* up, std::int64_t gu_row_bytes,
+               const std::uint8_t* down, std::int64_t dn_row_bytes, int I, float limit, std::uint16_t* out,
+               std::int64_t out_stride, void* ws, hipStream_t s) {
+  // ws: x int8 T*H, f32 T*H/32, i32 T*H/8 | inter bf16 P*I | inter int8 P*I, f32 P*I/32, i32 P*I/8  (P = T*top_k)
+  if (H % 256 || I % 256) throw std::invalid_argument("strix_kernels: iq_moe_q8 needs H and I % 256 == 0");
+  const int P = T * top_k;
+  auto* p8 = static_cast<std::uint8_t*>(ws);
+  auto* xq = reinterpret_cast<std::int8_t*>(p8);
+  p8 += static_cast<std::int64_t>(T) * H;
+  auto* xd = reinterpret_cast<float*>(p8);
+  p8 += static_cast<std::int64_t>(T) * (H / 32) * 4;
+  auto* xs8 = reinterpret_cast<std::int32_t*>(p8);
+  p8 += static_cast<std::int64_t>(T) * (H / 8) * 4;
+  auto* inter = reinterpret_cast<std::uint16_t*>(p8);
+  p8 += static_cast<std::int64_t>(P) * I * 2;
+  auto* iq = reinterpret_cast<std::int8_t*>(p8);
+  p8 += static_cast<std::int64_t>(P) * I;
+  auto* idq = reinterpret_cast<float*>(p8);
+  p8 += static_cast<std::int64_t>(P) * (I / 32) * 4;
+  auto* is8 = reinterpret_cast<std::int32_t*>(p8);
+  hipLaunchKernelGGL(iq_quant_x_kernel, dim3((H / 32 + 255) / 256, T), dim3(256), 0, s, x, x_stride, H, xq, xd, xs8);
+  const dim3 ggu((I + 7) / 8, P);
+  if (tg == kIqIQ2XXS) launch_gu<kIqIQ2XXS>(ggu, s, xq, xd, xs8, ids, tw, top_k, gate, up, gu_row_bytes, I, H, limit, inter);
+  else if (tg == kIqIQ2XS) launch_gu<kIqIQ2XS>(ggu, s, xq, xd, xs8, ids, tw, top_k, gate, up, gu_row_bytes, I, H, limit, inter);
+  else if (tg == kIqIQ1M) launch_gu<kIqIQ1M>(ggu, s, xq, xd, xs8, ids, tw, top_k, gate, up, gu_row_bytes, I, H, limit, inter);
+  else throw std::invalid_argument("strix_kernels: iq_moe_q8 gate type");
+  hipLaunchKernelGGL(iq_quant_x_kernel, dim3((I / 32 + 255) / 256, P), dim3(256), 0, s, inter, static_cast<std::int64_t>(I),
+                     I, iq, idq, is8);
+  const dim3 gdn((H + 7) / 8, T);
+  if (td == kIqIQ2XXS) launch_dn<kIqIQ2XXS>(gdn, s, iq, idq, is8, ids, top_k, down, dn_row_bytes, I, H, out, out_stride);
+  else if (td == kIqIQ2XS) launch_dn<kIqIQ2XS>(gdn, s, iq, idq, is8, ids, top_k, down, dn_row_bytes, I, H, out, out_stride);
+  else if (td == kIqIQ1M) launch_dn<kIqIQ1M>(gdn, s, iq, idq, is8, ids, top_k, down, dn_row_bytes, I, H, out, out_stride);
+  else throw std::invalid_argument("strix_kernels: iq_moe_q8 down type");
+  const hipError_t e = hipGetLastError();
+  if (e != hipSuccess) throw std::runtime_error(std::string("iq_moe_q8: ") + hipGetErrorString(e));
 }
 
 }  // namespace strix_kernels

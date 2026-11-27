@@ -174,6 +174,10 @@ void iq_dequant(int type, const std::uint8_t* src, std::int64_t row_bytes, int r
                 hipStream_t s);
 void iq_gemv_q8(int type, const std::uint16_t* x, std::int64_t x_stride, const std::uint8_t* w, std::int64_t row_bytes,
                 std::uint16_t* out, std::int64_t out_stride, int M, int N, int K, void* ws, hipStream_t s);
+void iq_moe_q8(int tg, int td, const std::uint16_t* x, std::int64_t x_stride, int T, int H, const std::int32_t* ids,
+               const float* tw, int top_k, const std::uint8_t* gate, const std::uint8_t* up, std::int64_t gu_row_bytes,
+               const std::uint8_t* down, std::int64_t dn_row_bytes, int I, float limit, std::uint16_t* out,
+               std::int64_t out_stride, void* ws, hipStream_t s);
 void iq_gemv(int type, const std::uint16_t* x, std::int64_t x_stride, const std::uint8_t* w, std::int64_t row_bytes,
              std::uint16_t* out, std::int64_t out_stride, int M, int N, int K, hipStream_t s);
 void w8_dequant(const std::uint8_t* w, int fmt, const float* scale, int smode, int bn, int bk, std::uint16_t* out,
