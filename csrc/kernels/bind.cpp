@@ -94,8 +94,9 @@ void bind(py::module_& m) {
       "w8_gemv",
       [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t w, int fmt, std::uintptr_t scale, int smode, int bn,
          int bk, std::uintptr_t bias, std::uintptr_t out, std::int64_t out_stride, int M, int N, int K, bool bf16,
-         std::uintptr_t stream) {
+         std::uintptr_t stream, std::int64_t ldw) {
         W8Gemv a;
+        a.ldw = ldw;
         a.x = P<const std::uint16_t>(x);
         a.x_stride = x_stride;
         a.w = P<const std::uint8_t>(w);
@@ -113,12 +114,17 @@ void bind(py::module_& m) {
         a.bf16 = bf16;
         w8_gemv(a, S(stream));
       },
-      "FP8/INT8 weight GEMV for small M (decode).");
+      "FP8/INT8 weight GEMV for small M (decode).", pybind11::arg("x"), pybind11::arg("x_stride"), pybind11::arg("w"),
+      pybind11::arg("fmt"), pybind11::arg("scale"), pybind11::arg("smode"), pybind11::arg("bn"), pybind11::arg("bk"),
+      pybind11::arg("bias"), pybind11::arg("out"), pybind11::arg("out_stride"), pybind11::arg("M"), pybind11::arg("N"),
+      pybind11::arg("K"), pybind11::arg("bf16"), pybind11::arg("stream"), pybind11::arg("ldw") = 0);
   m.def("w8_dequant", [](std::uintptr_t w, int fmt, std::uintptr_t scale, int smode, int bn, int bk, std::uintptr_t out,
-                         int N, int K, bool bf16, std::uintptr_t stream) {
+                         int N, int K, bool bf16, std::uintptr_t stream, std::int64_t ldw) {
     w8_dequant(P<const std::uint8_t>(w), fmt, P<const float>(scale), smode, bn, bk, P<std::uint16_t>(out), N, K, bf16,
-               S(stream));
-  });
+               S(stream), ldw);
+  }, pybind11::arg("w"), pybind11::arg("fmt"), pybind11::arg("scale"), pybind11::arg("smode"), pybind11::arg("bn"),
+     pybind11::arg("bk"), pybind11::arg("out"), pybind11::arg("N"), pybind11::arg("K"), pybind11::arg("bf16"),
+     pybind11::arg("stream"), pybind11::arg("ldw") = 0);
   m.def(
       "moe_fp8",
       [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t topk_ids, std::uintptr_t topk_w,

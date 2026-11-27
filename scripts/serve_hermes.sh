@@ -35,6 +35,9 @@ case "${1:-}" in
       # publish both Engram layers' row requests before layer 0, wait at each layer: overlaps cold-row NVMe reads
       # with compute (first-run DSpark step 97.8 -> 90.9 ms; identical output). DS41_ENGRAM_DEFER=0 disables.
       export VLLM_STRIX_DS41_ENGRAM_DEFER=${DS41_ENGRAM_DEFER:-1}
+      # FP8 dense rows that are a multiple of 4 KiB (wo_b K=8192, wo_a K=4096) padded by 128 B at load: no DRAM/MALL
+      # channel aliasing in the GEMV (160 -> 220 GB/s; DSpark step -6%). DS41_W8_PAD=0 disables.
+      export VLLM_STRIX_W8_PAD=${DS41_W8_PAD:-1}
       MODEL=$DS41
       ARGS="--served-model-name $NAME --max-model-len 65536 --max-num-seqs 2 --max-num-batched-tokens ${DS41_MNBT:-2048} \
 --kv-cache-memory-bytes 2147483648 --limit-mm-per-prompt '{\"image\":0}' --safetensors-load-strategy eager \

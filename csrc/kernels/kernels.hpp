@@ -115,6 +115,7 @@ struct W8Gemv {
   std::int64_t out_stride = 0;
   int M = 0, N = 0, K = 0;
   bool bf16 = false;
+  std::int64_t ldw = 0;  // weight row stride in bytes (0 = K); padded rows avoid 2 KiB channel aliasing
 };
 
 struct MoeW8 {
@@ -168,7 +169,7 @@ void moe_align_split(const std::int32_t* ids, int nv, int E, const std::int32_t*
 void w4_gemv(const W4Gemv& a, hipStream_t s);
 void w8_gemv(const W8Gemv& a, hipStream_t s);
 void w8_dequant(const std::uint8_t* w, int fmt, const float* scale, int smode, int bn, int bk, std::uint16_t* out,
-                int N, int K, bool bf16, hipStream_t s);
+                int N, int K, bool bf16, hipStream_t s, std::int64_t ldw = 0);
 void moe_w4(const MoeW4& a, hipStream_t s);
 void moe_mxfp4(const MoeMx& a, hipStream_t s);
 void swiglu_clamp(const std::uint16_t* c1, std::uint16_t* inter, std::int64_t rows, int I, float limit, hipStream_t s);

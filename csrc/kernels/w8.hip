@@ -147,7 +147,7 @@ __global__ __launch_bounds__(kThreads) void w8_gemv_kernel(const std::uint16_t* 
                                                           const float* __restrict__ scale, int smode, int bn, int bk,
                                                           const std::uint16_t* __restrict__ bias,
                                                           std::uint16_t* __restrict__ out, std::int64_t out_stride,
-                                                          int M, int N, int K) {
+                                                          int M, int N, int K, std::int64_t ldw) {
   constexpr int rows_per_block = (kThreads / 32) * (32 / LPR);
   constexpr int kstep = LPR * kKPerLane;
   const int lane = threadIdx.x % LPR;
@@ -158,7 +158,7 @@ __global__ __launch_bounds__(kThreads) void w8_gemv_kernel(const std::uint16_t* 
 #pragma unroll
   for (int m = 0; m < MT; ++m) acc[m] = 0.f;
   if (n < N) {
-    const std::uint8_t* wr = w + static_cast<std::int64_t>(n) * K;
+    const std::uint8_t* wr = w + static_cast<std::int64_t>(n) * ldw;
     const int kblocks = (K + bk - 1) / bk;
     const float* srow = smode == 2 ? scale + static_cast<std::int64_t>(n / bn) * kblocks : nullptr;
     for (int kb = lane * kKPerLane; kb < K; kb += kstep * kInflight) {
@@ -204,13 +204,14 @@ __global__ __launch_bounds__(kThreads) void w8_gemv_kernel(const std::uint16_t* 
 template <int FMT, bool BF>
 __global__ __launch_bounds__(kThreads) void w8_dequant_kernel(const std::uint8_t* __restrict__ w,
                                                              const float* __restrict__ scale, int smode, int bn, int bk,
-                                                             std::uint16_t* __restrict__ out, int N, int K) {
+                                                             std::uint16_t* __restrict__ out, int N, int K,
+                                                             std::int64_t ldw) {
   const std::int64_t idx = blockIdx.x * static_cast<std::int64_t>(kThreads) + threadIdx.x;  // 4 weights each
   const std::int64_t per_row = K / 4;
   const std::int64_t n = idx / per_row;
   if (n >= N) return;
   const int k0 = static_cast<int>(idx % per_row) * 4;
-  const std::uint32_t wv = *reinterpret_cast<const std::uint32_t*>(w + n * K + k0);
+  const std::uint32_t wv = *reinterpret_cast<const std::uint32_t*>(w + n * ldw + k0);
   float s = smode == 0 ? scale[0] : smode == 1 ? scale[n] : scale[(n / bn) * ((K + bk - 1) / bk) + k0 / bk];
   std::uint16_t vals[4];
 #pragma unroll
@@ -341,7 +342,7 @@ void launch(const W8Gemv& a, hipStream_t s) {
   constexpr int rpb = (kThreads / 32) * (32 / LPR);
   const dim3 grid((a.N + rpb - 1) / rpb, (a.M + MT - 1) / MT);
   hipLaunchKernelGGL((w8_gemv_kernel<FMT, BF, MT, LPR>), grid, dim3(kThreads), 0, s, a.x, a.x_stride, a.w, a.scale,
-                     a.smode, a.bn, a.bk, a.bias, a.out, a.out_stride, a.M, a.N, a.K);
+                     a.smode, a.bn, a.bk, a.bias, a.out, a.out_stride, a.M, a.N, a.K, a.ldw > 0 ? a.ldw : a.K);
 }
 
 template <int FMT, bool BF, int MT>
@@ -378,11 +379,12 @@ void w8_gemv(const W8Gemv& a, hipStream_t s) {
 }
 
 void w8_dequant(const std::uint8_t* w, int fmt, const float* scale, int smode, int bn, int bk, std::uint16_t* out,
-                int N, int K, bool bf16, hipStream_t s) {
+                int N, int K, bool bf16, hipStream_t s, std::int64_t ldw) {
+  if (ldw <= 0) ldw = K;
   if (K % 4 != 0) throw std::invalid_argument("strix_kernels: w8_dequant needs K % 4 == 0");
   const std::int64_t work = static_cast<std::int64_t>(N) * (K / 4);
   const dim3 grid(static_cast<unsigned>((work + kThreads - 1) / kThreads));
-#define D(F, B) hipLaunchKernelGGL((w8_dequant_kernel<F, B>), grid, dim3(kThreads), 0, s, w, scale, smode, bn, bk, out, N, K)
+#define D(F, B) hipLaunchKernelGGL((w8_dequant_kernel<F, B>), grid, dim3(kThreads), 0, s, w, scale, smode, bn, bk, out, N, K, ldw)
   if (fmt == 0) {
     if (bf16) D(0, true);
     else D(0, false);

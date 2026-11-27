@@ -16,6 +16,10 @@ from vllm.model_executor.layers.quantization.modelopt import ModelOptLinearMetho
 import vllm_strix.ops  # noqa: F401  (torch.ops.strix.w8_linear)
 from vllm_strix.ds41 import dense4
 
+import os
+
+_PAD = os.environ.get("VLLM_STRIX_W8_PAD", "0") == "1"
+
 
 class StrixMxfp8LinearMethod(ModelOptLinearMethod):
     def process_weights_after_loading(self, layer) -> None:
@@ -32,6 +36,14 @@ class StrixMxfp8LinearMethod(ModelOptLinearMethod):
                                     s.to(torch.int32) - 127).contiguous()
         layer.strix_bn = bn
         layer.weight_scale = None  # the expanded uint8 copy is no longer needed
+        if _PAD and K % 4096 == 0 and not dense4.wanted(getattr(layer, "prefix", ""), K):
+            # Rows that are a multiple of 4 KiB alias the same DRAM/MALL channels when the GEMV streams many rows
+            # at once (wo_b K=8192: 160 vs ~225 GB/s). Keep [N, K] as a view into rows padded by 128 bytes; the
+            # kernels take the row stride from the tensor.
+            padded = torch.empty((N, K + 128), dtype=w.dtype, device=w.device)
+            padded[:, :K].copy_(w)
+            layer.weight = torch.nn.Parameter(padded[:, :K], requires_grad=False)
+            w = layer.weight.data
         prefix = getattr(layer, "prefix", "")
         if dense4.wanted(prefix, K):
             saved = dense4.load_gptq(prefix)

@@ -186,10 +186,10 @@ def _w8_linear(
         out = torch.empty((M, N), dtype=x.dtype, device=x.device)
         if M > 0:
             _C.w8_gemv(x2.data_ptr(), x2.stride(0), w.data_ptr(), fmt, scale.data_ptr(), smode, bn, bk, _ptr(bias),
-                       out.data_ptr(), N, M, N, K, bf16, _stream())
+                       out.data_ptr(), N, M, N, K, bf16, _stream(), w.stride(0))
     else:
         wd = torch.empty((N, K), dtype=x.dtype, device=x.device)
-        _C.w8_dequant(w.data_ptr(), fmt, scale.data_ptr(), smode, bn, bk, wd.data_ptr(), N, K, bf16, _stream())
+        _C.w8_dequant(w.data_ptr(), fmt, scale.data_ptr(), smode, bn, bk, wd.data_ptr(), N, K, bf16, _stream(), w.stride(0))
         out = torch.nn.functional.linear(x2, wd, bias)
     return out.reshape(x.shape[:-1] + (N,))
 
