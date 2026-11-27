@@ -231,7 +231,13 @@ __global__ __launch_bounds__(256) void iq_gemv_q8_kernel(const std::int8_t* __re
     } else {
       d = h2f(b);
     }
-#pragma unroll
+    // the weight scale is constant over kSPS consecutive 8-groups (IQ2_XXS 4, IQ2_XS 2, IQ1_M 2): integer dot
+    // products accumulate over a scale group, then one float multiply-add per row
+    constexpr int kSPS = TYPE == kIqIQ2XXS ? 4 : 2;
+    int isum[MT];  // IQ1_M: 8 * dot +- per-8 activation sum (delta = +-1/8 exactly), so it stays integer
+    // full unroll for 1-2 rows; with more rows the hoisted activation loads of 8 groups x MT rows cost occupancy
+    constexpr int kUnroll = MT <= 2 ? 8 : kSPS;
+#pragma unroll kUnroll
     for (int si = 0; si < 8; ++si) {
       const int sub = qtr * 8 + si;
       std::uint64_t wv8;  // 8 signed int8 weights (grid units)
@@ -259,18 +265,34 @@ __global__ __launch_bounds__(256) void iq_gemv_q8_kernel(const std::int8_t* __re
         const int hn = (b[32 + (sub >> 1)] >> (4 * (sub & 1))) & 0xF;
         const int idx = b[sub] | ((hn & 7) << 8);
         wv8 = reinterpret_cast<const std::uint64_t*>(sgrid)[idx];
-        wdelta = (hn & 8) ? -kIQ1Delta : kIQ1Delta;
+        wdelta = (hn & 8) ? -1.f : 1.f;  // sign of the +-1/8 delta
       }
       const int k0 = blk * 256 + sub * 8;
+      if (si % kSPS == 0) {
+#pragma unroll
+        for (int m = 0; m < MT; ++m) isum[m] = 0;
+      }
 #pragma unroll
       for (int m = 0; m < MT; ++m) {
         if (m >= M) break;
         const std::uint64_t xv = *reinterpret_cast<const std::uint64_t*>(xq + static_cast<std::int64_t>(m) * K + k0);
-        int dot = sdot4(static_cast<std::uint32_t>(wv8), static_cast<std::uint32_t>(xv), 0);
-        dot = sdot4(static_cast<std::uint32_t>(wv8 >> 32), static_cast<std::uint32_t>(xv >> 32), dot);
-        float t = static_cast<float>(dot);
-        if constexpr (TYPE == kIqIQ1M) t += wdelta * static_cast<float>(xsum8[static_cast<std::int64_t>(m) * (K / 8) + (k0 >> 3)]);
-        acc[m] += wscale * xd[static_cast<std::int64_t>(m) * (K / 32) + (k0 >> 5)] * t;
+        if constexpr (TYPE == kIqIQ1M) {
+          int dt = sdot4(static_cast<std::uint32_t>(wv8), static_cast<std::uint32_t>(xv), 0);
+          dt = sdot4(static_cast<std::uint32_t>(wv8 >> 32), static_cast<std::uint32_t>(xv >> 32), dt);
+          const int xs8 = xsum8[static_cast<std::int64_t>(m) * (K / 8) + (k0 >> 3)];
+          isum[m] += 8 * dt + (wdelta < 0.f ? -xs8 : xs8);
+        } else {
+          isum[m] = sdot4(static_cast<std::uint32_t>(wv8), static_cast<std::uint32_t>(xv), isum[m]);
+          isum[m] = sdot4(static_cast<std::uint32_t>(wv8 >> 32), static_cast<std::uint32_t>(xv >> 32), isum[m]);
+        }
+      }
+      if (si % kSPS == kSPS - 1) {  // close the scale group (all its values share one 32-value activation scale)
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+          if (m >= M) break;
+          const float xs = xd[static_cast<std::int64_t>(m) * (K / 32) + (k0 >> 5)];
+          acc[m] += wscale * xs * static_cast<float>(isum[m]) * (TYPE == kIqIQ1M ? 0.125f : 1.f);
+        }
       }
     }
   }
