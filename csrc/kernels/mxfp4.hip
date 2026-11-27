@@ -434,6 +434,39 @@ __global__ __launch_bounds__(kThreads) void mx_dequant_kernel(const std::uint8_t
 }
 
 // DeepSeek clamped SwiGLU for the prefill path: c1 [rows][2I] bf16 (gate | up) -> inter [rows][I] bf16.
+// Vectorized 8 bf16s (16 bytes) per thread when I % 8 == 0.
+__global__ __launch_bounds__(kThreads) void swiglu_clamp_vec8_kernel(const std::uint16_t* __restrict__ c1,
+                                                                     std::uint16_t* __restrict__ inter,
+                                                                     std::int64_t rows, int I, float limit) {
+  const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * kThreads + threadIdx.x;
+  const int vcols = I >> 3;
+  if (idx >= rows * vcols) return;
+  const std::int64_t r = idx / vcols;
+  const int c = static_cast<int>(idx % vcols) << 3;
+  const uint4 gv = *reinterpret_cast<const uint4*>(c1 + r * 2 * I + c);
+  const uint4 uv = *reinterpret_cast<const uint4*>(c1 + r * 2 * I + I + c);
+  const std::uint32_t gw[4] = {gv.x, gv.y, gv.z, gv.w};
+  const std::uint32_t uw[4] = {uv.x, uv.y, uv.z, uv.w};
+  std::uint32_t ow[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    float g0 = bf16_to_f(static_cast<std::uint16_t>(gw[j] & 0xFFFFu));
+    float g1 = bf16_to_f(static_cast<std::uint16_t>(gw[j] >> 16));
+    float u0 = bf16_to_f(static_cast<std::uint16_t>(uw[j] & 0xFFFFu));
+    float u1 = bf16_to_f(static_cast<std::uint16_t>(uw[j] >> 16));
+    if (limit > 0.f) {
+      g0 = fminf(g0, limit);
+      g1 = fminf(g1, limit);
+      u0 = fminf(fmaxf(u0, -limit), limit);
+      u1 = fminf(fmaxf(u1, -limit), limit);
+    }
+    const std::uint16_t o0 = f_to_bf16(g0 / (1.f + __expf(-g0)) * u0);
+    const std::uint16_t o1 = f_to_bf16(g1 / (1.f + __expf(-g1)) * u1);
+    ow[j] = static_cast<std::uint32_t>(o0) | (static_cast<std::uint32_t>(o1) << 16);
+  }
+  *reinterpret_cast<uint4*>(inter + r * I + c) = uint4{ow[0], ow[1], ow[2], ow[3]};
+}
+
 __global__ __launch_bounds__(kThreads) void swiglu_clamp_kernel(const std::uint16_t* __restrict__ c1,
                                                                 std::uint16_t* __restrict__ inter, std::int64_t rows,
                                                                 int I, float limit) {
@@ -447,6 +480,37 @@ __global__ __launch_bounds__(kThreads) void swiglu_clamp_kernel(const std::uint1
     u = fminf(fmaxf(u, -limit), limit);
   }
   inter[i] = f_to_bf16(g / (1.f + __expf(-g)) * u);
+}
+
+// 1-pass deterministic BF16 top-k combine for prefill MoE: c3 [T][top_k][H] -> out [T][H] bf16.
+// Sums in ascending slot order in fp32, rounded once to bf16, vectorized 8 bf16s (16 B) per thread.
+__global__ __launch_bounds__(kThreads) void moe_combine_bf16_vec8_kernel(const std::uint16_t* __restrict__ c3,
+                                                                         std::uint16_t* __restrict__ out, int T,
+                                                                         int top_k, int H) {
+  const int vcols = H >> 3;
+  const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * kThreads + threadIdx.x;
+  if (idx >= static_cast<std::int64_t>(T) * vcols) return;
+  const int t = static_cast<int>(idx / vcols);
+  const int c = static_cast<int>(idx % vcols) << 3;
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  const std::uint16_t* base = c3 + static_cast<std::int64_t>(t) * top_k * H + c;
+  for (int s = 0; s < top_k; ++s) {
+    const uint4 v = *reinterpret_cast<const uint4*>(base + static_cast<std::int64_t>(s) * H);
+    acc[0] += bf16_to_f(static_cast<std::uint16_t>(v.x & 0xFFFFu));
+    acc[1] += bf16_to_f(static_cast<std::uint16_t>(v.x >> 16));
+    acc[2] += bf16_to_f(static_cast<std::uint16_t>(v.y & 0xFFFFu));
+    acc[3] += bf16_to_f(static_cast<std::uint16_t>(v.y >> 16));
+    acc[4] += bf16_to_f(static_cast<std::uint16_t>(v.z & 0xFFFFu));
+    acc[5] += bf16_to_f(static_cast<std::uint16_t>(v.z >> 16));
+    acc[6] += bf16_to_f(static_cast<std::uint16_t>(v.w & 0xFFFFu));
+    acc[7] += bf16_to_f(static_cast<std::uint16_t>(v.w >> 16));
+  }
+  uint4 ov;
+  ov.x = static_cast<std::uint32_t>(f_to_bf16(acc[0])) | (static_cast<std::uint32_t>(f_to_bf16(acc[1])) << 16);
+  ov.y = static_cast<std::uint32_t>(f_to_bf16(acc[2])) | (static_cast<std::uint32_t>(f_to_bf16(acc[3])) << 16);
+  ov.z = static_cast<std::uint32_t>(f_to_bf16(acc[4])) | (static_cast<std::uint32_t>(f_to_bf16(acc[5])) << 16);
+  ov.w = static_cast<std::uint32_t>(f_to_bf16(acc[6])) | (static_cast<std::uint32_t>(f_to_bf16(acc[7])) << 16);
+  *reinterpret_cast<uint4*>(out + static_cast<std::int64_t>(t) * H + c) = ov;
 }
 
 void check(const char* what) {
@@ -536,9 +600,24 @@ void moe_mxfp4(const MoeMx& a, hipStream_t s) {
 void swiglu_clamp(const std::uint16_t* c1, std::uint16_t* inter, std::int64_t rows, int I, float limit, hipStream_t s) {
   const std::int64_t n = rows * I;
   if (n == 0) return;
-  hipLaunchKernelGGL(swiglu_clamp_kernel, dim3(static_cast<unsigned>((n + kThreads - 1) / kThreads)), dim3(kThreads), 0,
-                     s, c1, inter, rows, I, limit);
+  if ((I & 7) == 0 && (((reinterpret_cast<std::uintptr_t>(c1) | reinterpret_cast<std::uintptr_t>(inter)) & 15u) == 0)) {
+    const std::int64_t nv = rows * (I >> 3);
+    hipLaunchKernelGGL(swiglu_clamp_vec8_kernel, dim3(static_cast<unsigned>((nv + kThreads - 1) / kThreads)),
+                       dim3(kThreads), 0, s, c1, inter, rows, I, limit);
+  } else {
+    hipLaunchKernelGGL(swiglu_clamp_kernel, dim3(static_cast<unsigned>((n + kThreads - 1) / kThreads)), dim3(kThreads),
+                       0, s, c1, inter, rows, I, limit);
+  }
   check("swiglu_clamp");
+}
+
+void moe_combine_bf16(const std::uint16_t* c3, std::uint16_t* out, int T, int top_k, int H, hipStream_t s) {
+  if (T <= 0 || H <= 0) return;
+  if ((H & 7) != 0) throw std::runtime_error("moe_combine_bf16: H must be a multiple of 8");
+  const std::int64_t nv = static_cast<std::int64_t>(T) * (H >> 3);
+  hipLaunchKernelGGL(moe_combine_bf16_vec8_kernel, dim3(static_cast<unsigned>((nv + kThreads - 1) / kThreads)),
+                     dim3(kThreads), 0, s, c3, out, T, top_k, H);
+  check("moe_combine_bf16");
 }
 
 void mx_dequant(const std::uint8_t* w, const std::uint8_t* sc, std::int64_t N, int K, std::uint16_t* out, bool bf16,

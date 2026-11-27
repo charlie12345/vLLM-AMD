@@ -353,6 +353,10 @@ def _moe_wmma(
         _C.moe_wmma(inter.data_ptr(), inter.stride(0), sid.data_ptr(), eid.data_ptr(), ntp_ptr, blocks, nv, 1,
                     w2.data_ptr(), s2.data_ptr(), _ptr(z2), bfmt, zmode, group, bn, bk, tw.data_ptr(), c3.data_ptr(),
                     c3.stride(0), H, I, bf16, c, s, _ptr(w2_hi), _ptr(w2_bias))
+    if bf16 and H % 8 == 0:
+        out = torch.empty((T, H), dtype=x.dtype, device=x.device)
+        _C.moe_combine_bf16(c3.data_ptr(), out.data_ptr(), T, top_k, H, s)
+        return out
     return c3.view(T, top_k, H).sum(dim=1, dtype=torch.float32).to(x.dtype)
 
 

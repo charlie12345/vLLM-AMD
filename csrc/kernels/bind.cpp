@@ -421,6 +421,9 @@ void bind(py::module_& m) {
   m.def("swiglu_clamp", [](std::uintptr_t c1, std::uintptr_t inter, std::int64_t rows, int I, float limit, std::uintptr_t s) {
     swiglu_clamp(P<const std::uint16_t>(c1), P<std::uint16_t>(inter), rows, I, limit, S(s));
   });
+  m.def("moe_combine_bf16", [](std::uintptr_t c3, std::uintptr_t out, int T, int top_k, int H, std::uintptr_t s) {
+    moe_combine_bf16(P<const std::uint16_t>(c3), P<std::uint16_t>(out), T, top_k, H, S(s));
+  });
   m.def("mx_set_config", [](int gu_lpr, int gu_inf, int dn_lpr, int dn_inf, int dn_waves) {
     MxConfig c;
     c.gu_lpr = gu_lpr;

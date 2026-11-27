@@ -260,6 +260,7 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
   }
   const std::uint8_t* b_src[BC];
   const std::uint8_t* b_hi[BC];
+  const std::uint8_t* b_sc[BC];
   bool b_act[BC], b_ok[BC];
   int b_lds[BC], b_n[BC], b_kc[BC];
 #pragma unroll
@@ -273,13 +274,27 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
     const std::int64_t brow = static_cast<std::int64_t>(e < 0 ? 0 : e) * N + (b_ok[c] ? b_n[c] : 0);
     b_src[c] = a.W + brow * row_bytes + ((BFMT == 0 || BFMT == 5) ? kc / 2 : (NK3 ? kc / 4 : kc));
     b_hi[c] = NK3 ? a.W_hi + brow * (K / 8) + kc / 8 : nullptr;
+    b_sc[c] = (BFMT == 5) ? static_cast<const std::uint8_t*>(a.scales) + brow * (K / 32) + kc / 32 : nullptr;
     b_lds[c] = r * LDS + kc;
+  }
+
+  // Per-wave active 16-row fragment mask (inspired by Tess-4.5/ciru-ai hip_moe_prefill.hip):
+  // skips LDS reads and WMMA instructions on all-padding 16-row fragments with zero extra passes.
+  std::uint32_t frag_mask = 0;
+  if (e >= 0) {
+#pragma unroll
+    for (int i = 0; i < FM; ++i) {
+      const int r = wm * (FM * 16) + i * 16 + (lane & 15);
+      const int id = a.sorted_ids[mb * BM + r];
+      if (__ballot(id < a.num_valid) != 0ull) frag_mask |= (1u << i);
+    }
   }
 
   // Register prefetch ring: global loads for step ks+PD are issued while step ks computes, so
   // each load has ~PD-1 steps of WMMA work to land (one step is ~180 ns; DRAM latency ~0.5-1 us).
   constexpr int PD = TL::PD;
   uint4 ra[PD][AC], rb[PD][BC];
+  std::uint8_t rsc[PD][BC];
   auto g_load = [&](int slot, int k0) {
 #pragma unroll
     for (int c = 0; c < AC; ++c) ra[slot][c] = a_ok[c] ? *reinterpret_cast<const uint4*>(a_src[c] + k0) : uint4{0, 0, 0, 0};
@@ -294,6 +309,7 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
         }
       } else {
         rb[slot][c] = b_ok[c] ? *reinterpret_cast<const uint4*>(b_src[c] + ((BFMT == 0 || BFMT == 5) ? k0 / 2 : k0)) : uint4{0, 0, 0, 0};
+        if constexpr (BFMT == 5) rsc[slot][c] = b_ok[c] ? b_sc[c][k0 / 32] : 127u;
       }
     }
   };
@@ -309,9 +325,7 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
       }
       if constexpr (BFMT == 4) z = 0;
       if constexpr (BFMT == 5) {
-        z = b_ok[c] ? static_cast<const std::uint8_t*>(a.scales)[(static_cast<std::int64_t>(e) * N + b_n[c]) * (K / 32) +
-                                                                 (k0 + b_kc[c]) / 32]
-                    : 127;
+        z = static_cast<int>(rsc[slot][c]);
       }
       if constexpr (BFMT == 0) {
         if (a.zmode == 1 && b_ok[c]) {
@@ -365,12 +379,20 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
     }
   };
 
-  v8f acc[FM][FN], tacc[FM][FN], rs[FM];
+  // BFMT 5 (MXFP4: scale baked into weights) and BFMT 2 (per-channel scale applied once in epilogue)
+  // accumulate straight into acc[], halving accumulator VGPR usage (saves 32 VGPRs/thread on T0/T1).
+  constexpr bool kDirectAcc = (BFMT == 5 || BFMT == 2);
+  v8f acc[FM][FN];
+  v8f tacc[kDirectAcc ? 1 : FM][kDirectAcc ? 1 : FN];
+  v8f rs[kRowSums ? FM : 1];
 #pragma unroll
   for (int i = 0; i < FM; ++i) {
-    rs[i] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+    if constexpr (kRowSums) rs[i] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
-    for (int j = 0; j < FN; ++j) acc[i][j] = tacc[i][j] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+    for (int j = 0; j < FN; ++j) {
+      acc[i][j] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+      if constexpr (!kDirectAcc) tacc[i][j] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+    }
   }
   Frag ones{};
   if constexpr (kRowSums) {
@@ -380,69 +402,91 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
     ones = q.f;
   }
 
-  const int nk = K / BK;
+  if (e >= 0) {
+    const int nk = K / BK;
 #pragma unroll
-  for (int u = 0; u < PD; ++u)
-    if (u < nk) g_load(u, u * BK);
-  s_store(0, 0, 0);
-  __syncthreads();
-  for (int ks0 = 0; ks0 < nk; ks0 += PD) {
+    for (int u = 0; u < PD; ++u)
+      if (u < nk) g_load(u, u * BK);
+    s_store(0, 0, 0);
+    __syncthreads();
+    for (int ks0 = 0; ks0 < nk; ks0 += PD) {
 #pragma unroll
-    for (int u = 0; u < PD; ++u) {  // unrolled so every ring index is a compile-time constant
-      const int ks = ks0 + u;
-      if (ks >= nk) break;
-      const int cur = ks & 1;
-      if (ks + PD < nk) g_load(u, (ks + PD) * BK);  // slot u's step ks is already in LDS
+      for (int u = 0; u < PD; ++u) {  // unrolled so every ring index is a compile-time constant
+        const int ks = ks0 + u;
+        if (ks >= nk) break;
+        const int cur = ks & 1;
+        if (ks + PD < nk) g_load(u, (ks + PD) * BK);  // slot u's step ks is already in LDS
+        if (frag_mask != 0) {
 #pragma unroll
-      for (int kk = 0; kk < BK; kk += 16) {
-        Frag fa[FM], fb[FN];
+          for (int kk = 0; kk < BK; kk += 16) {
+            Frag fa[FM], fb[FN];
 #pragma unroll
-        for (int i = 0; i < FM; ++i)
-          fa[i] = halo::mk_ldg<Frag>(&sA[cur][(wm * (FM * 16) + i * 16 + halo::a_row(lane)) * LDS + kk]);
+            for (int i = 0; i < FM; ++i)
+              if (frag_mask & (1u << i))
+                fa[i] = halo::mk_ldg<Frag>(&sA[cur][(wm * (FM * 16) + i * 16 + halo::a_row(lane)) * LDS + kk]);
 #pragma unroll
-        for (int j = 0; j < FN; ++j)
-          fb[j] = halo::mk_ldg<Frag>(&sB[cur][(wn * (FN * 16) + j * 16 + halo::b_col(lane)) * LDS + kk]);
+            for (int j = 0; j < FN; ++j)
+              fb[j] = halo::mk_ldg<Frag>(&sB[cur][(wn * (FN * 16) + j * 16 + halo::b_col(lane)) * LDS + kk]);
 #pragma unroll
-        for (int i = 0; i < FM; ++i) {
+            for (int i = 0; i < FM; ++i) {
+              if (!(frag_mask & (1u << i))) continue;
 #pragma unroll
-          for (int j = 0; j < FN; ++j) tacc[i][j] = halo::mma(fa[i], fb[j], tacc[i][j]);
-          if constexpr (kRowSums) rs[i] = halo::mma(fa[i], ones, rs[i]);
-        }
-      }
-      if ((ks + 1) % gsteps == 0) {  // close the quantisation group: scale into acc
-        const int g = ks / gsteps;
+              for (int j = 0; j < FN; ++j) {
+                if constexpr (kDirectAcc) acc[i][j] = halo::mma(fa[i], fb[j], acc[i][j]);
+                else tacc[i][j] = halo::mma(fa[i], fb[j], tacc[i][j]);
+              }
+              if constexpr (kRowSums) rs[i] = halo::mma(fa[i], ones, rs[i]);
+            }
+          }
+          if constexpr (!kDirectAcc) {
+            if ((ks + 1) % gsteps == 0) {  // close the quantisation group: scale into acc
+              const int g = ks / gsteps;
 #pragma unroll
-        for (int j = 0; j < FN; ++j) {
-          float f, zb;
-          col_factor(j, g, f, zb);
+              for (int j = 0; j < FN; ++j) {
+                float f, zb;
+                col_factor(j, g, f, zb);
 #pragma unroll
-          for (int i = 0; i < FM; ++i) {
+                for (int i = 0; i < FM; ++i) {
+                  if (!(frag_mask & (1u << i))) continue;
 #pragma unroll
-            for (int el = 0; el < 8; ++el) {
-              if constexpr (BFMT == 4) {
-                acc[i][j][el] += f * tacc[i][j][el] + zb * rs[i][el];
-              } else {
-                float v = tacc[i][j][el];
-                if constexpr (kRowSums) v -= zb * rs[i][el];
-                acc[i][j][el] += f * v;
+                  for (int el = 0; el < 8; ++el) {
+                    if constexpr (BFMT == 4) {
+                      acc[i][j][el] += f * tacc[i][j][el] + zb * rs[i][el];
+                    } else {
+                      float v = tacc[i][j][el];
+                      if constexpr (kRowSums) v -= zb * rs[i][el];
+                      acc[i][j][el] += f * v;
+                    }
+                  }
+                  tacc[i][j] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+                }
+              }
+              if constexpr (kRowSums) {
+#pragma unroll
+                for (int i = 0; i < FM; ++i) rs[i] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
               }
             }
-            tacc[i][j] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
           }
         }
-        if constexpr (kRowSums) {
-#pragma unroll
-          for (int i = 0; i < FM; ++i) rs[i] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
-        }
+        if (ks + 1 < nk) s_store(cur ^ 1, (u + 1) % PD, (ks + 1) * BK);
+        __syncthreads();
       }
-      if (ks + 1 < nk) s_store(cur ^ 1, (u + 1) % PD, (ks + 1) * BK);
-      __syncthreads();
     }
   }
 
   // ---- epilogue: D[2e + lane/16][lane%16] of each fragment ----
+  float cscale[FN];
+  if constexpr (BFMT == 2) {
+#pragma unroll
+    for (int j = 0; j < FN; ++j) {
+      float f, zb;
+      col_factor(j, 0, f, zb);
+      cscale[j] = f;
+    }
+  }
 #pragma unroll
   for (int i = 0; i < FM; ++i) {
+    if (e >= 0 && !(frag_mask & (1u << i))) continue;
 #pragma unroll
     for (int el = 0; el < 8; ++el) {
       const int r = wm * (FM * 16) + i * 16 + halo::d_row(lane, el);
@@ -452,7 +496,11 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
 #pragma unroll
       for (int j = 0; j < FN; ++j) {
         const int c = n0 + wn * (FN * 16) + j * 16 + halo::d_col(lane);
-        if (c < N) a.C[static_cast<std::int64_t>(id) * a.c_stride + c] = to16<BF>(e < 0 ? 0.f : acc[i][j][el] * tw);
+        if (c < N) {
+          float v = e < 0 ? 0.f : acc[i][j][el] * tw;
+          if constexpr (BFMT == 2) v *= cscale[j];
+          a.C[static_cast<std::int64_t>(id) * a.c_stride + c] = to16<BF>(v);
+        }
       }
     }
   }
