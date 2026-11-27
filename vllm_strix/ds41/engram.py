@@ -28,6 +28,9 @@ from vllm.logger import init_logger
 logger = init_logger("vllm.strix.ds41")
 
 ROW = 264
+# Split each K7 lookup: publish both Engram layers' requests before layer 0 (host gathers run in parallel and
+# overlap the GPU), wait only when each layer reads its rows. Graph-capturable (plain kernels in stream order).
+_DEFER = os.environ.get("VLLM_STRIX_DS41_ENGRAM_DEFER", "0") == "1"
 
 
 def _manifest() -> dict:
@@ -136,6 +139,11 @@ class StrixEngramEmbedding(nn.Module):
             return
         if self._reader_id is not None:
             P = self._n_local_heads
+            if _DEFER and T <= self._k7_max_tokens and out.shape[1] == P:
+                # prepare_embeddings (before layer 0): post now, wait when the layer reads its rows
+                torch.ops.strix.engram_publish(self._reader_id, 0, indices, self.head_start, out[:T])
+                self._pending = (out, T)
+                return
             if T <= self._k7_max_tokens:
                 torch.ops.strix.engram_lookup(self._reader_id, 0, indices, self.head_start, out[:T])
             else:
@@ -159,6 +167,14 @@ class StrixEngramEmbedding(nn.Module):
         if out.shape[1] > P:
             out[:T, P:].zero_()
 
+    def finish_pending(self) -> None:
+        """Second half of a deferred lookup (VLLM_STRIX_DS41_ENGRAM_DEFER): wait for the host gather, dequantise."""
+        pending = getattr(self, "_pending", None)
+        if pending is not None:
+            out, T = pending
+            self._pending = None
+            torch.ops.strix.engram_wait(self._reader_id, 0, T, out[:T])
+
     def forward(self, indices: torch.Tensor) -> torch.Tensor:
         from vllm.distributed import tensor_model_parallel_all_gather
 
@@ -175,3 +191,14 @@ def patch_engram() -> None:
 
     if em.ParallelEngramEmbedding is not StrixEngramEmbedding:
         em.ParallelEngramEmbedding = StrixEngramEmbedding
+    if _DEFER and not getattr(em.Engram._ready_rows, "_strix", False):
+        orig_ready = em.Engram._ready_rows
+
+        def _ready_rows(self, num_tokens):
+            finish = getattr(self.embed_tokens, "finish_pending", None)
+            if finish is not None:
+                finish()
+            return orig_ready(self, num_tokens)
+
+        _ready_rows._strix = True
+        em.Engram._ready_rows = _ready_rows

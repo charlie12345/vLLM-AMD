@@ -621,3 +621,36 @@ def _engram_lookup_fake(reader_id: int, table: int, indices: torch.Tensor, head_
 
 direct_register_custom_op("engram_lookup", _engram_lookup, mutates_args=["out"],
                           fake_impl=_engram_lookup_fake, target_lib=strix_lib)
+
+
+def _engram_publish(reader_id: int, table: int, indices: torch.Tensor, head_start: int, stage: torch.Tensor) -> None:
+    """First half of engram_lookup: post the request (stage = the rows the matching engram_wait fills; declared
+    mutated so graph capture keeps publish ordered before the wait)."""
+    T = indices.shape[0]
+    if T == 0:
+        return
+    ids = indices if (indices.dtype == torch.int64 and indices.stride(-1) == 1) else indices.to(torch.int64).contiguous()
+    _ENGRAM_READERS[reader_id].publish(table, ids.data_ptr(), ids.stride(0), T, head_start, _stream())
+
+
+def _engram_publish_fake(reader_id, table, indices, head_start, stage) -> None:
+    return None
+
+
+direct_register_custom_op("engram_publish", _engram_publish, mutates_args=["stage"],
+                          fake_impl=_engram_publish_fake, target_lib=strix_lib)
+
+
+def _engram_wait(reader_id: int, table: int, T: int, out: torch.Tensor) -> None:
+    if T == 0:
+        return
+    assert out.dtype == torch.bfloat16 and out.stride(-1) == 1 and out.stride(1) == 256, (out.dtype, out.stride())
+    _ENGRAM_READERS[reader_id].wait(table, T, out.data_ptr(), out.stride(0), _stream())
+
+
+def _engram_wait_fake(reader_id, table, T, out) -> None:
+    return None
+
+
+direct_register_custom_op("engram_wait", _engram_wait, mutates_args=["out"],
+                          fake_impl=_engram_wait_fake, target_lib=strix_lib)

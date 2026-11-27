@@ -52,6 +52,10 @@ class Reader {
   // out: bf16 [T][P][256] with row stride out_t_stride elements. Capturable.
   void lookup(int table, const std::int64_t* ids, int ids_stride, int T, int head_start, std::uint16_t* out,
               std::int64_t out_t_stride, hipStream_t s);
+  // lookup() split in two: publish() posts the request (call it early: the host gather overlaps GPU work),
+  // wait() blocks on it and dequantises into out. Same contract as lookup() otherwise.
+  void publish(int table, const std::int64_t* ids, int ids_stride, int T, int head_start, hipStream_t s);
+  void wait(int table, int T, std::uint16_t* out, std::int64_t out_t_stride, hipStream_t s);
   std::string status() const;
 
  private:

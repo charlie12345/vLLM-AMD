@@ -2,6 +2,7 @@
 """Speculative-decoding step accounting on a running server: tokens/s, steps, acceptance by position, ms/step.
 Usage: python tests/spec_step.py [URL] [max_tokens]"""
 import json
+import os
 import re
 import sys
 import time
@@ -35,7 +36,7 @@ def metrics():
 
 for name, p in PROMPTS.items():
     body = {"model": "deepseek-v4.1-flash-strix", "messages": [{"role": "user", "content": p}], "max_tokens": N,
-            "temperature": 0, "reasoning_effort": "low", "stream": True, "stream_options": {"include_usage": True}}
+            "temperature": 0, "reasoning_effort": os.environ.get("SPEC_EFFORT", "low"), "stream": True, "stream_options": {"include_usage": True}}
     m0 = metrics()
     t0 = time.perf_counter(); first = None; ntok = 0
     with urllib.request.urlopen(urllib.request.Request(URL + "/v1/chat/completions", json.dumps(body).encode(),

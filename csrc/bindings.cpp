@@ -87,6 +87,14 @@ PYBIND11_MODULE(_C, m) {
              r.lookup(table, reinterpret_cast<const std::int64_t*>(ids), ids_stride, T, head_start,
                       reinterpret_cast<std::uint16_t*>(out), out_t_stride, S(s));
            })
+      .def("publish",
+           [](Reader& r, int table, std::uintptr_t ids, int ids_stride, int T, int head_start, std::uintptr_t s) {
+             r.publish(table, reinterpret_cast<const std::int64_t*>(ids), ids_stride, T, head_start, S(s));
+           })
+      .def("wait",
+           [](Reader& r, int table, int T, std::uintptr_t out, std::int64_t out_t_stride, std::uintptr_t s) {
+             r.wait(table, T, reinterpret_cast<std::uint16_t*>(out), out_t_stride, S(s));
+           })
       .def("status", &Reader::status);
 
   strix_kernels::bind(m);

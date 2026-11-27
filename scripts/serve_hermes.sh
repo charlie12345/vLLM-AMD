@@ -32,6 +32,9 @@ case "${1:-}" in
       # fused one-kernel all-reduce cutoff (bytes). 64 KB (spec verify rows on the fused path) measured equal to
       # 16 KB once both are warmed up (2026-11-27): keep the C++ default unless DS41_USB4_FUSED_MAX is set.
       [ -n "${DS41_USB4_FUSED_MAX:-}" ] && export VLLM_STRIX_USB4_FUSED_MAX=$DS41_USB4_FUSED_MAX
+      # publish both Engram layers' row requests before layer 0, wait at each layer: overlaps cold-row NVMe reads
+      # with compute (first-run DSpark step 97.8 -> 90.9 ms; identical output). DS41_ENGRAM_DEFER=0 disables.
+      export VLLM_STRIX_DS41_ENGRAM_DEFER=${DS41_ENGRAM_DEFER:-1}
       MODEL=$DS41
       ARGS="--served-model-name $NAME --max-model-len 65536 --max-num-seqs 2 --max-num-batched-tokens ${DS41_MNBT:-2048} \
 --kv-cache-memory-bytes 2147483648 --limit-mm-per-prompt '{\"image\":0}' --safetensors-load-strategy eager \

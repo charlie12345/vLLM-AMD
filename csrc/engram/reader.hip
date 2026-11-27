@@ -278,6 +278,24 @@ void Reader::lookup(int table, const std::int64_t* ids, int ids_stride, int T, i
   check(hipGetLastError(), "wait_dequant");
 }
 
+void Reader::publish(int table, const std::int64_t* ids, int ids_stride, int T, int head_start, hipStream_t s) {
+  if (T <= 0) return;
+  if (T > max_tokens_) throw std::runtime_error("strix_engram: batch larger than max_tokens");
+  const int P = static_cast<int>(tables_[table].heads.size());
+  const std::int64_t* hd = head_dev_[table];
+  hipLaunchKernelGGL(publish_kernel, dim3(1), dim3(256), 0, s, ids, ids_stride, T, head_start, P, hd, hd + P, table,
+                     req_dev_, ctl_dev_, st_);
+  check(hipGetLastError(), "publish");
+}
+
+void Reader::wait(int table, int T, std::uint16_t* out, std::int64_t out_t_stride, hipStream_t s) {
+  if (T <= 0) return;
+  const int P = static_cast<int>(tables_[table].heads.size());
+  hipLaunchKernelGGL(wait_dequant_kernel, dim3((T * P + 7) / 8), dim3(256), 0, s, ctl_dev_, st_, rows_dev_, T, P, out,
+                     out_t_stride, timeout_ticks_);
+  check(hipGetLastError(), "wait_dequant");
+}
+
 std::string Reader::status() const {
   return "requests=" + std::to_string(__atomic_load_n(&ctl_->req_seq, __ATOMIC_ACQUIRE)) +
          " done=" + std::to_string(__atomic_load_n(&ctl_->done_seq, __ATOMIC_ACQUIRE)) +
