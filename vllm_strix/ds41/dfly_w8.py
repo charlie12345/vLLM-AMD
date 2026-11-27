@@ -41,6 +41,8 @@ def patch_dfly_w8() -> None:
     class StrixDFlyW8LinearMethod(UnquantizedLinearMethod):
         def process_weights_after_loading(self, layer) -> None:
             super().process_weights_after_loading(layer)
+            if getattr(layer, "strix_w8", None) is not None or getattr(layer, "weight", None) is None:
+                return  # already converted by the generic dfly.* patch (patch_dfly_w8_modules)
             w = layer.weight.data
             prefix = getattr(layer, "prefix", "")
             if w.dtype != torch.bfloat16 or w.dim() != 2 or w.shape[0] % 32 or w.shape[1] % 32 or "wo_a" in prefix:
@@ -66,3 +68,42 @@ def patch_dfly_w8() -> None:
 
     get_quant_method._strix = True
     cls.get_quant_method = get_quant_method
+
+
+def patch_dfly_w8_modules() -> None:
+    """The DFly2 modules (MLA projections, hidden/attentive correction, MTP fusion) are built without a quant config,
+    so they get UnquantizedLinearMethod directly and never reach DFlyQuantConfig. With VLLM_STRIX_DFLY_W8=1 quantise
+    those too (prefix 'dfly.', except wo_a, which project_output reads as a plain weight)."""
+    if os.environ.get("VLLM_STRIX_DFLY_W8", "0") != "1":
+        return
+    from vllm.logger import init_logger
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    log = init_logger("vllm.strix.ds41")
+    cls = UnquantizedLinearMethod
+    if getattr(cls, "_strix_dfly_w8", False):
+        return
+    orig_pw = cls.process_weights_after_loading
+    orig_apply = cls.apply
+
+    def process_weights_after_loading(self, layer) -> None:
+        orig_pw(self, layer)
+        prefix = getattr(layer, "prefix", "")
+        w = getattr(layer, "weight", None)
+        # routers (GateLinear) and wo_a read their weight directly instead of calling apply(): leave them BF16
+        if (not prefix.startswith("dfly.") or "wo_a" in prefix or prefix.endswith(".gate")
+                or type(layer).__name__ == "GateLinear" or w is None or w.dtype != torch.bfloat16
+                or w.dim() != 2 or w.shape[0] % 32 or w.shape[1] % 32):
+            return
+        layer.strix_w8, layer.strix_s8 = _quant_fp8_blocks(w.data)
+        layer.weight = None
+        log.info("strix dfly w8: %s %s -> FP8 32x32 blocks", prefix, tuple(w.shape))
+
+    def apply(self, layer, x, bias=None):
+        if getattr(layer, "strix_w8", None) is not None:
+            return torch.ops.strix.w8_linear(x, layer.strix_w8, 0, layer.strix_s8, 2, 32, 32, bias)
+        return orig_apply(self, layer, x, bias)
+
+    cls.process_weights_after_loading = process_weights_after_loading
+    cls.apply = apply
+    cls._strix_dfly_w8 = True
