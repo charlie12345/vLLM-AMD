@@ -98,11 +98,14 @@ def patch_indexer_logits() -> None:
     _CHECK = os.environ.get("VLLM_STRIX_DS41_INDEXER_CHECK", "0") == "1"
 
     def rocm_fp8_paged_mqa_logits(q_fp8, kv_cache_fp8, weights, context_lens, block_tables, schedule_metadata,
-                                  max_model_len, *, compress_ratio=1):
+                                  max_model_len, *, compress_ratio=1, **layout_kw):
+        # vLLM > 0.34 passes cache_layout ("NORMAL" = block-flat rows, else the shuffled 16x16 layout)
+        cache_layout = layout_kw.get("cache_layout")
         if ops._indexer_k_is_c4a_block_flat(compress_ratio) or q_fp8.shape[-1] > 128 or q_fp8.shape[2] > 64:
             return orig(q_fp8, kv_cache_fp8, weights, context_lens, block_tables, schedule_metadata, max_model_len,
-                        compress_ratio=compress_ratio)
-        shuffled = ops.indexer_k_cache_is_shuffled(kv_cache_fp8.shape[1])
+                        compress_ratio=compress_ratio, **layout_kw)
+        shuffled = (cache_layout != "NORMAL") if cache_layout is not None else ops.indexer_k_cache_is_shuffled(
+            kv_cache_fp8.shape[1])
         out = torch.ops.strix.indexer_logits(q_fp8, kv_cache_fp8, weights, context_lens, block_tables,
                                              max_model_len, shuffled)
         if _CHECK and not torch.cuda.is_current_stream_capturing():  # debug: compare with vLLM's reference

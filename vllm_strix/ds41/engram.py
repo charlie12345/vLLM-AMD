@@ -47,9 +47,12 @@ class StrixEngramEmbedding(nn.Module):
     """Same sharding and lookup() contract as vLLM's ParallelEngramEmbedding (TP heads, no DP/peer)."""
 
     def __init__(self, num_embeddings, dim, head_sizes, block_size=32, cpu_offload=False, dp_shared_memory=False,
-                 use_thp=False):
+                 use_thp=False, packed_fp4=False, **_newer_vllm_kwargs):
         super().__init__()
         assert dim == 256 and block_size == 32, (dim, block_size)
+        assert not packed_fp4, "strix Engram reader serves the FP8 tables (vLLM >= 0.34.1 packed_fp4 not supported)"
+        self.packed_fp4 = False
+        self.row_bytes = dim
         # True: Engram.prepare_embeddings goes through _start_prefetch (eager break, side stream), so the
         # host-side gather stays outside captured graphs
         self.stub = os.environ.get("VLLM_STRIX_DS41_ENGRAM_STUB", "0") == "1"  # speed experiments only: zeros
