@@ -140,6 +140,7 @@ struct F32 {
 
 // out[i] = a[i] + rx[i], computed in f32 and rounded once. Both ranks compute the same sum
 // (addition is commutative), so the two halves of the pair stay bit-identical.
+// 16-byte loads from the uncached RX buffer match allreduce_small_kernel (element loads are slow).
 template <typename E>
 __global__ void finish_sum_kernel(typename E::bits* __restrict__ out, const typename E::bits* __restrict__ a,
                                   const typename E::bits* __restrict__ rx, std::uint64_t n, HostCtl* ctl,
@@ -147,7 +148,24 @@ __global__ void finish_sum_kernel(typename E::bits* __restrict__ out, const type
   if (!wait_rx(ctl, st, timeout_ticks)) return;
   const std::uint64_t tid = blockIdx.x * static_cast<std::uint64_t>(blockDim.x) + threadIdx.x;
   const std::uint64_t stride = static_cast<std::uint64_t>(gridDim.x) * blockDim.x;
-  for (std::uint64_t i = tid; i < n; i += stride) out[i] = E::store(E::load(a[i]) + E::load(rx[i]));
+  constexpr int kPer = 16 / sizeof(typename E::bits);
+  const bool aligned = ((reinterpret_cast<std::uintptr_t>(out) | reinterpret_cast<std::uintptr_t>(a) |
+                         reinterpret_cast<std::uintptr_t>(rx)) & 15u) == 0;
+  const std::uint64_t nvec = aligned ? n / kPer : 0;
+  const uint4* a4 = reinterpret_cast<const uint4*>(a);
+  const uint4* r4 = reinterpret_cast<const uint4*>(rx);
+  uint4* o4 = reinterpret_cast<uint4*>(out);
+  for (std::uint64_t i = tid; i < nvec; i += stride) {
+    const uint4 av = a4[i], rv = r4[i];
+    uint4 ov;
+    const auto* ae = reinterpret_cast<const typename E::bits*>(&av);
+    const auto* re = reinterpret_cast<const typename E::bits*>(&rv);
+    auto* oe = reinterpret_cast<typename E::bits*>(&ov);
+#pragma unroll
+    for (int k = 0; k < kPer; ++k) oe[k] = E::store(E::load(ae[k]) + E::load(re[k]));
+    o4[i] = ov;
+  }
+  for (std::uint64_t i = nvec * kPer + tid; i < n; i += stride) out[i] = E::store(E::load(a[i]) + E::load(rx[i]));
 }
 
 // Decode-size all-reduce in ONE single-block kernel: copy to TX, publish, wait, sum. Saves the

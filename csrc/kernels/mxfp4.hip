@@ -57,18 +57,25 @@ __device__ inline void e2m1x8(std::uint32_t w, std::uint32_t out[4]) {
 // E8M0 exponent -> f32 2^(e-127), times the 2^14 the f16 decode left out.
 __device__ inline float e8m0_scale(std::uint8_t e) { return __uint_as_float(static_cast<std::uint32_t>(e + 14) << 23); }
 
-__device__ inline float dot32(uint4 wv, const std::uint32_t* x32) {
-  const std::uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
+__device__ inline void decode32(uint4 wv, std::uint32_t p[16]) {
+  e2m1x8(wv.x, p);
+  e2m1x8(wv.y, p + 4);
+  e2m1x8(wv.z, p + 8);
+  e2m1x8(wv.w, p + 12);
+}
+
+__device__ inline float dot32_decoded(const std::uint32_t p[16], const std::uint32_t* x32) {
   float part = 0.f;
 #pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    std::uint32_t p[4];
-    e2m1x8(words[i], p);
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-      part = __builtin_amdgcn_fdot2(__builtin_bit_cast(h2, p[j]), __builtin_bit_cast(h2, x32[i * 4 + j]), part, false);
-  }
+  for (int i = 0; i < 16; ++i)
+    part = __builtin_amdgcn_fdot2(__builtin_bit_cast(h2, p[i]), __builtin_bit_cast(h2, x32[i]), part, false);
   return part;
+}
+
+__device__ inline float dot32(uint4 wv, const std::uint32_t* x32) {
+  std::uint32_t p[16];
+  decode32(wv, p);
+  return dot32_decoded(p, x32);
 }
 
 template <int LPR>
@@ -215,47 +222,27 @@ __global__ __launch_bounds__(kThreads) void x_to_f16_kernel(
 }
 
 // Deduplicated gate_up + SwiGLU for small batches (2 <= T <= 8, e.g. DSpark verify).
-// Uses 0 dynamic LDS (full CU occupancy): x_f16 [T][H] (~60 KiB) stays hot in L1/L2 cache.
-// Each unique active expert's w13 is read once from DRAM and applied to all (token, slot) pairs
-// that selected it; duplicate pairs exit immediately. 100% deterministic and HIP-graph capturable.
+// Uses 0 LDS and 0 block-wide barriers: every wave finds duplicates in ~6 cycles via wave32
+// __ballot, x_f16 [T][H] (~60 KiB) stays hot in L1/L2 cache, and each unique expert's E2M1
+// weights are decoded once and reused across all matching (token, slot) pairs.
 template <int LPR, int INF>
 __global__ __launch_bounds__(kThreads) void moe_mx_gate_up_dedup_kernel(
     const _Float16* __restrict__ xf16, const std::int32_t* __restrict__ topk_ids,
     const float* __restrict__ topk_w, const std::int32_t* __restrict__ expert_map, int top_k, int pairs,
     const std::uint8_t* __restrict__ w13, const std::uint8_t* __restrict__ s13, _Float16* __restrict__ inter, int I,
     int H, float limit, bool model_bf16) {
-  __shared__ int s_occ[64];
-  __shared__ int s_cnt;
-  __shared__ int s_e;
   const int pair = blockIdx.y;
-  if (threadIdx.x == 0) {
-    int e = topk_ids[pair];
-    if (expert_map) e = e < 0 ? -1 : expert_map[e];
-    s_e = e;
-    int cnt = 0;
-    if (e >= 0) {
-      bool dup = false;
-      for (int p = 0; p < pair; ++p) {
-        int ep = topk_ids[p];
-        if (expert_map) ep = ep < 0 ? -1 : expert_map[ep];
-        if (ep == e) {
-          dup = true;
-          break;
-        }
-      }
-      if (!dup) {
-        for (int p = pair; p < pairs; ++p) {
-          int ep = topk_ids[p];
-          if (expert_map) ep = ep < 0 ? -1 : expert_map[ep];
-          if (ep == e && cnt < 64) s_occ[cnt++] = p;
-        }
-      }
-    }
-    s_cnt = cnt;
+  const int lane32 = threadIdx.x & 31;
+  int e0 = -2, e1 = -2;
+  if (lane32 < pairs) {
+    int t = topk_ids[lane32];
+    e0 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
   }
-  __syncthreads();
-  const int e = s_e;
-  const int cnt = s_cnt;
+  if (pairs > 32 && lane32 + 32 < pairs) {
+    int t = topk_ids[lane32 + 32];
+    e1 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
+  }
+  const int e = (pair < 32) ? __shfl(e0, pair, 32) : __shfl(e1, pair - 32, 32);
   constexpr int rows_per_block = (kThreads / 32) * (32 / LPR);
   const int lane = threadIdx.x % LPR;
   const int i = blockIdx.x * rows_per_block + threadIdx.x / LPR;
@@ -263,7 +250,9 @@ __global__ __launch_bounds__(kThreads) void moe_mx_gate_up_dedup_kernel(
     if (i < I && lane == 0) inter[static_cast<std::int64_t>(pair) * I + i] = static_cast<_Float16>(0.f);
     return;
   }
-  if (cnt == 0 || i >= I) return;  // duplicate or out-of-range row
+  std::uint64_t mask = static_cast<std::uint64_t>(__ballot(e0 == e)) & 0xFFFFFFFFull;
+  if (pairs > 32) mask |= (static_cast<std::uint64_t>(__ballot(e1 == e)) & 0xFFFFFFFFull) << 32;
+  if ((mask & ((1ull << pair) - 1ull)) != 0ull || i >= I) return;
 
   const std::int64_t rb = H / 2, sb = H / 32;
   const std::uint8_t* we = w13 + static_cast<std::int64_t>(e) * 2 * I * rb;
@@ -274,10 +263,16 @@ __global__ __launch_bounds__(kThreads) void moe_mx_gate_up_dedup_kernel(
   const std::uint8_t* su = se + static_cast<std::int64_t>(i + I) * sb;
   constexpr int kstep = LPR * kKPerLane;
 
-  for (int base = 0; base < cnt; base += 4) {
-    const int chunk = (cnt - base) < 4 ? (cnt - base) : 4;
+  while (mask) {
+    int occ[4];
+    int chunk = 0;
+    while (mask && chunk < 4) {
+      const int p = __ffsll(static_cast<long long>(mask)) - 1;
+      occ[chunk++] = p;
+      mask &= mask - 1ull;
+    }
     const _Float16* xp[4];
-    for (int c = 0; c < chunk; ++c) xp[c] = xf16 + static_cast<std::int64_t>(s_occ[base + c] / top_k) * H;
+    for (int c = 0; c < chunk; ++c) xp[c] = xf16 + static_cast<std::int64_t>(occ[c] / top_k) * H;
     float ag[4] = {0.f, 0.f, 0.f, 0.f};
     float au[4] = {0.f, 0.f, 0.f, 0.f};
     for (int kb = lane * kKPerLane; kb < H; kb += kstep * INF) {
@@ -296,10 +291,16 @@ __global__ __launch_bounds__(kThreads) void moe_mx_gate_up_dedup_kernel(
         if (k0 < H) {
           const float scg = e8m0_scale(sg[k0 >> 5]);
           const float scu = e8m0_scale(su[k0 >> 5]);
+          std::uint32_t pw[16];
+          decode32(wvg[u], pw);
           for (int c = 0; c < chunk; ++c) {
             const std::uint32_t* x32 = reinterpret_cast<const std::uint32_t*>(xp[c] + k0);
-            ag[c] += dot32(wvg[u], x32) * scg;
-            au[c] += dot32(wvu[u], x32) * scu;
+            ag[c] += dot32_decoded(pw, x32) * scg;
+          }
+          decode32(wvu[u], pw);
+          for (int c = 0; c < chunk; ++c) {
+            const std::uint32_t* x32 = reinterpret_cast<const std::uint32_t*>(xp[c] + k0);
+            au[c] += dot32_decoded(pw, x32) * scu;
           }
         }
       }
@@ -308,7 +309,7 @@ __global__ __launch_bounds__(kThreads) void moe_mx_gate_up_dedup_kernel(
       const float g0 = reduce_lanes<LPR>(ag[c]);
       const float u0 = reduce_lanes<LPR>(au[c]);
       if (lane == 0) {
-        const int p = s_occ[base + c];
+        const int p = occ[c];
         float g = round_model(g0, model_bf16), u = round_model(u0, model_bf16);
         if (limit > 0.f) {
           u = fminf(fmaxf(u, -limit), limit);
@@ -321,45 +322,25 @@ __global__ __launch_bounds__(kThreads) void moe_mx_gate_up_dedup_kernel(
   }
 }
 
-// Deduplicated down projection for small batches (2 <= T <= 8): 0 dynamic LDS, reads inter [pairs][I]
-// hot from L1/L2 cache and reads each unique expert's w2 once; combine_kernel sums ascending slots.
+// Deduplicated down projection for small batches (2 <= T <= 8): 0 LDS, 0 block barriers, reads
+// inter [pairs][I] hot from L1/L2 cache, decodes each unique expert's w2 once; combine_kernel sums slots.
 template <int LPR, int INF>
 __global__ __launch_bounds__(kThreads) void moe_mx_down_dedup_kernel(
     const _Float16* __restrict__ inter, const std::int32_t* __restrict__ topk_ids,
     const std::int32_t* __restrict__ expert_map, int pairs, const std::uint8_t* __restrict__ w2,
     const std::uint8_t* __restrict__ s2, float* __restrict__ down_part, int I, int H) {
-  __shared__ int s_occ[64];
-  __shared__ int s_cnt;
-  __shared__ int s_e;
   const int pair = blockIdx.y;
-  if (threadIdx.x == 0) {
-    int e = topk_ids[pair];
-    if (expert_map) e = e < 0 ? -1 : expert_map[e];
-    s_e = e;
-    int cnt = 0;
-    if (e >= 0) {
-      bool dup = false;
-      for (int p = 0; p < pair; ++p) {
-        int ep = topk_ids[p];
-        if (expert_map) ep = ep < 0 ? -1 : expert_map[ep];
-        if (ep == e) {
-          dup = true;
-          break;
-        }
-      }
-      if (!dup) {
-        for (int p = pair; p < pairs; ++p) {
-          int ep = topk_ids[p];
-          if (expert_map) ep = ep < 0 ? -1 : expert_map[ep];
-          if (ep == e && cnt < 64) s_occ[cnt++] = p;
-        }
-      }
-    }
-    s_cnt = cnt;
+  const int lane32 = threadIdx.x & 31;
+  int e0 = -2, e1 = -2;
+  if (lane32 < pairs) {
+    int t = topk_ids[lane32];
+    e0 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
   }
-  __syncthreads();
-  const int e = s_e;
-  const int cnt = s_cnt;
+  if (pairs > 32 && lane32 + 32 < pairs) {
+    int t = topk_ids[lane32 + 32];
+    e1 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
+  }
+  const int e = (pair < 32) ? __shfl(e0, pair, 32) : __shfl(e1, pair - 32, 32);
   constexpr int rows_per_block = (kThreads / 32) * (32 / LPR);
   const int lane = threadIdx.x % LPR;
   const int h = blockIdx.x * rows_per_block + threadIdx.x / LPR;
@@ -367,17 +348,25 @@ __global__ __launch_bounds__(kThreads) void moe_mx_down_dedup_kernel(
     if (h < H && lane == 0) down_part[static_cast<std::int64_t>(pair) * H + h] = 0.f;
     return;
   }
-  if (cnt == 0 || h >= H) return;
+  std::uint64_t mask = static_cast<std::uint64_t>(__ballot(e0 == e)) & 0xFFFFFFFFull;
+  if (pairs > 32) mask |= (static_cast<std::uint64_t>(__ballot(e1 == e)) & 0xFFFFFFFFull) << 32;
+  if ((mask & ((1ull << pair) - 1ull)) != 0ull || h >= H) return;
 
   const std::int64_t rb = I / 2, sb = I / 32;
   const std::uint8_t* wr = w2 + (static_cast<std::int64_t>(e) * H + h) * rb;
   const std::uint8_t* sr = s2 + (static_cast<std::int64_t>(e) * H + h) * sb;
   constexpr int kstep = LPR * kKPerLane;
 
-  for (int base = 0; base < cnt; base += 4) {
-    const int chunk = (cnt - base) < 4 ? (cnt - base) : 4;
+  while (mask) {
+    int occ[4];
+    int chunk = 0;
+    while (mask && chunk < 4) {
+      const int p = __ffsll(static_cast<long long>(mask)) - 1;
+      occ[chunk++] = p;
+      mask &= mask - 1ull;
+    }
     const _Float16* ip[4];
-    for (int c = 0; c < chunk; ++c) ip[c] = inter + static_cast<std::int64_t>(s_occ[base + c]) * I;
+    for (int c = 0; c < chunk; ++c) ip[c] = inter + static_cast<std::int64_t>(occ[c]) * I;
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
     for (int kb = lane * kKPerLane; kb < I; kb += kstep * INF) {
       uint4 wv[INF];
@@ -391,16 +380,18 @@ __global__ __launch_bounds__(kThreads) void moe_mx_down_dedup_kernel(
         const int k0 = kb + u * kstep;
         if (k0 < I) {
           const float sc = e8m0_scale(sr[k0 >> 5]);
+          std::uint32_t pw[16];
+          decode32(wv[u], pw);
           for (int c = 0; c < chunk; ++c) {
             const std::uint32_t* x32 = reinterpret_cast<const std::uint32_t*>(ip[c] + k0);
-            acc[c] += dot32(wv[u], x32) * sc;
+            acc[c] += dot32_decoded(pw, x32) * sc;
           }
         }
       }
     }
     for (int c = 0; c < chunk; ++c) {
       const float v = reduce_lanes<LPR>(acc[c]);
-      if (lane == 0) down_part[static_cast<std::int64_t>(s_occ[base + c]) * H + h] = v;
+      if (lane == 0) down_part[static_cast<std::int64_t>(occ[c]) * H + h] = v;
     }
   }
 }
