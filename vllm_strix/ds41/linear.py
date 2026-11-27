@@ -14,6 +14,7 @@ import torch
 from vllm.model_executor.layers.quantization.modelopt import ModelOptLinearMethod
 
 import vllm_strix.ops  # noqa: F401  (torch.ops.strix.w8_linear)
+from vllm_strix.ds41 import dense4
 
 
 class StrixMxfp8LinearMethod(ModelOptLinearMethod):
@@ -31,19 +32,33 @@ class StrixMxfp8LinearMethod(ModelOptLinearMethod):
                                     s.to(torch.int32) - 127).contiguous()
         layer.strix_bn = bn
         layer.weight_scale = None  # the expanded uint8 copy is no longer needed
-        from vllm_strix.ds41 import dense4
-
-        if dense4.wanted(getattr(layer, "prefix", ""), K):
-            w4, z4, s4 = dense4.requantize(w, layer.strix_s, bn)
+        prefix = getattr(layer, "prefix", "")
+        if dense4.wanted(prefix, K):
+            saved = dense4.load_gptq(prefix)
+            if saved is None and prefix.endswith("wo_a"):  # grouped: one GPTQ file per output group
+                parts, g = [], 0
+                while (d := dense4.load_gptq(f"{prefix}#g{g}")) is not None:
+                    parts.append(d)
+                    g += 1
+                if parts:
+                    saved = {k: torch.cat([d[k] for d in parts]) for k in ("w4", "z4", "s4")}
+            if saved is not None and saved["w4"].shape[0] == N:
+                w4, z4, s4 = saved["w4"], saved["z4"], saved["s4"]
+                kind = "GPTQ"
+            else:
+                w4, z4, s4 = dense4.requantize(w, layer.strix_s, bn)
+                kind = "RTN"
             layer.strix_w4, layer.strix_z4, layer.strix_s4 = w4, z4, s4
             layer.weight = None  # drop the FP8 bytes; apply() and the wo_a patch use the INT4 copy
             layer.strix_s = None
             from vllm.logger import init_logger
 
-            init_logger("vllm.strix.ds41").info("strix ds41 dense4: %s %s -> INT4 g128", getattr(layer, "prefix", "?"),
-                                                tuple(w.shape))
+            init_logger("vllm.strix.ds41").info("strix ds41 dense4: %s %s -> INT4 g128 (%s)", prefix, tuple(w.shape), kind)
 
     def apply(self, layer, x, bias=None):
+        c = dense4.calib()
+        if c is not None and getattr(layer, "weight", None) is not None:
+            c.observe(layer, getattr(layer, "prefix", ""), x)
         if getattr(layer, "strix_w4", None) is not None:
             if bias is not None and bias.dtype != x.dtype:
                 bias = bias.to(x.dtype)

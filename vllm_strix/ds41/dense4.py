@@ -29,6 +29,8 @@ def mode() -> str:
 
 def wanted(prefix: str, K: int) -> bool:
     m = mode()
+    if m.startswith("gptq:"):
+        m = "1"
     if m == "0" or K % GROUP != 0:
         return False
     if m != "all" and (prefix.startswith("mtp.") or ".mtp." in prefix or "mtp" in prefix.split(".")[:2]):
@@ -84,3 +86,183 @@ def requantize(w: torch.Tensor, s: torch.Tensor, bn: int, chunk_rows: int = 2048
         pz.append(b)
         ps.append(c)
     return torch.cat(pw), torch.cat(pz), torch.cat(ps).bfloat16()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# GPTQ (Frantar et al., "GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers", 2022),
+# written from the paper's algorithm: columns are quantised left to right and each column's rounding error is
+# spread over the not-yet-quantised columns through the inverse Hessian of the layer input (H = sum x^T x).
+# Group parameters (asymmetric INT4, bf16 scale, integer zero, 128 columns) are chosen when a group starts, from
+# the error-updated weights, with the same clipping search as the RTN path.
+@torch.no_grad()
+def _group_params(Wg: torch.Tensor):
+    lo0, hi0 = Wg.amin(-1), Wg.amax(-1)
+    best_err = torch.full(lo0.shape, float("inf"), device=Wg.device)
+    best_s, best_z = torch.ones_like(lo0), torch.zeros_like(lo0)
+    for f in _SHRINK:
+        lo, hi = lo0 * f, hi0 * f
+        s = ((hi - lo) / 15.0).clamp_min(1e-12).bfloat16().float()
+        z = torch.round(-lo / s).clamp(0, 15)
+        q = torch.clamp(torch.round(Wg / s[:, None]) + z[:, None], 0, 15)
+        err = ((q - z[:, None]) * s[:, None] - Wg).square().sum(-1)
+        better = err < best_err
+        best_err = torch.where(better, err, best_err)
+        best_s = torch.where(better, s, best_s)
+        best_z = torch.where(better, z, best_z)
+    return best_s, best_z
+
+
+@torch.no_grad()
+def gptq(W: torch.Tensor, H: torch.Tensor, damp: float = 0.01):
+    """W f32 [N][K] (modified in place), H f32 [K][K] -> (w4 uint8 [N][K/2], zeros uint8 [N][K/G], scales bf16)."""
+    N, K = W.shape
+    H = H.clone()
+    dead = torch.diag(H) == 0
+    H[dead, dead] = 1.0
+    W[:, dead] = 0.0
+    H += torch.eye(K, device=H.device) * (damp * torch.mean(torch.diag(H)))
+    L = torch.linalg.cholesky(H)
+    Hinv = torch.linalg.cholesky(torch.cholesky_inverse(L), upper=True)
+    del L, H
+    Q = torch.empty((N, K), dtype=torch.uint8, device=W.device)
+    S = torch.empty((N, K // GROUP), dtype=torch.float32, device=W.device)
+    Z = torch.empty((N, K // GROUP), dtype=torch.float32, device=W.device)
+    for i1 in range(0, K, GROUP):
+        i2 = i1 + GROUP
+        W1 = W[:, i1:i2].clone()
+        Err = torch.empty_like(W1)
+        Hi = Hinv[i1:i2, i1:i2]
+        s, z = _group_params(W1)
+        S[:, i1 // GROUP], Z[:, i1 // GROUP] = s, z
+        for i in range(GROUP):
+            w = W1[:, i]
+            q = torch.clamp(torch.round(w / s) + z, 0, 15)
+            Q[:, i1 + i] = q.to(torch.uint8)
+            e = (w - (q - z) * s) / Hi[i, i]
+            W1[:, i:] -= e[:, None] * Hi[i, i:][None, :]
+            Err[:, i] = e
+        if i2 < K:
+            W[:, i2:] -= Err @ Hinv[i1:i2, i2:]
+    packed = (Q[:, 0::2] | (Q[:, 1::2] << 4)).contiguous()
+    return packed, Z.to(torch.uint8).contiguous(), S.bfloat16().contiguous()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Calibration inside the serving process (VLLM_STRIX_DS41_GPTQ_CALIB=dir, FP8 weights, DENSE4 off).
+# Arm with `touch dir/ARM`, then send calibration prompts (tests/gptq_calib_client.py). Eager prefill forwards
+# (>= 64 rows, not graph capture) add x^T x of each dense layer input for the current set of decoder layers;
+# after GPTQ_TOKENS rows the set is quantised (both ranks see the same tokens, so they move in lockstep), saved
+# to dir/r<rank>/<prefix>.pt, and the next set starts. dir/r<rank>/DONE marks the end. Run it with decoder
+# replay off (VLLM_STRIX_DS41_REPLAY=0), or layers 21-39 only see each request's last 128 tokens.
+import re as _re  # noqa: E402
+import time as _time  # noqa: E402
+
+_LAYER_RE = _re.compile(r"layers\.(\d+)\.")
+
+
+class _Calib:
+    def __init__(self, d: str):
+        self.dir = d
+        self.tokens = int(os.environ.get("VLLM_STRIX_DS41_GPTQ_TOKENS", "16384"))
+        self.per = int(os.environ.get("VLLM_STRIX_DS41_GPTQ_LAYERS_PER_PASS", "4"))
+        self.max_layer = int(os.environ.get("VLLM_STRIX_DS41_GPTQ_MAX_LAYER", "39"))
+        self.first = 0
+        self.H: dict[str, torch.Tensor] = {}
+        self.layers: dict[str, tuple] = {}
+        self.count = 0
+        self.counter_key = None
+        self.armed = False
+        self._checked = 0.0
+        self.rank = None
+
+    def _rank(self):
+        if self.rank is None:
+            from vllm.distributed import get_tensor_model_parallel_rank
+
+            self.rank = get_tensor_model_parallel_rank()
+            os.makedirs(os.path.join(self.dir, f"r{self.rank}"), exist_ok=True)
+        return self.rank
+
+    def _is_armed(self):
+        if not self.armed and _time.monotonic() - self._checked > 1.0:
+            self._checked = _time.monotonic()
+            self.armed = os.path.exists(os.path.join(self.dir, "ARM"))
+        return self.armed
+
+    def observe(self, layer, key: str, x: torch.Tensor, rows: tuple | None = None):
+        if self.first > self.max_layer or x.shape[0] < 64 or torch.cuda.is_current_stream_capturing():
+            return
+        if not self._is_armed():
+            return
+        m = _LAYER_RE.search(key)
+        if m is None:
+            return
+        li = int(m.group(1))
+        if not (self.first <= li < self.first + self.per):
+            return
+        xf = x.reshape(-1, x.shape[-1]).float()
+        h = self.H.get(key)
+        if h is None:
+            h = self.H[key] = torch.zeros((xf.shape[1], xf.shape[1]), dtype=torch.float32, device=x.device)
+            self.layers[key] = (layer, rows)
+        h.addmm_(xf.t(), xf)
+        if self.counter_key is None:
+            self.counter_key = key
+        if key == self.counter_key:
+            self.count += xf.shape[0]
+            if self.count >= self.tokens:
+                self._finish_pass()
+
+    def _finish_pass(self):
+        from vllm.logger import init_logger
+
+        log = init_logger("vllm.strix.ds41")
+        r = self._rank()
+        t0 = _time.time()
+        for key, h in self.H.items():
+            layer, rows = self.layers[key]
+            w, s, bn = layer.weight, layer.strix_s, layer.strix_bn
+            sl = slice(0, w.shape[0]) if rows is None else slice(*rows)
+            W = fp8_block_to_f32(w, s, bn, sl)
+            w4, z4, s4 = gptq(W, h)
+            torch.save({"w4": w4.cpu(), "z4": z4.cpu(), "s4": s4.cpu(), "rows": rows, "tokens": self.count},
+                       os.path.join(self.dir, f"r{r}", f"{key}.pt"))
+        log.info("strix ds41 gptq: layers %d-%d quantised (%d matrices, %d tokens) in %.1f s", self.first,
+                 self.first + self.per - 1, len(self.H), self.count, _time.time() - t0)
+        self.H.clear()
+        self.layers.clear()
+        torch.cuda.empty_cache()
+        self.first += self.per
+        self.count = 0
+        self.counter_key = None
+        if self.first > self.max_layer:
+            open(os.path.join(self.dir, f"r{r}", "DONE"), "w").write(f"{_time.ctime()}\n")
+            log.info("strix ds41 gptq: calibration DONE")
+        else:
+            open(os.path.join(self.dir, f"r{r}", "PROGRESS"), "w").write(f"{self.first}\n")
+
+
+_CALIB = None
+
+
+def calib():
+    global _CALIB
+    d = os.environ.get("VLLM_STRIX_DS41_GPTQ_CALIB", "")
+    if not d:
+        return None
+    if _CALIB is None:
+        _CALIB = _Calib(d)
+    return _CALIB
+
+
+def load_gptq(prefix: str, rows: tuple | None = None):
+    """DENSE4=gptq:<dir>: the saved INT4 tensors for this rank's layer (key = prefix, + #g<i> for wo_a groups)."""
+    m = mode()
+    if not m.startswith("gptq:"):
+        return None
+    from vllm.distributed import get_tensor_model_parallel_rank
+
+    p = os.path.join(m[5:], f"r{get_tensor_model_parallel_rank()}", f"{prefix}.pt")
+    if not os.path.exists(p):
+        return None
+    return torch.load(p, map_location="cuda")

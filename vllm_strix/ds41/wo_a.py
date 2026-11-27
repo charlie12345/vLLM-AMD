@@ -15,6 +15,7 @@ import os
 import torch
 
 import vllm_strix.ops  # noqa: F401
+from vllm_strix.ds41 import dense4
 
 ENABLED = os.environ.get("VLLM_STRIX_DS41_WO_A", "1") == "1"
 
@@ -43,6 +44,10 @@ def patch_wo_a() -> None:
             z = torch.stack([torch.ops.strix.w4_linear(og[:, g], w4[g * R:(g + 1) * R], s4[g * R:(g + 1) * R],
                                                        z4[g * R:(g + 1) * R], 2, 128, None) for g in range(G)], dim=1)
             return self._wo_b_after_wo_a(z.flatten(1))
+        c = dense4.calib()
+        if c is not None:
+            for g in range(G):
+                c.observe(wo_a, f"{getattr(wo_a, 'prefix', '')}#g{g}", og[:, g], (g * R, (g + 1) * R))
         bn = wo_a.strix_bn
         w, s = wo_a.weight, wo_a.strix_s
         z = torch.stack([torch.ops.strix.w8_linear(og[:, g], w[g * R:(g + 1) * R], 0, s[g * R // bn:(g + 1) * R // bn],
