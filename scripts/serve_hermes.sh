@@ -39,7 +39,7 @@ case "${1:-}" in
       # channel aliasing in the GEMV (160 -> 220 GB/s; DSpark step -6%). DS41_W8_PAD=0 disables.
       export VLLM_STRIX_W8_PAD=${DS41_W8_PAD:-1}
       MODEL=$DS41
-      ARGS="--served-model-name $NAME --max-model-len 65536 --max-num-seqs 2 --max-num-batched-tokens ${DS41_MNBT:-2048} \
+      ARGS="--served-model-name $NAME --max-model-len ${DS41_MAXLEN:-65536} --max-num-seqs 2 --max-num-batched-tokens ${DS41_MNBT:-2048} \
 --kv-cache-memory-bytes 2147483648 --limit-mm-per-prompt '{\"image\":${DS41_IMAGES:-2}}' --mm-encoder-tp-mode ${DS41_MM_TP:-data} --mm-encoder-attn-backend ${DS41_MM_ATTN:-TRITON_ATTN} --safetensors-load-strategy eager \
 --enable-auto-tool-choice --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41 \
 --override-generation-config '{\"temperature\":0.6,\"top_p\":0.95}' --distributed-timeout-seconds 7200"
