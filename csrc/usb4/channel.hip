@@ -632,9 +632,9 @@ std::string Channel::stats() const {
   const auto& s = streams_.stats();
   return "messages=" + std::to_string(s.messages) + " out=" + std::to_string(s.bytes_out) +
          " in=" + std::to_string(s.bytes_in) + " polls=" + std::to_string(s.polls) +
-         " streams=" + std::to_string(streams_.num_streams()) + " per_stream=" + [&] {
+         " streams=" + std::to_string(streams_.opened_streams()) + " per_stream=" + [&] {
            std::string r;
-           for (std::size_t i = 0; i < streams_.num_streams() && i < 8; ++i)
+           for (std::size_t i = 0; i < streams_.opened_streams() && i < 8; ++i)
              r += (i ? "/" : "") + std::to_string(s.stream_bytes[i] >> 20) + "MiB";
            return r;
          }();

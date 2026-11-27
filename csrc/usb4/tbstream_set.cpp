@@ -119,10 +119,11 @@ TbStreamSet::TbStreamSet(std::vector<std::string> paths, int rank, int open_time
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     fds_.push_back(fd);
+    opened_ = fds_.size();
   }
 }
 
-TbStreamSet::TbStreamSet(std::vector<int> fds, int rank) : fds_(std::move(fds)), rank_(rank) {
+TbStreamSet::TbStreamSet(std::vector<int> fds, int rank) : fds_(std::move(fds)), opened_(fds_.size()), rank_(rank) {
   min_part = static_cast<std::size_t>(env_int("VLLM_STRIX_USB4_MIN_PART", 8192));  // measured: 8 KiB parts give the lowest small-message latency
   spin_us = env_int("VLLM_STRIX_USB4_SPIN_US", 2000);
   crc = env_int("VLLM_STRIX_USB4_CRC", 0) != 0;

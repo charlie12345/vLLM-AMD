@@ -59,6 +59,7 @@ class TbStreamSet {
   const std::string& error() const { return error_; }
   bool failed() const { return !error_.empty(); }
   std::size_t num_streams() const { return fds_.size(); }
+  std::size_t opened_streams() const { return opened_; }  // still valid after close(), for the stats line
   const StreamStats& stats() const { return stats_; }
 
   // Tunables (env: VLLM_STRIX_USB4_MIN_PART, VLLM_STRIX_USB4_SPIN_US, VLLM_STRIX_USB4_CRC).
@@ -74,6 +75,7 @@ class TbStreamSet {
   void plan(std::size_t bytes, std::uint64_t seq, std::vector<std::pair<std::size_t, std::size_t>>& out) const;
 
   std::vector<int> fds_;
+  std::size_t opened_ = 0;
   std::vector<std::string> paths_;
   std::vector<Part> scratch_parts_;                              // reused: no allocation per op
   std::vector<std::pair<std::size_t, std::size_t>> scratch_plan_;
