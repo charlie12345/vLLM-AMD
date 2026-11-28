@@ -492,16 +492,16 @@ def patch_decoder_replay() -> None:
 
 
 def patch_reasoning_effort_aliases() -> None:
-    """Accept OpenAI-style reasoning_effort values for DeepSeek-V4.1 chat requests.
+    """Accept OpenAI-style reasoning_effort values and calmer low tiers for DeepSeek-V4.1.
 
-    vLLM's V4.1 renderer accepts low/high/xhigh/max (or 1-100) and rejects anything else with HTTP 400. Agent
-    harnesses such as Hermes send "medium" (OpenAI's default level) and every turn failed ("Your request was
-    not processed"). "medium" maps to DeepSeek's default "high", "minimal" to "low".
+    vLLM's stock V4.1 renderer maps low=50, high=75, xhigh=75, max=100 (and rejects
+    minimal/medium with HTTP 400). Even low=50 frequently triggers 10K-30K token
+    thinking loops in agent harnesses. Provide a smooth 1-100 ladder:
+    minimal=15, low=30, medium=50, high=75, xhigh=75, max=100.
     """
     from vllm.tokenizers import deepseek_v41_encoding as enc
 
     m = enc.REASONING_EFFORT_MAPPINGS
-    if "high" in m:
-        m.setdefault("medium", m["high"])
-    if "low" in m:
-        m.setdefault("minimal", m["low"])
+    m["minimal"] = 15
+    m["low"] = 30
+    m["medium"] = 50
