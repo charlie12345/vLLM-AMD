@@ -45,6 +45,9 @@ def register_general() -> None:
     from vllm_strix import ds41
 
     ds41.register()
+    from vllm_strix import inkling2
+
+    inkling2.register()
 
 
 def _patch_distributed_timeout() -> None:

@@ -1,0 +1,386 @@
+# SPDX-License-Identifier: Apache-2.0
+"""ROCm / gfx1151 adapter for Inkling 2 (NVFP4 + MXFP8 experts, Triton kernels, DSpark).
+
+Patches the NVIDIA-only guards, PTX inline-asm helpers, GDC PDL intrinsics, FlashInfer
+RMSNorms, and Humming/SM100 expert dispatch in `vllm.models.inkling2` so Inkling 2 Small
+(and its built-in DSpark drafter) runs natively on AMD Strix Halo using `strix::moe_nvfp4`
+(decode + WMMA prefill) and `strix::moe_wmma` (MXFP8).
+
+Cleanly no-ops on vLLM builds that do not ship `vllm.models.inkling2`.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+
+import torch
+
+logger = logging.getLogger(__name__)
+_REGISTERED = False
+
+
+def _patch_triton_rocm() -> None:
+    """Make Triton's CUDA GDC intrinsics and launch_pdl kwarg safe no-ops on ROCm."""
+    import triton.language.core as tl_core
+    import triton.language.extra.cuda as tl_cuda
+    from triton.language.extra.cuda import gdc as tl_gdc
+
+    if not getattr(tl_gdc, "_strix_noop", False):
+        @tl_core.extern
+        def _gdc_noop(_semantic=None):
+            return None
+
+        tl_gdc.gdc_wait = _gdc_noop
+        tl_gdc.gdc_launch_dependents = _gdc_noop
+        tl_cuda.gdc_wait = _gdc_noop
+        tl_cuda.gdc_launch_dependents = _gdc_noop
+        tl_gdc._strix_noop = True
+
+    try:
+        from triton.runtime.jit import JITFunction
+
+        if not getattr(JITFunction, "_strix_pdl_patched", False):
+            orig_run = JITFunction.run
+
+            def _run_strip_pdl(self, *args, **kwargs):
+                kwargs.pop("launch_pdl", None)
+                return orig_run(self, *args, **kwargs)
+
+            JITFunction.run = _run_strip_pdl
+            JITFunction._strix_pdl_patched = True
+    except Exception:
+        pass
+
+
+def _e8m0_to_f32(scales_u8: torch.Tensor) -> torch.Tensor:
+    """Exact E8M0 uint8 exponent bytes -> float32 powers of two (2^(e - 127))."""
+    bits = scales_u8.to(torch.int32) << 23
+    return bits.view(torch.float32)
+
+
+def _situ_interleaved(
+    c1: torch.Tensor,
+    gammas: torch.Tensor,
+    gate_cap: float,
+    up_cap: float,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    g = c1[:, 0::2].float()
+    u = c1[:, 1::2].float()
+    sig = torch.sigmoid(g)
+    if gate_cap > 0.0:
+        g = gate_cap * torch.tanh(g / gate_cap)
+    if up_cap > 0.0:
+        u = up_cap * torch.tanh(u / up_cap)
+    return (((g * sig) * u) * gammas.view(-1, 1)).to(out_dtype).contiguous()
+
+
+def _mxfp8_experts_down(
+    x: torch.Tensor,
+    ids: torch.Tensor,
+    gammas: torch.Tensor,
+    w13: torch.Tensor,
+    s13_f32: torch.Tensor,
+    w2: torch.Tensor,
+    s2_f32: torch.Tensor,
+    num_experts: int,
+    gate_cap: float,
+    up_cap: float,
+) -> torch.Tensor:
+    """MXFP8 experts via strix::moe_wmma (bfmt=1, bn=1, bk=32, cfg=0) -> per-slot [T*topk, H]."""
+    from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+        moe_align_block_size,
+    )
+    from vllm_strix import _C
+    from vllm_strix.ops import _stream
+
+    T, H = x.shape
+    topk = ids.shape[1]
+    nv = T * topk
+    N13 = w13.shape[1]
+    I = N13 // 2
+    x = x.contiguous()
+    ids32 = (ids if ids.dtype == torch.int32 else ids.to(torch.int32)).contiguous()
+    # cfg 0 = 64x128x32 (BK=32 matches MXFP8 group size bk=32)
+    cfg = 0
+    bm = _C.moe_wmma_bm(cfg)
+    sorted_ids, expert_ids, ntp = moe_align_block_size(
+        ids32, bm, num_experts, ignore_invalid_experts=True
+    )[:3]
+    sorted_ids = sorted_ids.to(torch.int32) if sorted_ids.dtype != torch.int32 else sorted_ids
+    expert_ids = expert_ids.to(torch.int32) if expert_ids.dtype != torch.int32 else expert_ids
+    ntp = ntp.to(torch.int32) if ntp.dtype != torch.int32 else ntp
+    blocks = sorted_ids.numel() // bm
+    s = _stream()
+    bf16 = x.dtype == torch.bfloat16
+    c1 = torch.empty((nv, N13), dtype=x.dtype, device=x.device)
+    _C.moe_wmma(
+        x.data_ptr(), x.stride(0), sorted_ids.data_ptr(), expert_ids.data_ptr(),
+        ntp.data_ptr(), blocks, nv, topk, w13.data_ptr(), s13_f32.data_ptr(),
+        0, 1, 0, 0, 1, 32, 0, c1.data_ptr(), c1.stride(0), N13, H, bf16, cfg, s, 0, 0,
+    )
+    inter = _situ_interleaved(c1, gammas, gate_cap, up_cap, x.dtype)
+    del c1
+    c3 = torch.empty((nv, H), dtype=x.dtype, device=x.device)
+    _C.moe_wmma(
+        inter.data_ptr(), inter.stride(0), sorted_ids.data_ptr(), expert_ids.data_ptr(),
+        ntp.data_ptr(), blocks, nv, 1, w2.data_ptr(), s2_f32.data_ptr(),
+        0, 1, 0, 0, 1, 32, 0, c3.data_ptr(), c3.stride(0), H, I, bf16, cfg, s, 0, 0,
+    )
+    return c3
+
+
+def _nvfp4_experts_down(
+    x: torch.Tensor,
+    ids: torch.Tensor,
+    gammas: torch.Tensor,
+    w13: torch.Tensor,
+    s13: torch.Tensor,
+    gs13: torch.Tensor,
+    w2: torch.Tensor,
+    s2: torch.Tensor,
+    gs2: torch.Tensor,
+    num_experts: int,
+    gate_cap: float,
+    up_cap: float,
+) -> torch.Tensor:
+    """Uncombined per-slot NVFP4 down rows [T*topk, H] (for reduce=False / seq-parallel push)."""
+    from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+        moe_align_block_size,
+    )
+    from vllm_strix import _C
+    from vllm_strix.ops import MX_GU_CFG, _stream, moe_wmma_cfg
+
+    T, H = x.shape
+    topk = ids.shape[1]
+    nv = T * topk
+    N13 = w13.shape[1]
+    I = N13 // 2
+    x = x.contiguous()
+    ids32 = (ids if ids.dtype == torch.int32 else ids.to(torch.int32)).contiguous()
+    kgran = 64 if (H % 64 == 0 and I % 64 == 0) else 32
+    cfg = moe_wmma_cfg(T, topk, num_experts, kgran)
+    bm = _C.moe_wmma_bm(cfg)
+    sorted_ids, expert_ids, ntp = moe_align_block_size(
+        ids32, bm, num_experts, ignore_invalid_experts=True
+    )[:3]
+    sorted_ids = sorted_ids.to(torch.int32) if sorted_ids.dtype != torch.int32 else sorted_ids
+    expert_ids = expert_ids.to(torch.int32) if expert_ids.dtype != torch.int32 else expert_ids
+    ntp = ntp.to(torch.int32) if ntp.dtype != torch.int32 else ntp
+    blocks = sorted_ids.numel() // bm
+    s = _stream()
+    c1 = torch.empty((nv, N13), dtype=x.dtype, device=x.device)
+    cg = MX_GU_CFG if (cfg == 0 and H % 64 == 0) else cfg
+    _C.moe_wmma(
+        x.data_ptr(), x.stride(0), sorted_ids.data_ptr(), expert_ids.data_ptr(),
+        ntp.data_ptr(), blocks, nv, topk, w13.data_ptr(), s13.view(torch.uint8).data_ptr(),
+        0, 6, 0, 16, 0, 0, 0, c1.data_ptr(), c1.stride(0), N13, H, True, cg, s, 0, gs13.data_ptr(),
+    )
+    inter = _situ_interleaved(c1, gammas, gate_cap, up_cap, x.dtype)
+    del c1
+    c3 = torch.empty((nv, H), dtype=x.dtype, device=x.device)
+    _C.moe_wmma(
+        inter.data_ptr(), inter.stride(0), sorted_ids.data_ptr(), expert_ids.data_ptr(),
+        ntp.data_ptr(), blocks, nv, 1, w2.data_ptr(), s2.view(torch.uint8).data_ptr(),
+        0, 6, 0, 16, 0, 0, 0, c3.data_ptr(), c3.stride(0), H, I, True, cfg, s, 0, gs2.data_ptr(),
+    )
+    return c3
+
+
+def _patch_ops() -> None:
+    """Replace PTX inline-asm helpers and FlashInfer/TMA calls with portable ROCm Triton/PyTorch."""
+    from vllm.triton_utils import tl, triton
+
+    from vllm.models.inkling2.nvidia import dspark as ink_dspark
+    from vllm.models.inkling2.nvidia.ops import (
+        activation as ink_act,
+        attention as ink_attn,
+        attention_sm90 as ink_attn_sm90,
+        linear as ink_linear,
+        norm as ink_norm,
+        vision as ink_vision,
+    )
+
+    @triton.jit
+    def _rocm_rsqrt(x):
+        return tl.rsqrt(x)
+
+    ink_norm.rsqrt = _rocm_rsqrt
+
+    @triton.jit
+    def _rocm_sigmoid(x):
+        return tl.sigmoid(x)
+
+    @triton.jit
+    def _rocm_softcap(x, CAP: tl.constexpr):
+        if CAP > 0:
+            x = CAP * tl.math.tanh(x / CAP)
+        return x
+
+    ink_act._sigmoid_approx = _rocm_sigmoid
+    ink_act._softcap = _rocm_softcap
+
+    @triton.jit
+    def _rocm_ex2(x):
+        return tl.exp2(x)
+
+    @triton.jit
+    def _rocm_lg2(x):
+        return tl.log2(x)
+
+    ink_attn._sigmoid = _rocm_sigmoid
+    ink_attn._ex2 = _rocm_ex2
+    ink_attn._lg2 = _rocm_lg2
+
+    @triton.jit
+    def _rocm_load_fp8_kv(ptr, offsets, mask, dtype: tl.constexpr, D: tl.constexpr):
+        cols = tl.arange(0, D)
+        vals = tl.load(ptr + offsets[:, None] + cols[None, :], mask=mask[:, None], other=0)
+        return vals.to(dtype)
+
+    ink_attn_sm90._load_fp8_kv = _rocm_load_fp8_kv
+
+    @triton.jit
+    def _rocm_bf16(x):
+        return x.to(tl.bfloat16).to(tl.float32)
+
+    ink_vision._bf16 = _rocm_bf16
+
+    # Replace Hopper TMA / PTX-prefetch k_group_partials with skinny GEMV (decode) / F.linear (prefill).
+    def _rocm_k_group_partials(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        out_dtype: torch.dtype = torch.float32,
+        launch_dependents: bool = False,
+    ) -> torch.Tensor:
+        x = x.contiguous()
+        weight = weight.contiguous()
+        if x.shape[0] <= 8 and weight.shape[0] <= 1024 and x.shape[1] % 256 == 0:
+            out = torch.ops.strix.gemv_skinny(x, weight, out_dtype == torch.bfloat16)
+            return out.to(out_dtype).unsqueeze(0)
+        out = torch.nn.functional.linear(x, weight)
+        return out.to(out_dtype).unsqueeze(0)
+
+    ink_linear.k_group_partials = _rocm_k_group_partials
+    # Also update already-imported references in moe_sm90 / moe.
+    from vllm.models.inkling2.nvidia.ops import moe_sm90 as ink_moe_sm90
+
+    ink_moe_sm90.k_group_partials = _rocm_k_group_partials
+
+    # Replace FlashInfer RMSNorm in DSpark drafter with portable RMSNorm.
+    def _rocm_dspark_rmsnorm_forward(
+        self, x: torch.Tensor, residual: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if residual is None:
+            return ink_norm.rms_norm(x, self.weight, self.eps)
+        summed = residual.float() + x.float()
+        residual.copy_(summed.to(residual.dtype))
+        var = summed.pow(2).mean(dim=-1, keepdim=True)
+        normed = summed * torch.rsqrt(var + self.eps) * self.weight.float()
+        x.copy_(normed.to(x.dtype))
+        return x
+
+    ink_dspark._RMSNorm.forward = _rocm_dspark_rmsnorm_forward
+
+
+def _patch_quant_and_experts() -> None:
+    """Allow Inkling2QuantConfig on ROCm and route Inkling2Experts to strix NVFP4 / MXFP8 kernels."""
+    from vllm.distributed import tensor_model_parallel_all_reduce
+    from vllm.models.inkling2.nvidia import moe as ink_moe
+    from vllm.models.inkling2.nvidia.ops.moe import combine_push
+    from vllm.models.inkling2.quant_config import Inkling2QuantConfig
+    from vllm_strix import _C
+    from vllm_strix.ops import _stream
+
+    Inkling2QuantConfig.get_min_capability = classmethod(lambda cls: 0)
+
+    def _rocm_process_weights(self) -> None:
+        if self.nvfp4:
+            amax13, den13 = self.scales("w13")
+            amax2, den2 = self.scales("w2")
+            self._strix_gs13 = (amax13.data / den13.data).float().contiguous()
+            self._strix_gs2 = (amax2.data / den2.data).float().contiguous()
+            self._strix_s13_u8 = self.w13_weight_scale.data.view(torch.uint8).contiguous()
+            self._strix_s2_u8 = self.w2_weight_scale.data.view(torch.uint8).contiguous()
+        else:
+            # MXFP8: E8M0 uint8 -> float32 once at load, free original uint8 scales.
+            self._strix_s13_f32 = _e8m0_to_f32(self.w13_weight_scale.data).contiguous()
+            self._strix_s2_f32 = _e8m0_to_f32(self.w2_weight_scale.data).contiguous()
+            self.w13_weight_scale.data = self.w13_weight_scale.data.new_empty((0,))
+            self.w2_weight_scale.data = self.w2_weight_scale.data.new_empty((0,))
+        self._strix_ready = True
+
+    def _rocm_experts_forward(
+        self,
+        x: torch.Tensor,
+        routing,
+        quantized,
+        plan,
+        reduce: bool = True,
+        push=None,
+    ):
+        assert getattr(self, "_strix_ready", False), "process_weights_after_loading not called"
+        ids, gammas, src2dst = routing
+        T, H = x.shape
+        if self.nvfp4:
+            if reduce and push is None:
+                out = torch.ops.strix.moe_nvfp4(
+                    x,
+                    gammas.view(T, self.topk),
+                    ids,
+                    self.w13_weight,
+                    self._strix_s13_u8,
+                    self._strix_gs13,
+                    self.w2_weight,
+                    self._strix_s2_u8,
+                    self._strix_gs2,
+                    None,
+                    float(self.gate_cap),
+                    float(self.up_cap),
+                    True,
+                )
+                return out if self.ep_size == 1 else tensor_model_parallel_all_reduce(out)
+            down = _nvfp4_experts_down(
+                x, ids, gammas, self.w13_weight, self._strix_s13_u8, self._strix_gs13,
+                self.w2_weight, self._strix_s2_u8, self._strix_gs2,
+                self.num_experts, float(self.gate_cap), float(self.up_cap),
+            )
+        else:
+            down = _mxfp8_experts_down(
+                x, ids, gammas, self.w13_weight, self._strix_s13_f32,
+                self.w2_weight, self._strix_s2_f32,
+                self.num_experts, float(self.gate_cap), float(self.up_cap),
+            )
+        if push is not None:
+            combine_push(down, src2dst, self.topk, push)
+            return None
+        if not reduce:
+            return down, src2dst
+        if x.dtype == torch.bfloat16 and H % 8 == 0:
+            out = torch.empty((T, H), dtype=x.dtype, device=x.device)
+            _C.moe_combine_bf16(down.data_ptr(), out.data_ptr(), T, self.topk, H, _stream())
+        else:
+            out = down.view(T, self.topk, H).sum(dim=1, dtype=torch.float32).to(x.dtype)
+        return out if self.ep_size == 1 else tensor_model_parallel_all_reduce(out)
+
+    ink_moe.Inkling2Experts.process_weights_after_loading = _rocm_process_weights
+    ink_moe.Inkling2Experts.forward = _rocm_experts_forward
+
+
+def register() -> None:
+    """Install ROCm/gfx1151 Inkling 2 patches if `vllm.models.inkling2` is present."""
+    global _REGISTERED
+    if _REGISTERED or os.environ.get("VLLM_STRIX_INKLING2", "1") == "0":
+        return
+    try:
+        import vllm.models.inkling2  # noqa: F401
+    except ImportError:
+        return
+    import vllm_strix.ops  # noqa: F401
+
+    _patch_triton_rocm()
+    _patch_ops()
+    _patch_quant_and_experts()
+    _REGISTERED = True
+    logger.info("vllm_strix: registered ROCm/gfx1151 Inkling 2 adapter (NVFP4 + MXFP8 + DSpark)")

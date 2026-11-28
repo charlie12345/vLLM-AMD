@@ -130,6 +130,51 @@ void bind(py::module_& m) {
       pybind11::arg("bias"), pybind11::arg("out"), pybind11::arg("out_stride"), pybind11::arg("M"), pybind11::arg("N"),
       pybind11::arg("K"), pybind11::arg("bf16"), pybind11::arg("stream"), pybind11::arg("ldw") = 0,
       pybind11::arg("groups") = 1);
+  m.def(
+      "moe_nvfp4",
+      [](std::uintptr_t x, std::int64_t x_stride, bool x_bf16, std::uintptr_t xf16_buf, std::uintptr_t topk_ids,
+         std::uintptr_t topk_w, std::uintptr_t expert_map, int T, int top_k, std::uintptr_t w13, std::uintptr_t s13,
+         std::uintptr_t gs13, std::uintptr_t w2, std::uintptr_t s2, std::uintptr_t gs2, std::uintptr_t inter,
+         std::uintptr_t down_part, std::uintptr_t out, std::int64_t out_stride, int out_fmt, int I, int H,
+         float gate_cap, float up_cap, bool interleaved_gu, bool model_bf16, std::uintptr_t stream) {
+        MoeNvfp4 a;
+        a.x = P<const std::uint16_t>(x);
+        a.x_stride = x_stride;
+        a.x_bf16 = x_bf16;
+        a.xf16_buf = P<void>(xf16_buf);
+        a.topk_ids = P<const std::int32_t>(topk_ids);
+        a.topk_w = P<const float>(topk_w);
+        a.expert_map = P<const std::int32_t>(expert_map);
+        a.T = T;
+        a.top_k = top_k;
+        a.w13 = P<const std::uint8_t>(w13);
+        a.s13 = P<const std::uint8_t>(s13);
+        a.gs13 = P<const float>(gs13);
+        a.w2 = P<const std::uint8_t>(w2);
+        a.s2 = P<const std::uint8_t>(s2);
+        a.gs2 = P<const float>(gs2);
+        a.inter = P<void>(inter);
+        a.down_part = P<float>(down_part);
+        a.out = P<void>(out);
+        a.out_stride = out_stride;
+        a.out_fmt = out_fmt;
+        a.I = I;
+        a.H = H;
+        a.gate_cap = gate_cap;
+        a.up_cap = up_cap;
+        a.interleaved_gu = interleaved_gu;
+        a.model_bf16 = model_bf16;
+        moe_nvfp4(a, S(stream));
+      },
+      "NVFP4 (E2M1 + per-16 FP8-E4M3 + per-expert f32 scale) MoE decode for gfx1151.");
+  m.def(
+      "nvfp4_dequant",
+      [](std::uintptr_t w, std::uintptr_t s, std::uintptr_t gs, int rows_per_expert, int N, int K,
+         std::uintptr_t out, bool bf16, std::uintptr_t stream) {
+        nvfp4_dequant(P<const std::uint8_t>(w), P<const std::uint8_t>(s), P<const float>(gs), rows_per_expert, N, K,
+                      P<std::uint16_t>(out), bf16, S(stream));
+      },
+      "Dequantise NVFP4 weights [N][K/2] -> bf16/f16 [N][K].");
   m.def("iq_dequant", [](int type, std::uintptr_t src, std::int64_t row_bytes, int rows, int K, std::uintptr_t out,
                          std::uintptr_t stream) {
     iq_dequant(type, P<const std::uint8_t>(src), row_bytes, rows, K, P<std::uint16_t>(out), S(stream));

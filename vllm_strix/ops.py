@@ -588,6 +588,156 @@ direct_register_custom_op("moe_mxfp4", _moe_mxfp4, fake_impl=_moe_mxfp4_fake, ta
 
 
 # ---------------------------------------------------------------------------------------------
+# NVFP4 routed experts (Inkling 2, MiniMax-M3.1): E2M1 [E][N][K/2] + FP8-E4M3FN [E][N][K/16] + f32 [E].
+NVFP4_MAX_T = int(os.environ.get("VLLM_STRIX_NVFP4_MAX_T", "64"))
+NVFP4_WMMA = os.environ.get("VLLM_STRIX_NVFP4_WMMA", "1") == "1"
+NVFP4_DEDUP = os.environ.get("VLLM_STRIX_NVFP4_DEDUP", "1") == "1"
+
+
+def _nvfp4_dequant(
+    w: torch.Tensor,
+    s: torch.Tensor,
+    gs: torch.Tensor | None,
+    rows_per_expert: int,
+    bf16: bool,
+) -> torch.Tensor:
+    N, K = w.shape[0], w.shape[1] * 2
+    out = torch.empty((N, K), dtype=torch.bfloat16 if bf16 else torch.float16, device=w.device)
+    gs_f32 = None if gs is None else (gs if gs.dtype == torch.float32 else gs.float()).contiguous()
+    _C.nvfp4_dequant(w.contiguous().data_ptr(), s.contiguous().view(torch.uint8).data_ptr(), _ptr(gs_f32),
+                     rows_per_expert, N, K, out.data_ptr(), bf16, _stream())
+    return out
+
+
+def _nvfp4_dequant_fake(w, s, gs, rows_per_expert, bf16):
+    return torch.empty((w.shape[0], w.shape[1] * 2), dtype=torch.bfloat16 if bf16 else torch.float16, device=w.device)
+
+
+direct_register_custom_op("nvfp4_dequant", _nvfp4_dequant, fake_impl=_nvfp4_dequant_fake, target_lib=strix_lib)
+
+
+def _moe_nvfp4(
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13: torch.Tensor,
+    s13: torch.Tensor,
+    gs13: torch.Tensor | None,
+    w2: torch.Tensor,
+    s2: torch.Tensor,
+    gs2: torch.Tensor | None,
+    expert_map: torch.Tensor | None,
+    gate_cap: float,
+    up_cap: float,
+    interleaved_gu: bool,
+) -> torch.Tensor:
+    T, H = x.shape
+    top_k = topk_ids.shape[1]
+    I = w2.shape[2] * 2
+    x = x.contiguous()
+    ids = (topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)).contiguous()
+    tw = (topk_weights if topk_weights.dtype == torch.float32 else topk_weights.float()).contiguous()
+    emap = None if expert_map is None else (expert_map if expert_map.dtype == torch.int32 else expert_map.to(torch.int32))
+    gs13_f = None if gs13 is None else (gs13 if gs13.dtype == torch.float32 else gs13.float()).contiguous()
+    gs2_f = None if gs2 is None else (gs2 if gs2.dtype == torch.float32 else gs2.float()).contiguous()
+    s13_u8 = s13.view(torch.uint8)
+    s2_u8 = s2.view(torch.uint8)
+    bf = x.dtype == torch.bfloat16
+    if T == 0:
+        return torch.empty((0, H), dtype=x.dtype, device=x.device)
+    if T <= NVFP4_MAX_T:
+        out = torch.empty((T, H), dtype=x.dtype, device=x.device)
+        xf16 = torch.empty((T, H), dtype=torch.float16, device=x.device) if bf else None
+        inter = torch.empty((T * top_k, I), dtype=torch.float16, device=x.device)
+        dp = (torch.empty((T * top_k, H), dtype=torch.float32, device=x.device)
+              if (NVFP4_DEDUP and 2 <= T <= 8 and T * top_k <= 64) else None)
+        _C.moe_nvfp4(x.data_ptr(), x.stride(0), bf, _ptr(xf16), ids.data_ptr(), tw.data_ptr(), _ptr(emap), T, top_k,
+                     w13.data_ptr(), s13_u8.data_ptr(), _ptr(gs13_f), w2.data_ptr(), s2_u8.data_ptr(), _ptr(gs2_f),
+                     inter.data_ptr(), _ptr(dp), out.data_ptr(), out.stride(0), 1 if bf else 0, I, H, gate_cap, up_cap,
+                     interleaved_gu, bf, _stream())
+        return out
+    if NVFP4_WMMA and bf:
+        from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_block_size
+
+        E = w13.shape[0]
+        N13 = w13.shape[1]
+        num_align = E if emap is None else emap.numel()
+        kgran = 64 if (H % 64 == 0 and I % 64 == 0) else 32
+        cfg = moe_wmma_cfg(T, top_k, num_align, kgran)
+        bm = _C.moe_wmma_bm(cfg)
+        sorted_ids, expert_ids, ntp = moe_align_block_size(ids, bm, num_align, emap)
+        sorted_ids = sorted_ids.to(torch.int32) if sorted_ids.dtype != torch.int32 else sorted_ids
+        expert_ids = expert_ids.to(torch.int32) if expert_ids.dtype != torch.int32 else expert_ids
+        ntp = ntp.to(torch.int32) if ntp.dtype != torch.int32 else ntp
+        nv = T * top_k
+        blocks = sorted_ids.numel() // bm
+        s = _stream()
+        c1 = torch.empty((nv, N13), dtype=x.dtype, device=x.device)
+        cg = MX_GU_CFG if (cfg == 0 and H % 64 == 0) else cfg
+        _C.moe_wmma(x.data_ptr(), x.stride(0), sorted_ids.data_ptr(), expert_ids.data_ptr(), ntp.data_ptr(), blocks,
+                    nv, top_k, w13.data_ptr(), s13_u8.data_ptr(), 0, 6, 0, 16, 0, 0, 0, c1.data_ptr(), c1.stride(0),
+                    N13, H, True, cg, s, 0, _ptr(gs13_f))
+        if not interleaved_gu and gate_cap == 0.0 and up_cap == 0.0:
+            inter = torch.empty((nv, I), dtype=x.dtype, device=x.device)
+            torch.ops._C.silu_and_mul(inter, c1)
+            tw_w2 = tw.data_ptr()
+        else:
+            g = (c1[:, 0::2] if interleaved_gu else c1[:, :I]).float()
+            u = (c1[:, 1::2] if interleaved_gu else c1[:, I:]).float()
+            sig = torch.sigmoid(g)
+            if gate_cap > 0.0:
+                g = gate_cap * torch.tanh(g / gate_cap)
+            if up_cap > 0.0:
+                u = up_cap * torch.tanh(u / up_cap)
+            inter = (((g * sig) * u) * tw.view(-1, 1)).to(x.dtype).contiguous()
+            tw_w2 = 0
+        c3 = torch.empty((nv, H), dtype=x.dtype, device=x.device)
+        _C.moe_wmma(inter.data_ptr(), inter.stride(0), sorted_ids.data_ptr(), expert_ids.data_ptr(), ntp.data_ptr(),
+                    blocks, nv, 1, w2.data_ptr(), s2_u8.data_ptr(), 0, 6, 0, 16, 0, 0, tw_w2, c3.data_ptr(),
+                    c3.stride(0), H, I, True, cfg, s, 0, _ptr(gs2_f))
+        if H % 8 == 0:
+            out = torch.empty((T, H), dtype=x.dtype, device=x.device)
+            _C.moe_combine_bf16(c3.data_ptr(), out.data_ptr(), T, top_k, H, s)
+            return out
+        return c3.view(T, top_k, H).sum(dim=1, dtype=torch.float32).to(x.dtype)
+    # Reference fallback
+    out = torch.zeros((T, H), dtype=torch.float32, device=x.device)
+    flat = ids.view(-1).long()
+    if emap is not None:
+        flat = torch.where(flat >= 0, emap.long()[flat.clamp_min(0)], flat)
+    order = torch.argsort(flat, stable=True)
+    counts = torch.bincount(flat.clamp_min(0)[flat >= 0], minlength=w13.shape[0]).tolist()
+    start = int((flat < 0).sum())
+    for e, n in enumerate(counts):
+        if n == 0:
+            continue
+        sel = order[start:start + n]
+        start += n
+        tok = sel // top_k
+        g13 = None if gs13_f is None else gs13_f[e:e + 1]
+        g2 = None if gs2_f is None else gs2_f[e:e + 1]
+        gu = x[tok] @ _nvfp4_dequant(w13[e], s13_u8[e], g13, 0, bf).t()
+        g = (gu[:, 0::2] if interleaved_gu else gu[:, :I]).float()
+        u = (gu[:, 1::2] if interleaved_gu else gu[:, I:]).float()
+        sig = torch.sigmoid(g)
+        if gate_cap > 0.0:
+            g = gate_cap * torch.tanh(g / gate_cap)
+        if up_cap > 0.0:
+            u = up_cap * torch.tanh(u / up_cap)
+        a = (((g * sig) * u) * tw.view(-1)[sel].unsqueeze(1)).to(x.dtype)
+        out.index_add_(0, tok, (a @ _nvfp4_dequant(w2[e], s2_u8[e], g2, 0, bf).t()).float())
+    return out.to(x.dtype)
+
+
+def _moe_nvfp4_fake(x, topk_weights, topk_ids, w13, s13, gs13, w2, s2, gs2, expert_map, gate_cap, up_cap,
+                    interleaved_gu):
+    return torch.empty_like(x)
+
+
+direct_register_custom_op("moe_nvfp4", _moe_nvfp4, fake_impl=_moe_nvfp4_fake, target_lib=strix_lib)
+
+
+# ---------------------------------------------------------------------------------------------
 # Skinny GEMV (M <= 8): small wide projections hipBLASLt handles badly at decode on gfx1151
 # (DeepSeek-V4.1 mHC hc_fn 24 x 20480 fp32, MoE router 384 x 5120).
 SKINNY_MAX_M = 8

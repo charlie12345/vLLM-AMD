@@ -79,6 +79,35 @@ struct MoeMx {  // MXFP4 routed experts (DeepSeek-V4.1), see mxfp4.hip
   bool model_bf16 = true;             // round projections/intermediate like the model dtype
 };
 
+struct MoeNvfp4 {  // NVFP4 (E2M1 + per-16 FP8-E4M3FN + per-expert f32 global scale), see nvfp4.hip
+  const std::uint16_t* x = nullptr;  // [T][H] bf16 (x_bf16) or f16
+  std::int64_t x_stride = 0;
+  bool x_bf16 = true;
+  void* xf16_buf = nullptr;          // [T][H] f16 scratch when x_bf16=true
+  const std::int32_t* topk_ids = nullptr;    // [T][top_k]
+  const float* topk_w = nullptr;             // [T][top_k]
+  const std::int32_t* expert_map = nullptr;  // [E_global] -> local expert or -1, or null
+  int T = 0, top_k = 0;
+  const std::uint8_t* w13 = nullptr;  // [E][2I][H/2] E2M1
+  const std::uint8_t* s13 = nullptr;  // [E][2I][H/16] FP8-E4M3FN
+  const float* gs13 = nullptr;        // [E] f32 outer scale (or null = 1)
+  const std::uint8_t* w2 = nullptr;   // [E][H][I/2] E2M1
+  const std::uint8_t* s2 = nullptr;   // [E][H][I/16] FP8-E4M3FN
+  const float* gs2 = nullptr;         // [E] f32 outer scale (or null = 1)
+  void* inter = nullptr;              // workspace f16 [T*top_k][I]
+  float* down_part = nullptr;         // optional workspace f32 [T*top_k][H] for dedup
+  void* out = nullptr;                // [T][H]: out_fmt 0 f16, 1 bf16, 2 f32
+  std::int64_t out_stride = 0;
+  int out_fmt = 1;
+  int I = 0, H = 0;
+  float gate_cap = 0.f, up_cap = 0.f;  // Inkling 2 tanh softcap (0 = off)
+  bool interleaved_gu = false;         // true = [2i]=gate, [2i+1]=up (Inkling 2); false = [i]=gate, [i+I]=up
+  bool model_bf16 = true;
+};
+void moe_nvfp4(const MoeNvfp4& a, hipStream_t s);
+void nvfp4_dequant(const std::uint8_t* w, const std::uint8_t* s, const float* gs, int rows_per_expert, int N, int K,
+                   std::uint16_t* out, bool bf16, hipStream_t stream);
+
 struct MxConfig {  // MXFP4 MoE decode launch shape
   int gu_lpr = 16, gu_inf = 4;  // gate_up lanes per row, 16-byte loads in flight per lane
   int dn_lpr = 16, dn_inf = 4;  // down (sweep 2026-11-25: 16/4 + 8 waves = 252/292 us at I=1056/1248, was 276/322)
