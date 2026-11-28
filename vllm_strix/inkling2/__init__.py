@@ -45,6 +45,8 @@ def _patch_triton_rocm() -> None:
 
             def _run_strip_pdl(self, *args, **kwargs):
                 kwargs.pop("launch_pdl", None)
+                if getattr(self, "__name__", "") == "_rel_attention_kernel" and kwargs.get("BLOCK_N", 0) > 64:
+                    kwargs["BLOCK_N"] = 64
                 return orig_run(self, *args, **kwargs)
 
             JITFunction.run = _run_strip_pdl
@@ -262,6 +264,7 @@ def _patch_ops() -> None:
         out = torch.nn.functional.linear(x, weight)
         return out.to(out_dtype).unsqueeze(0)
 
+    ink_linear.is_flashinfer_autotuning = lambda: True
     ink_linear.k_group_partials = _rocm_k_group_partials
     # Also update already-imported references in moe_sm90 / moe.
     from vllm.models.inkling2.nvidia.ops import moe_sm90 as ink_moe_sm90
@@ -283,6 +286,61 @@ def _patch_ops() -> None:
 
     ink_dspark._RMSNorm.forward = _rocm_dspark_rmsnorm_forward
 
+    # Replace CUDA-only vllm_flash_attn in vision encoder with ROCm SDPA per packed image.
+    from vllm.models.inkling2.nvidia import vision as ink_vis_mod
+
+    def _rocm_vision_attn_forward(self, hidden: torch.Tensor, metadata) -> torch.Tensor:
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        qkv = self.qkv_proj(hidden)
+        ink_vis_mod.apply_rotary_qk_(qkv, metadata.meta, self.num_heads)
+        q, k, v = qkv.view(-1, 3, self.num_heads, self.head_dim).unbind(1)
+        out = torch.empty_like(q)
+        scale = self.head_dim**-0.5
+        cu = metadata.cu_seqlens.tolist()
+        with sdpa_kernel(SDPBackend.MATH):
+            for s, e in zip(cu[:-1], cu[1:]):
+                if e <= s:
+                    continue
+                qs = q[s:e].transpose(0, 1).unsqueeze(0).contiguous()
+                ks = k[s:e].transpose(0, 1).unsqueeze(0).contiguous()
+                vs = v[s:e].transpose(0, 1).unsqueeze(0).contiguous()
+                os_ = torch.nn.functional.scaled_dot_product_attention(
+                    qs, ks, vs, is_causal=False, scale=scale
+                )
+                out[s:e].copy_(os_[0].transpose(0, 1))
+        return self.out_proj(out.reshape(hidden.shape))
+
+    ink_vis_mod.Inkling2VisionAttention.forward = _rocm_vision_attn_forward
+
+    # Replace CUDA-only torch.ops._C.inkling2_conv_mix with the exact pure-Triton short_conv + attn_res fallback.
+    from vllm.models.inkling2.nvidia import sconv as ink_sconv_mod
+    from vllm.models.inkling2.nvidia.ops import conv_mix as ink_conv_mix_mod
+
+    def _rocm_conv_mix(
+        x, conv_weight, cache, positions, block_table, seq_idx, slot_mapping, query_start,
+        stream_offset, stream_width, conv_out, residual, addend, stack, last, queries,
+        norm_weight, norm_eps, eps=1e-6, sp=None, halo=0, prefix_align=0,
+    ):
+        assert sp is None, "vllm_strix inkling2: NVLink seq-parallel not used on ROCm"
+        ink_conv_mix_mod.short_conv(
+            x, conv_weight, cache, positions, block_table, seq_idx, slot_mapping,
+            query_start, stream_offset, stream_width, addend, residual, conv_out,
+        )
+        return ink_conv_mix_mod.attn_res(
+            stack,
+            conv_out if last is None else last,
+            None if last is None else conv_out,
+            queries,
+            norm_weight,
+            norm_eps,
+            True,
+            eps,
+        )
+
+    ink_conv_mix_mod.conv_mix = _rocm_conv_mix
+    ink_sconv_mod.fused_conv_mix = _rocm_conv_mix
+
 
 def _patch_quant_and_experts() -> None:
     """Allow Inkling2QuantConfig on ROCm and route Inkling2Experts to strix NVFP4 / MXFP8 kernels."""
@@ -293,6 +351,13 @@ def _patch_quant_and_experts() -> None:
     from vllm_strix import _C
     from vllm_strix.ops import _stream
 
+    from vllm.platforms import current_platform
+    from vllm.platforms.rocm import RocmPlatform
+
+    for cls in (type(current_platform), RocmPlatform):
+        sq = getattr(cls, "supported_quantization", None)
+        if isinstance(sq, list) and "inkling2" not in sq:
+            sq.append("inkling2")
     Inkling2QuantConfig.get_min_capability = classmethod(lambda cls: 0)
 
     def _rocm_process_weights(self) -> None:
