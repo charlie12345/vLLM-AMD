@@ -22,9 +22,16 @@ _REGISTERED = False
 
 def _patch_triton_rocm() -> None:
     """Make Triton's CUDA GDC intrinsics and launch_pdl kwarg safe no-ops on ROCm."""
+    import triton.language as tl
     import triton.language.core as tl_core
     import triton.language.extra.cuda as tl_cuda
     from triton.language.extra.cuda import gdc as tl_gdc
+    from triton.language.extra.hip import libdevice as hip_libdevice
+    from vllm.triton_utils import tldevice
+
+    for mod in (hip_libdevice, tldevice):
+        if not hasattr(mod, "div_rn"):
+            mod.div_rn = tl.div_rn
 
     if not getattr(tl_gdc, "_strix_noop", False):
         @tl_core.extern
