@@ -12,6 +12,7 @@ DWQ=/home/caf/models/Qwen3-235B-A22B-Instruct-2507-3bit-DWQ
 EAGLE=/home/caf/models/Qwen3-235B-A22B-Instruct-2507-eagle3
 DS41=/home/caf/models/DeepSeek-V4.1-Flash-1017-strix
 DS41_DSPARK=/home/caf/models/DeepSeek-V4.1-Flash-1017-dspark
+HY4=/home/caf/models/Hy4-flash-FP8
 NAME=qwen3-235b-a22b-strix
 LOGDIR=/home/caf/vllm-strix/bench/serve
 mkdir -p "$LOGDIR"
@@ -65,6 +66,22 @@ case "${1:-}" in
       # DS41_SPEC_JSON='{...}': explicit speculative config (e.g. DFly2), overrides DS41_SPEC_K
       if [ -n "${DS41_SPEC_JSON:-}" ]; then ARGS="$ARGS --speculative-config '$DS41_SPEC_JSON'"; SPEC_K=0; fi
       [ "$SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"dspark\",\"model\":\"$DS41_DSPARK\",\"num_speculative_tokens\":$SPEC_K,\"enable_adaptive_verification\":${DS41_SPEC_ADAPTIVE:-true}}'"
+    elif [ "$variant" = hy4 ]; then
+      mount_ro "$HY4" || { log "sshfs mount (hy4) failed"; exit 1; }
+      NAME=hy4-flash-strix
+      export VPY=/home/caf/vllm-main-venv/bin/python
+      export VLLM_STRIX_HY4FLASH=1
+      export VLLM_STRIX_W8_PAD=${HY4_W8_PAD:-1}
+      export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=${HY4_INDEXER_LOGITS_MB:-256}
+      export PYTORCH_HIP_ALLOC_CONF=${HY4_HIP_ALLOC_CONF:-expandable_segments:True}
+      MODEL=$HY4
+      ARGS="--served-model-name $NAME --dtype bfloat16 --kv-cache-dtype bfloat16 \
+--max-model-len ${HY4_MAXLEN:-65536} --max-num-seqs ${HY4_MAXSEQS:-2} --max-num-batched-tokens ${HY4_MNBT:-2048} \
+--limit-mm-per-prompt '{\"image\":${HY4_IMAGES:-4},\"video\":0}' --safetensors-load-strategy eager \
+--enable-auto-tool-choice --tool-call-parser hy_v4 --reasoning-parser hy_v4 --distributed-timeout-seconds 7200"
+      HY4_SPEC_K=${HY4_SPEC_K:-5}
+      [ "$HY4_SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"dfly\",\"num_speculative_tokens\":$HY4_SPEC_K}'"
+      [ -n "${HY4_EXTRA_ARGS:-}" ] && ARGS="$ARGS $HY4_EXTRA_ARGS"
     else
       mount_ro "$AWQ" || { log "sshfs mount failed"; exit 1; }
       export VLLM_STRIX_MOE_SPLIT=1
