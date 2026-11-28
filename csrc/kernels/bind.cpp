@@ -494,6 +494,36 @@ void bind(py::module_& m) {
   m.def("read_bw", [](std::uintptr_t p, std::uint64_t bytes, std::uintptr_t sink, int blocks, bool nt, std::uintptr_t stream) {
     read_bw(P<const std::uint8_t>(p), bytes, P<std::uint32_t>(sink), blocks, nt, S(stream));
   });
+  m.def("sparse_mla_bf16", [](std::uintptr_t q, std::int64_t q_tok, std::int64_t q_head, std::uintptr_t kv,
+                              std::int64_t kv_stride, int num_kv, std::uintptr_t indices, std::uintptr_t indptr,
+                              std::uintptr_t sinks, float scale, int T, int H, int num_splits, std::uintptr_t out,
+                              std::int64_t o_tok, std::int64_t o_head, std::uintptr_t lse, std::int64_t lse_tok,
+                              std::uintptr_t part_o, std::uintptr_t part_m, std::uintptr_t part_l,
+                              std::uintptr_t stream) {
+    SparseMla p;
+    p.q = P<const std::uint16_t>(q);
+    p.q_tok = q_tok;
+    p.q_head = q_head;
+    p.kv = P<const std::uint16_t>(kv);
+    p.kv_stride = kv_stride;
+    p.num_kv = num_kv;
+    p.indices = P<const std::int32_t>(indices);
+    p.indptr = P<const std::int32_t>(indptr);
+    p.sinks = P<const float>(sinks);
+    p.scale = scale;
+    p.T = T;
+    p.H = H;
+    p.num_splits = num_splits;
+    p.out = P<std::uint16_t>(out);
+    p.o_tok = o_tok;
+    p.o_head = o_head;
+    p.lse = P<float>(lse);
+    p.lse_tok = lse_tok;
+    p.part_o = P<float>(part_o);
+    p.part_m = P<float>(part_m);
+    p.part_l = P<float>(part_l);
+    sparse_mla_bf16(p, S(stream));
+  });
 }
 
 }  // namespace strix_kernels

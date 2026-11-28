@@ -841,6 +841,63 @@ direct_register_custom_op("indexer_logits", _indexer_logits, fake_impl=_indexer_
 
 
 # ---------------------------------------------------------------------------------------------
+# Ragged sparse MLA (NOPE=512, ROPE=64, BF16, native sinks) with gfx1151 WMMA (sparse_mla.hip).
+def _sparse_mla_bf16(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    paged_kv_indices: torch.Tensor,
+    paged_kv_indptr: torch.Tensor,
+    scale: float,
+    sinks: torch.Tensor | None = None,
+    num_splits: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    T, H, D = q.shape
+    assert D == 576 and q.dtype == torch.bfloat16 and kv_cache.dtype == torch.bfloat16
+    kv_flat = kv_cache.reshape(-1, D)
+    assert kv_flat.stride(1) == 1
+    q = q if q.stride(2) == 1 else q.contiguous()
+    indices = (paged_kv_indices if (paged_kv_indices.dtype == torch.int32 and paged_kv_indices.is_contiguous())
+               else paged_kv_indices.to(torch.int32).contiguous())
+    indptr = (paged_kv_indptr if (paged_kv_indptr.dtype == torch.int32 and paged_kv_indptr.is_contiguous())
+              else paged_kv_indptr.to(torch.int32).contiguous())
+    sinks_f = None if sinks is None else (sinks if (sinks.dtype == torch.float32 and sinks.is_contiguous())
+                                          else sinks.float().contiguous())
+    out = torch.empty((T, H, 512), dtype=torch.bfloat16, device=q.device)
+    lse = torch.empty((T, H), dtype=torch.float32, device=q.device)
+    if T == 0:
+        return out, lse
+    if num_splits <= 0:
+        hblocks = (H + 15) // 16
+        num_splits = 1 if T * hblocks >= 64 else min(16, max(1, 64 // max(1, T * hblocks)))
+    if num_splits > 1:
+        part_o = torch.empty((T, num_splits, H, 512), dtype=torch.float32, device=q.device)
+        part_m = torch.empty((T, num_splits, H), dtype=torch.float32, device=q.device)
+        part_l = torch.empty((T, num_splits, H), dtype=torch.float32, device=q.device)
+    else:
+        part_o = part_m = part_l = None
+    _C.sparse_mla_bf16(
+        q.data_ptr(), q.stride(0), q.stride(1),
+        kv_flat.data_ptr(), kv_flat.stride(0), kv_flat.shape[0],
+        indices.data_ptr(), indptr.data_ptr(), _ptr(sinks_f),
+        float(scale), T, H, num_splits,
+        out.data_ptr(), out.stride(0), out.stride(1),
+        lse.data_ptr(), lse.stride(0),
+        _ptr(part_o), _ptr(part_m), _ptr(part_l),
+        _stream(),
+    )
+    return out, lse
+
+
+def _sparse_mla_bf16_fake(q, kv_cache, paged_kv_indices, paged_kv_indptr, scale, sinks=None, num_splits=0):
+    T, H, _ = q.shape
+    return (torch.empty((T, H, 512), dtype=torch.bfloat16, device=q.device),
+            torch.empty((T, H), dtype=torch.float32, device=q.device))
+
+
+direct_register_custom_op("sparse_mla_bf16", _sparse_mla_bf16, fake_impl=_sparse_mla_bf16_fake, target_lib=strix_lib)
+
+
+# ---------------------------------------------------------------------------------------------
 # DeepSeek-V4.1 Engram row reader (K7): graph-capturable GPU <-> host mmap lookup + E4M3/E8M0 dequant.
 _ENGRAM_READERS: list = []
 

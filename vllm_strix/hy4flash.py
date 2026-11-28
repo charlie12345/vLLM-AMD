@@ -258,11 +258,30 @@ def _patch_sparse_mla_backend() -> None:
             return orig_forward_mla(self, layer, q, kv_c_and_k_pe_cache, attn_metadata)
         # q may have been padded by AiterMLAHelper.get_mla_padded_q(self.num_heads, q).
         q_active = q[:, : self.num_heads].contiguous()
-        fn = _get_triton_sparse_mla()
-        n_indptr = int(attn_metadata.paged_kv_indptr.shape[0]) - 1
-        if q_active.shape[0] <= n_indptr:
-            out, lse = fn(
-                q_active,
+        use_hip = (
+            os.environ.get("VLLM_STRIX_SPARSE_MLA_HIP", "1") != "0"
+            and self.kv_lora_rank == 512
+            and self.qk_rope_head_dim == 64
+            and q_active.dtype == torch.bfloat16
+            and kv_c_and_k_pe_cache.dtype == torch.bfloat16
+            and (attn_metadata.attn_out_dtype in (None, torch.bfloat16))
+        )
+
+        def _run_mla(q_in):
+            if use_hip:
+                import vllm_strix.ops  # noqa: F401
+
+                return torch.ops.strix.sparse_mla_bf16(
+                    q_in,
+                    kv_c_and_k_pe_cache,
+                    attn_metadata.paged_kv_indices,
+                    attn_metadata.paged_kv_indptr,
+                    float(self.scale),
+                    self.sinks,
+                    0,
+                )
+            return _get_triton_sparse_mla()(
+                q_in,
                 kv_c_and_k_pe_cache,
                 attn_metadata.paged_kv_indices,
                 attn_metadata.paged_kv_indptr,
@@ -272,7 +291,10 @@ def _patch_sparse_mla_backend() -> None:
                 sinks=self.sinks,
                 out_dtype=attn_metadata.attn_out_dtype,
             )
-            return out, lse
+
+        n_indptr = int(attn_metadata.paged_kv_indptr.shape[0]) - 1
+        if q_active.shape[0] <= n_indptr:
+            return _run_mla(q_active)
         out = torch.zeros(
             (q_active.shape[0], self.num_heads, self.kv_lora_rank),
             dtype=attn_metadata.attn_out_dtype or q_active.dtype,
@@ -285,17 +307,7 @@ def _patch_sparse_mla_backend() -> None:
             device=q_active.device,
         )
         if n_indptr > 0:
-            o_act, l_act = fn(
-                q_active[:n_indptr],
-                kv_c_and_k_pe_cache,
-                attn_metadata.paged_kv_indices,
-                attn_metadata.paged_kv_indptr,
-                self.scale,
-                self.kv_lora_rank,
-                self.qk_rope_head_dim,
-                sinks=self.sinks,
-                out_dtype=attn_metadata.attn_out_dtype,
-            )
+            o_act, l_act = _run_mla(q_active[:n_indptr])
             out[:n_indptr].copy_(o_act)
             lse[:n_indptr].copy_(l_act)
         return out, lse
@@ -377,6 +389,24 @@ def _patch_hy4_guards() -> None:
 
     patch_indexer_logits()
     hy4f_idx.rocm_fp8_paged_mqa_logits = mla_ops.rocm_fp8_paged_mqa_logits
+
+    # 4) Mark HYV4FlashMoE.routed_expert_up_proj (bias-free ReplicatedLinear) as reduce_commutative
+    #    so MoERunner skips 41 redundant pre-transform USB4 all-reduces per step (mathematically exact).
+    if os.environ.get("VLLM_STRIX_HY4_COMMUTATIVE_UP", "1") != "0":
+        from vllm.models.hy_v4_flash.amd import moe as hy4f_moe
+
+        if not getattr(hy4f_moe.HYV4FlashMoE.__init__, "_strix_hy4", False):
+            orig_moe_init = hy4f_moe.HYV4FlashMoE.__init__
+
+            @wraps(orig_moe_init)
+            def _moe_init_commutative(self, *args, **kwargs):
+                orig_moe_init(self, *args, **kwargs)
+                up = getattr(self, "routed_expert_up_proj", None)
+                if up is not None and getattr(up, "bias", None) is None:
+                    up.reduce_commutative = True
+
+            _moe_init_commutative._strix_hy4 = True
+            hy4f_moe.HYV4FlashMoE.__init__ = _moe_init_commutative
 
 
 def register() -> None:

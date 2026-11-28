@@ -37,6 +37,7 @@ pybind11_add_module(_C MODULE
   csrc/kernels/mhc.hip
   csrc/kernels/indexer.hip
   csrc/kernels/attn_prefill.hip
+  csrc/kernels/sparse_mla.hip
 )
 target_include_directories(_C PRIVATE csrc)
 target_include_directories(_C SYSTEM PRIVATE "${ROCM_SDK_DEVEL}/include")

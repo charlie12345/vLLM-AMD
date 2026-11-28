@@ -257,6 +257,27 @@ struct AttnPrefill {
 };
 void attn_prefill(const AttnPrefill& p, hipStream_t s);
 
+struct SparseMla {
+  const std::uint16_t* q = nullptr;
+  std::int64_t q_tok = 0, q_head = 0;
+  const std::uint16_t* kv = nullptr;
+  std::int64_t kv_stride = 0;
+  int num_kv = 0;
+  const std::int32_t* indices = nullptr;
+  const std::int32_t* indptr = nullptr;
+  const float* sinks = nullptr;
+  float scale = 1.f;
+  int T = 0, H = 0, num_splits = 1;
+  std::uint16_t* out = nullptr;
+  std::int64_t o_tok = 0, o_head = 0;
+  float* lse = nullptr;
+  std::int64_t lse_tok = 0;
+  float* part_o = nullptr;
+  float* part_m = nullptr;
+  float* part_l = nullptr;
+};
+void sparse_mla_bf16(const SparseMla& p, hipStream_t s);
+
 // 3-bit (NK3 layout, see w3.hip) single-token GEMV and MoE decode.
 struct W3Gemv {
   const std::uint16_t* x = nullptr;
