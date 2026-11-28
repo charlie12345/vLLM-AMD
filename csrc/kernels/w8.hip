@@ -150,7 +150,8 @@ __device__ inline float from16(std::uint16_t v) {
   else return static_cast<float>(__builtin_bit_cast(_Float16, v));
 }
 
-// smode: 0 per-tensor, 1 per-channel, 2 block (bn x bk)
+// smode: 0 per-tensor, 1 per-channel, 2 block (bn x bk).
+// blockIdx.z selects group g in [0, groups): x [M][groups][K], w [groups*N][ldw], out [M][groups*N].
 template <int FMT, bool BF, int MT, int LPR>
 __global__ __launch_bounds__(kThreads) void w8_gemv_kernel(const std::uint16_t* __restrict__ x, std::int64_t x_stride,
                                                           const std::uint8_t* __restrict__ w,
@@ -163,18 +164,21 @@ __global__ __launch_bounds__(kThreads) void w8_gemv_kernel(const std::uint16_t* 
   const int lane = threadIdx.x % LPR;
   const int n = blockIdx.x * rows_per_block + threadIdx.x / LPR;
   const int m0 = blockIdx.y * MT;
+  const int g = blockIdx.z;
+  const int gn = g * N + n;
   const int mcount = min(MT, M - m0);
   float acc[MT];
 #pragma unroll
   for (int m = 0; m < MT; ++m) acc[m] = 0.f;
   if (n < N) {
-    const std::uint8_t* wr = w + static_cast<std::int64_t>(n) * ldw;
+    const std::uint8_t* wr = w + static_cast<std::int64_t>(gn) * ldw;
     const int kblocks = (K + bk - 1) / bk;
-    const float* srow = smode == 2 ? scale + static_cast<std::int64_t>(n / bn) * kblocks : nullptr;
+    const float* srow = smode == 2 ? scale + static_cast<std::int64_t>(gn / bn) * kblocks : nullptr;
+    const std::int64_t x_goff = static_cast<std::int64_t>(g) * K;
     const std::uint16_t* xrow[MT];
 #pragma unroll
     for (int m = 0; m < MT; ++m)
-      xrow[m] = x + static_cast<std::int64_t>(m < mcount ? m0 + m : m0) * x_stride;
+      xrow[m] = x + static_cast<std::int64_t>(m < mcount ? m0 + m : m0) * x_stride + x_goff;
     const bool full_m = (mcount == MT);
     for (int kb = lane * kKPerLane; kb < K; kb += kstep * kInflight) {
       uint4 wv[kInflight];
@@ -218,15 +222,52 @@ __global__ __launch_bounds__(kThreads) void w8_gemv_kernel(const std::uint16_t* 
   if (n < N && lane == 0) {
     float s = smode == 2 ? 1.f : fold<FMT, BF>();
     if (smode == 0) s *= scale[0];
-    else if (smode == 1) s *= scale[n];
-    const float b = bias ? from16<BF>(bias[n]) : 0.f;
+    else if (smode == 1) s *= scale[gn];
+    const float b = bias ? from16<BF>(bias[gn]) : 0.f;
 #pragma unroll
     for (int m = 0; m < MT; ++m)
-      if (m < mcount) out[static_cast<std::int64_t>(m0 + m) * out_stride + n] = to16<BF>(acc[m] * s + b);
+      if (m < mcount) out[static_cast<std::int64_t>(m0 + m) * out_stride + gn] = to16<BF>(acc[m] * s + b);
   }
 }
 
-// Dequantise [N][K] 8-bit weights to 16-bit (prefill path, then hipBLASLt).
+// Vectorised 16-weight-per-thread dequant (2D grid, zero 64-bit divisions, uint4 load -> 2x uint4 store).
+template <int FMT, bool BF>
+__global__ __launch_bounds__(kThreads) void w8_dequant16_kernel(const std::uint8_t* __restrict__ w,
+                                                                const float* __restrict__ scale, int smode, int bn,
+                                                                int bk, std::uint16_t* __restrict__ out, int N, int K,
+                                                                std::int64_t ldw) {
+  const int n = blockIdx.y;
+  const int k0 = (blockIdx.x * kThreads + threadIdx.x) * 16;
+  if (n >= N || k0 >= K) return;
+  const uint4 wv = load_nt(w + static_cast<std::int64_t>(n) * ldw + k0);
+  const float s = smode == 0 ? scale[0]
+                  : smode == 1 ? scale[n]
+                               : scale[static_cast<std::int64_t>(n / bn) * ((K + bk - 1) / bk) + k0 / bk];
+  const float sf = (FMT == 0) ? (s * 256.f) : s;
+  const std::uint32_t ws[4] = {wv.x, wv.y, wv.z, wv.w};
+  std::uint16_t vals[16];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const std::uint32_t word = ws[i];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const std::uint32_t b = (word >> (8 * j)) & 0xFFu;
+      float v;
+      if constexpr (FMT == 0) {
+        const std::uint32_t h = ((b & 0x80u) << 8) | ((b & 0x7Fu) << 7);
+        v = static_cast<float>(__builtin_bit_cast(_Float16, static_cast<std::uint16_t>(h)));
+      } else {
+        v = static_cast<float>(static_cast<std::int8_t>(b));
+      }
+      vals[i * 4 + j] = to16<BF>(v * sf);
+    }
+  }
+  uint4* dst = reinterpret_cast<uint4*>(out + static_cast<std::int64_t>(n) * K + k0);
+  dst[0] = *reinterpret_cast<const uint4*>(vals);
+  dst[1] = *reinterpret_cast<const uint4*>(vals + 8);
+}
+
+// Fallback dequant for K % 16 != 0 or bk % 16 != 0.
 template <int FMT, bool BF>
 __global__ __launch_bounds__(kThreads) void w8_dequant_kernel(const std::uint8_t* __restrict__ w,
                                                              const float* __restrict__ scale, int smode, int bn, int bk,
@@ -366,7 +407,7 @@ int pick_lpr(int K) {
 template <int FMT, bool BF, int MT, int LPR>
 void launch(const W8Gemv& a, hipStream_t s) {
   constexpr int rpb = (kThreads / 32) * (32 / LPR);
-  const dim3 grid((a.N + rpb - 1) / rpb, (a.M + MT - 1) / MT);
+  const dim3 grid((a.N + rpb - 1) / rpb, (a.M + MT - 1) / MT, a.groups > 0 ? a.groups : 1);
   hipLaunchKernelGGL((w8_gemv_kernel<FMT, BF, MT, LPR>), grid, dim3(kThreads), 0, s, a.x, a.x_stride, a.w, a.scale,
                      a.smode, a.bn, a.bk, a.bias, a.out, a.out_stride, a.M, a.N, a.K, a.ldw > 0 ? a.ldw : a.K);
 }
@@ -409,6 +450,21 @@ void w8_dequant(const std::uint8_t* w, int fmt, const float* scale, int smode, i
                 int N, int K, bool bf16, hipStream_t s, std::int64_t ldw) {
   if (ldw <= 0) ldw = K;
   if (K % 4 != 0) throw std::invalid_argument("strix_kernels: w8_dequant needs K % 4 == 0");
+  if (N <= 0 || K <= 0) return;
+  if (K % 16 == 0 && (ldw % 16 == 0) && (smode != 2 || bk % 16 == 0)) {
+    const dim3 grid((K / 16 + kThreads - 1) / kThreads, N);
+#define D16(F, B) hipLaunchKernelGGL((w8_dequant16_kernel<F, B>), grid, dim3(kThreads), 0, s, w, scale, smode, bn, bk, out, N, K, ldw)
+    if (fmt == 0) {
+      if (bf16) D16(0, true);
+      else D16(0, false);
+    } else {
+      if (bf16) D16(1, true);
+      else D16(1, false);
+    }
+#undef D16
+    check("w8_dequant");
+    return;
+  }
   const std::int64_t work = static_cast<std::int64_t>(N) * (K / 4);
   const dim3 grid(static_cast<unsigned>((work + kThreads - 1) / kThreads));
 #define D(F, B) hipLaunchKernelGGL((w8_dequant_kernel<F, B>), grid, dim3(kThreads), 0, s, w, scale, smode, bn, bk, out, N, K, ldw)

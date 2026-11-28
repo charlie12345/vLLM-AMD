@@ -17,7 +17,7 @@ void bind(py::module_& m) {
       "w4_gemv",
       [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t w, std::uintptr_t scales, std::uintptr_t zeros,
          int zmode, std::uintptr_t bias, std::uintptr_t out, std::int64_t out_stride, int M, int N, int K, int G,
-         bool bf16, std::uintptr_t stream, std::int64_t ldw, bool x_f16) {
+         bool bf16, std::uintptr_t stream, std::int64_t ldw, bool x_f16, int groups) {
         W4Gemv a;
         a.x = P<const std::uint16_t>(x);
         a.x_stride = x_stride;
@@ -35,13 +35,14 @@ void bind(py::module_& m) {
         a.bf16 = bf16;
         a.ldw = ldw;
         a.x_f16 = x_f16;
+        a.groups = groups;
         w4_gemv(a, S(stream));
       },
       "W4A16 GEMV for small M (decode).", pybind11::arg("x"), pybind11::arg("x_stride"), pybind11::arg("w"),
       pybind11::arg("scales"), pybind11::arg("zeros"), pybind11::arg("zmode"), pybind11::arg("bias"),
       pybind11::arg("out"), pybind11::arg("out_stride"), pybind11::arg("M"), pybind11::arg("N"),
       pybind11::arg("K"), pybind11::arg("G"), pybind11::arg("bf16"), pybind11::arg("stream"),
-      pybind11::arg("ldw") = 0, pybind11::arg("x_f16") = false);
+      pybind11::arg("ldw") = 0, pybind11::arg("x_f16") = false, pybind11::arg("groups") = 1);
   m.def(
       "moe_w4",
       [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t topk_ids, std::uintptr_t topk_w,
@@ -103,7 +104,7 @@ void bind(py::module_& m) {
       "w8_gemv",
       [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t w, int fmt, std::uintptr_t scale, int smode, int bn,
          int bk, std::uintptr_t bias, std::uintptr_t out, std::int64_t out_stride, int M, int N, int K, bool bf16,
-         std::uintptr_t stream, std::int64_t ldw) {
+         std::uintptr_t stream, std::int64_t ldw, int groups) {
         W8Gemv a;
         a.ldw = ldw;
         a.x = P<const std::uint16_t>(x);
@@ -121,12 +122,14 @@ void bind(py::module_& m) {
         a.N = N;
         a.K = K;
         a.bf16 = bf16;
+        a.groups = groups;
         w8_gemv(a, S(stream));
       },
       "FP8/INT8 weight GEMV for small M (decode).", pybind11::arg("x"), pybind11::arg("x_stride"), pybind11::arg("w"),
       pybind11::arg("fmt"), pybind11::arg("scale"), pybind11::arg("smode"), pybind11::arg("bn"), pybind11::arg("bk"),
       pybind11::arg("bias"), pybind11::arg("out"), pybind11::arg("out_stride"), pybind11::arg("M"), pybind11::arg("N"),
-      pybind11::arg("K"), pybind11::arg("bf16"), pybind11::arg("stream"), pybind11::arg("ldw") = 0);
+      pybind11::arg("K"), pybind11::arg("bf16"), pybind11::arg("stream"), pybind11::arg("ldw") = 0,
+      pybind11::arg("groups") = 1);
   m.def("iq_dequant", [](int type, std::uintptr_t src, std::int64_t row_bytes, int rows, int K, std::uintptr_t out,
                          std::uintptr_t stream) {
     iq_dequant(type, P<const std::uint8_t>(src), row_bytes, rows, K, P<std::uint16_t>(out), S(stream));

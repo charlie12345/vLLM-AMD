@@ -54,7 +54,7 @@ def _w4_linear(
             _C.w4_gemv(xin.data_ptr(), xin.stride(0), w.data_ptr(), scales.data_ptr(), _ptr(zeros), zmode, _ptr(bias),
                        out.data_ptr(), N, M, N, K, group, bf16, _stream(), w.stride(0), x_f16)
     else:
-        wd = torch.empty((N, K), dtype=x.dtype, device=x.device)
+        wd = _get_w8_scratch(N, K, x.dtype, x.device)
         _C.w4_dequant(w.data_ptr(), scales.data_ptr(), _ptr(zeros), zmode, wd.data_ptr(), N, K, group, bf16, _stream(),
                       w.stride(0))
         out = torch.nn.functional.linear(x2, wd, bias)
@@ -66,6 +66,45 @@ def _w4_linear_fake(x, w, scales, zeros, zmode, group, bias):
 
 
 direct_register_custom_op("w4_linear", _w4_linear, fake_impl=_w4_linear_fake, target_lib=strix_lib)
+
+
+def _w4_grouped_linear(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    scales: torch.Tensor,
+    zeros: torch.Tensor | None,
+    zmode: int,
+    group: int,
+) -> torch.Tensor:
+    """Grouped W4 linear: x [T, G, K], w [G*R, K/2] -> [T, G*R]. Single kernel launch on decode."""
+    T, G, K = x.shape
+    R = w.shape[0] // G
+    x = x.contiguous()
+    bf16 = x.dtype == torch.bfloat16
+    if T <= GEMV_MAX_M:
+        out = torch.empty((T, G * R), dtype=x.dtype, device=x.device)
+        if T > 0:
+            x_f16 = bf16 and T >= 2
+            xin = x.to(torch.float16) if x_f16 else x
+            _C.w4_gemv(xin.data_ptr(), G * K, w.data_ptr(), scales.data_ptr(), _ptr(zeros), zmode, 0,
+                       out.data_ptr(), G * R, T, R, K, group, bf16, _stream(), w.stride(0), x_f16, G)
+        return out
+    out = torch.empty((T, G, R), dtype=x.dtype, device=x.device)
+    wd = _get_w8_scratch(R, K, x.dtype, x.device)
+    for g in range(G):
+        r0, r1 = g * R, (g + 1) * R
+        _C.w4_dequant(w[r0:r1].data_ptr(), scales[r0:r1].data_ptr(),
+                      _ptr(None if zeros is None else zeros[r0:r1]), zmode, wd.data_ptr(), R, K, group, bf16,
+                      _stream(), w.stride(0))
+        torch.mm(x[:, g], wd.t(), out=out[:, g])
+    return out.view(T, G * R)
+
+
+def _w4_grouped_linear_fake(x, w, scales, zeros, zmode, group):
+    return torch.empty((x.shape[0], w.shape[0]), dtype=x.dtype, device=x.device)
+
+
+direct_register_custom_op("w4_grouped_linear", _w4_grouped_linear, fake_impl=_w4_grouped_linear_fake, target_lib=strix_lib)
 
 
 # ------------------------------------------------------------------------------------------
@@ -215,6 +254,44 @@ def _w8_linear_fake(x, w, fmt, scale, smode, bn, bk, bias):
 
 
 direct_register_custom_op("w8_linear", _w8_linear, fake_impl=_w8_linear_fake, target_lib=strix_lib)
+
+
+def _w8_grouped_linear(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    fmt: int,
+    scale: torch.Tensor,
+    smode: int,
+    bn: int,
+    bk: int,
+) -> torch.Tensor:
+    """Grouped W8 linear: x [T, G, K], w [G*R, K] -> [T, G*R]. Single kernel launch on decode."""
+    T, G, K = x.shape
+    R = w.shape[0] // G
+    x = x.contiguous()
+    bf16 = x.dtype == torch.bfloat16
+    if T <= W8_GEMV_MAX_M:
+        out = torch.empty((T, G * R), dtype=x.dtype, device=x.device)
+        if T > 0:
+            _C.w8_gemv(x.data_ptr(), G * K, w.data_ptr(), fmt, scale.data_ptr(), smode, bn, bk, 0,
+                       out.data_ptr(), G * R, T, R, K, bf16, _stream(), w.stride(0), G)
+        return out
+    out = torch.empty((T, G, R), dtype=x.dtype, device=x.device)
+    wd = _get_w8_scratch(R, K, x.dtype, x.device)
+    for g in range(G):
+        r0, r1 = g * R, (g + 1) * R
+        sg = scale if smode == 0 else (scale[r0:r1] if smode == 1 else scale[r0 // bn:r1 // bn])
+        _C.w8_dequant(w[r0:r1].data_ptr(), fmt, sg.data_ptr(), smode, bn, bk, wd.data_ptr(), R, K, bf16,
+                      _stream(), w.stride(0))
+        torch.mm(x[:, g], wd.t(), out=out[:, g])
+    return out.view(T, G * R)
+
+
+def _w8_grouped_linear_fake(x, w, fmt, scale, smode, bn, bk):
+    return torch.empty((x.shape[0], w.shape[0]), dtype=x.dtype, device=x.device)
+
+
+direct_register_custom_op("w8_grouped_linear", _w8_grouped_linear, fake_impl=_w8_grouped_linear_fake, target_lib=strix_lib)
 
 
 # ------------------------------------------------------------------------------------------

@@ -26,6 +26,7 @@ struct W4Gemv {
   bool bf16 = false;
   std::int64_t ldw = 0;  // weight row stride in bytes (0 = K/2); padded rows avoid 4 KiB channel aliasing
   bool x_f16 = false;    // when bf16=true: x was pre-converted to f16 (scales/bias/out stay bf16)
+  int groups = 1;        // batched independent groups (e.g. DSv4.1 wo_a): x [M][groups][K], w [groups*N][K/2], out [M][groups*N]
 };
 
 struct MoeW4 {
@@ -118,6 +119,7 @@ struct W8Gemv {
   int M = 0, N = 0, K = 0;
   bool bf16 = false;
   std::int64_t ldw = 0;  // weight row stride in bytes (0 = K); padded rows avoid 2 KiB channel aliasing
+  int groups = 1;        // batched independent groups (e.g. DSv4.1 wo_a): x [M][groups][K], w [groups*N][K], out [M][groups*N]
 };
 
 struct MoeW8 {

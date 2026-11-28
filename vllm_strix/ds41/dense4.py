@@ -10,17 +10,42 @@ Each group's range is chosen by a small clipping search (shrink the [min, max] r
 lowest squared error), i.e. round-to-nearest without calibration data. The routed experts stay MXFP4 as
 released. Gate this on a KLD comparison against the FP8 weights (tests/kld_client.py).
 
-VLLM_STRIX_DS41_DENSE4: 0 off (default); 1 target model dense layers; all = also the DSpark drafter (mtp.*).
+VLLM_STRIX_DS41_DENSE4:
+  - 0 (default): off
+  - mtp / draft: DSpark draft dense layers only (target stays 100% lossless FP8/MXFP4, KLD=0)
+  - 1 / gptq:<dir>: target dense layers only
+  - all: target + DSpark draft dense layers
 VLLM_STRIX_DS41_DENSE4_SKIP: comma-separated substrings of layer prefixes to keep in FP8 (e.g. "wq_a,wkv").
 """
 from __future__ import annotations
 
 import os
+import re
 
 import torch
 
 GROUP = 128
 _SHRINK = (1.0, 0.97, 0.94, 0.91, 0.88, 0.85, 0.82, 0.80)
+_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
+
+
+def _target_num_layers() -> int:
+    try:
+        from vllm.config import get_current_vllm_config
+
+        cfg = get_current_vllm_config().model_config.hf_text_config
+        return int(getattr(cfg, "num_hidden_layers", 40))
+    except Exception:
+        return 40
+
+
+def _is_draft_prefix(prefix: str) -> bool:
+    if prefix.startswith("mtp.") or ".mtp." in prefix or "mtp" in prefix.split(".")[:2]:
+        return True
+    if "main_proj" in prefix or "markov_head" in prefix or "confidence_head" in prefix:
+        return True
+    m = _LAYER_RE.search(prefix)
+    return m is not None and int(m.group(1)) >= _target_num_layers()
 
 
 def mode() -> str:
@@ -33,7 +58,11 @@ def wanted(prefix: str, K: int) -> bool:
         m = "1"
     if m == "0" or K % GROUP != 0:
         return False
-    if m != "all" and (prefix.startswith("mtp.") or ".mtp." in prefix or "mtp" in prefix.split(".")[:2]):
+    is_draft = _is_draft_prefix(prefix)
+    if m in ("mtp", "draft"):
+        if not is_draft:
+            return False
+    elif m != "all" and is_draft:
         return False
     skip = [s for s in os.environ.get("VLLM_STRIX_DS41_DENSE4_SKIP", "").split(",") if s]
     return not any(s in prefix for s in skip)

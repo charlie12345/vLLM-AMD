@@ -40,19 +40,15 @@ def patch_wo_a() -> None:
         T = o.shape[0]
         og = o.reshape(T, G, -1)
         if getattr(wo_a, "strix_w4", None) is not None:  # VLLM_STRIX_DS41_DENSE4: INT4 g128 rows per group
-            w4, s4, z4 = wo_a.strix_w4, wo_a.strix_s4, wo_a.strix_z4
-            z = torch.stack([torch.ops.strix.w4_linear(og[:, g], w4[g * R:(g + 1) * R], s4[g * R:(g + 1) * R],
-                                                       z4[g * R:(g + 1) * R], 2, 128, None) for g in range(G)], dim=1)
-            return self._wo_b_after_wo_a(z.flatten(1))
+            z = torch.ops.strix.w4_grouped_linear(og, wo_a.strix_w4, wo_a.strix_s4, wo_a.strix_z4, 2, 128)
+            return self._wo_b_after_wo_a(z)
         c = dense4.calib()
         if c is not None:
             for g in range(G):
                 c.observe(wo_a, f"{getattr(wo_a, 'prefix', '')}#g{g}", og[:, g], (g * R, (g + 1) * R))
         bn = wo_a.strix_bn
-        w, s = wo_a.weight, wo_a.strix_s
-        z = torch.stack([torch.ops.strix.w8_linear(og[:, g], w[g * R:(g + 1) * R], 0, s[g * R // bn:(g + 1) * R // bn],
-                                                   2, bn, 32, None) for g in range(G)], dim=1)
-        return self._wo_b_after_wo_a(z.flatten(1))
+        z = torch.ops.strix.w8_grouped_linear(og, wo_a.weight, 0, wo_a.strix_s, 2, bn, 32)
+        return self._wo_b_after_wo_a(z)
 
     _o_proj._strix = True
     cls._o_proj = _o_proj

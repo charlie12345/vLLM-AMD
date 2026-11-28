@@ -230,6 +230,9 @@ class StrixInt8LMHeadMethod(UnquantizedEmbeddingMethod):
         q = torch.round(w.float() / s[:, None]).clamp(-127, 127).to(torch.int8)
         layer.strix_w = q.contiguous()
         layer.strix_s = s.contiguous()
+        # Free the original 16-bit lm_head (~662 MiB/rank on DSv4.1) while keeping a 0-element
+        # parameter of the same dtype/device so metadata checks (e.g. DFly2 head.weight.dtype) pass.
+        layer.weight = torch.nn.Parameter(torch.empty((0,), dtype=w.dtype, device=w.device), requires_grad=False)
 
     def apply(self, layer, x, bias=None):
         if not hasattr(layer, "strix_w"):

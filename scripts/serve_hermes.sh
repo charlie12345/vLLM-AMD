@@ -42,11 +42,13 @@ case "${1:-}" in
       # HIP allocator segments so long prompts (up to 256K) never fragment GTT on amd-halo.
       export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=${DS41_INDEXER_LOGITS_MB:-256}
       export PYTORCH_HIP_ALLOC_CONF=${DS41_HIP_ALLOC_CONF:-expandable_segments:True}
-      # Opt-in calibrated GPTQ INT4 dense weights (DS41_DENSE4=gptq -> bench/ds41/gptq, KLD 0.023, ~12% faster decode).
-      if [ "${DS41_DENSE4:-}" = gptq ]; then
+      # Dense INT4: default 'mtp' quantizes ONLY the 3 DSpark drafter layers (zero target KLD, -250 MiB RAM,
+      # faster draft); DS41_DENSE4=gptq -> calibrated target GPTQ (KLD 0.023, ~12% faster decode); =0 disables.
+      DS41_DENSE4_EFF=${DS41_DENSE4:-mtp}
+      if [ "$DS41_DENSE4_EFF" = gptq ]; then
         export VLLM_STRIX_DS41_DENSE4=gptq:/home/caf/vllm-strix/bench/ds41/gptq
-      elif [ -n "${DS41_DENSE4:-}" ]; then
-        export VLLM_STRIX_DS41_DENSE4=$DS41_DENSE4
+      elif [ "$DS41_DENSE4_EFF" != 0 ]; then
+        export VLLM_STRIX_DS41_DENSE4=$DS41_DENSE4_EFF
       fi
       MODEL=$DS41
       ARGS="--served-model-name $NAME --max-model-len ${DS41_MAXLEN:-262144} --max-num-seqs 2 --max-num-batched-tokens ${DS41_MNBT:-2048} \
