@@ -48,6 +48,9 @@ def register_general() -> None:
     from vllm_strix import inkling2
 
     inkling2.register()
+    from vllm_strix import hy4flash
+
+    hy4flash.register()
 
 
 def _patch_distributed_timeout() -> None:
