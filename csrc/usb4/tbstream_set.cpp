@@ -95,13 +95,25 @@ struct TbStreamSet::Part {
   bool finished() const { return done == total(); }
 };
 
+// One persistent worker per extra stream (streams 1..N-1) so multi-stream exchanges never spawn/join OS threads.
+struct alignas(64) TbStreamSet::Worker {
+  std::atomic<std::uint64_t> job_seq{0};
+  std::atomic<std::uint64_t> done_seq{0};
+  Part* parts = nullptr;
+  std::size_t n_parts = 0;
+  int timeout_ms = 0;
+  std::string err;
+  std::uint64_t polls = 0;
+  std::thread th;
+};
+
 TbStreamSet::TbStreamSet(std::vector<std::string> paths, int rank, int open_timeout_ms)
     : paths_(std::move(paths)), rank_(rank) {
   if (paths_.empty()) throw std::invalid_argument("strix_usb4: no tbstream devices given");
   min_part = static_cast<std::size_t>(env_int("VLLM_STRIX_USB4_MIN_PART", 8192));  // measured: 8 KiB parts give the lowest small-message latency
   spin_us = env_int("VLLM_STRIX_USB4_SPIN_US", 2000);
   crc = env_int("VLLM_STRIX_USB4_CRC", 0) != 0;
-  thread_min = static_cast<std::size_t>(env_int("VLLM_STRIX_USB4_THREAD_MIN", 262144));
+  thread_min = static_cast<std::size_t>(env_int("VLLM_STRIX_USB4_THREAD_MIN", 32768));
   const auto deadline = Clock::now() + std::chrono::milliseconds(open_timeout_ms);
   for (const auto& path : paths_) {
     int fd = -1;
@@ -127,7 +139,7 @@ TbStreamSet::TbStreamSet(std::vector<int> fds, int rank) : fds_(std::move(fds)),
   min_part = static_cast<std::size_t>(env_int("VLLM_STRIX_USB4_MIN_PART", 8192));  // measured: 8 KiB parts give the lowest small-message latency
   spin_us = env_int("VLLM_STRIX_USB4_SPIN_US", 2000);
   crc = env_int("VLLM_STRIX_USB4_CRC", 0) != 0;
-  thread_min = static_cast<std::size_t>(env_int("VLLM_STRIX_USB4_THREAD_MIN", 262144));
+  thread_min = static_cast<std::size_t>(env_int("VLLM_STRIX_USB4_THREAD_MIN", 32768));
   for (std::size_t i = 0; i < fds_.size(); ++i) {
     paths_.push_back("fd" + std::to_string(fds_[i]));
     ::fcntl(fds_[i], F_SETFL, ::fcntl(fds_[i], F_GETFL) | O_NONBLOCK);
@@ -136,7 +148,52 @@ TbStreamSet::TbStreamSet(std::vector<int> fds, int rank) : fds_(std::move(fds)),
 
 TbStreamSet::~TbStreamSet() { close(); }
 
+void TbStreamSet::ensure_workers(std::size_t count) {
+  if (workers_.size() >= count) return;
+  workers_stop_.store(false, std::memory_order_relaxed);
+  while (workers_.size() < count) {
+    auto w = std::make_unique<Worker>();
+    Worker* wp = w.get();
+    wp->th = std::thread([this, wp] {
+      // Clear any single-core affinity inherited from the progress thread ONCE at startup.
+      cpu_set_t all;
+      CPU_ZERO(&all);
+      const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+      for (long c = 0; c < ncpu && c < CPU_SETSIZE; ++c) CPU_SET(c, &all);
+      pthread_setaffinity_np(pthread_self(), sizeof(all), &all);
+      std::uint64_t last = 0;
+      auto last_work = Clock::now();
+      while (!workers_stop_.load(std::memory_order_acquire)) {
+        const std::uint64_t seq = wp->job_seq.load(std::memory_order_acquire);
+        if (seq == last) {
+          if (Clock::now() - last_work > std::chrono::microseconds(spin_us))
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+          else
+            __builtin_ia32_pause();
+          continue;
+        }
+        wp->err.clear();
+        wp->polls = 0;
+        run_range(wp->parts, wp->n_parts, wp->timeout_ms, wp->err, wp->polls);
+        last = seq;
+        wp->done_seq.store(seq, std::memory_order_release);
+        last_work = Clock::now();
+      }
+    });
+    workers_.push_back(std::move(w));
+  }
+}
+
+void TbStreamSet::stop_workers() {
+  if (workers_.empty()) return;
+  workers_stop_.store(true, std::memory_order_release);
+  for (auto& w : workers_)
+    if (w->th.joinable()) w->th.join();
+  workers_.clear();
+}
+
 void TbStreamSet::close() {
+  stop_workers();
   for (int fd : fds_) ::close(fd);
   fds_.clear();
 }
@@ -234,30 +291,29 @@ bool TbStreamSet::exchange(const void* tx, void* rx, std::size_t bytes, std::uin
     parts.push_back(r);
     off += len;
   }
-  // Large messages: one thread per stream, so the kernel-side copies of the four streams run on
-  // separate cores instead of one thread interleaving them (the host path was CPU-copy bound).
-  // parts holds (send, recv) pairs per stream, adjacent.
+  // Multi-stream exchange: dispatch streams 1..G-1 to persistent workers so kernel-side copies
+  // run on separate cores with zero thread spawn/join overhead.
   if (bytes >= thread_min && layout.size() > 1) {
     const std::size_t groups = layout.size();
-    std::vector<std::string> errs(groups);
-    std::vector<std::uint64_t> polls(groups, 0);
-    std::vector<std::thread> threads;
-    threads.reserve(groups - 1);
-    for (std::size_t g = 1; g < groups; ++g)
-      threads.emplace_back([&, g] {
-        // Threads inherit the progress thread's pinning (one core); spread the copies instead.
-        cpu_set_t all;
-        CPU_ZERO(&all);
-        const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-        for (long c = 0; c < ncpu && c < CPU_SETSIZE; ++c) CPU_SET(c, &all);
-        pthread_setaffinity_np(pthread_self(), sizeof(all), &all);
-        run_range(parts.data() + 2 * g, 2, timeout_ms, errs[g], polls[g]);
-      });
-    run_range(parts.data(), 2, timeout_ms, errs[0], polls[0]);
-    for (auto& th : threads) th.join();
-    for (std::size_t g = 0; g < groups; ++g) {
-      stats_.polls += polls[g];
-      if (!errs[g].empty() && error_.empty()) error_ = errs[g];
+    ensure_workers(groups - 1);
+    const std::uint64_t gen = ++worker_gen_;
+    for (std::size_t g = 1; g < groups; ++g) {
+      Worker* w = workers_[g - 1].get();
+      w->parts = parts.data() + 2 * g;
+      w->n_parts = 2;
+      w->timeout_ms = timeout_ms;
+      w->job_seq.store(gen, std::memory_order_release);
+    }
+    std::string err0;
+    std::uint64_t polls0 = 0;
+    run_range(parts.data(), 2, timeout_ms, err0, polls0);
+    stats_.polls += polls0;
+    if (!err0.empty() && error_.empty()) error_ = err0;
+    for (std::size_t g = 1; g < groups; ++g) {
+      Worker* w = workers_[g - 1].get();
+      while (w->done_seq.load(std::memory_order_acquire) < gen) __builtin_ia32_pause();
+      stats_.polls += w->polls;
+      if (!w->err.empty() && error_.empty()) error_ = w->err;
     }
     if (!error_.empty()) return false;
   } else if (!run(parts, timeout_ms)) {

@@ -51,6 +51,7 @@ case "${1:-}" in
       MODEL=$DS41
       ARGS="--served-model-name $NAME --max-model-len ${DS41_MAXLEN:-262144} --max-num-seqs 2 --max-num-batched-tokens ${DS41_MNBT:-2048} \
 --kv-cache-memory-bytes 2147483648 --limit-mm-per-prompt '{\"image\":${DS41_IMAGES:-32}}' --mm-encoder-tp-mode ${DS41_MM_TP:-data} --mm-encoder-attn-backend ${DS41_MM_ATTN:-TRITON_ATTN} --safetensors-load-strategy eager \
+--attention-config '{\"sparse_mla_shard_q_min_tokens\":${DS41_SHARDQ_MIN:-256}}' \
 --enable-auto-tool-choice --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41 \
 --override-generation-config '{\"temperature\":0.6,\"top_p\":0.95}' --distributed-timeout-seconds 7200"
       # DS41_SPEC_K=0: no speculative decoding

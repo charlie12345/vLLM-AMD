@@ -263,18 +263,19 @@ __global__ __launch_bounds__(kThreads) void moe_mx_gate_up_dedup_kernel(
   const std::uint8_t* su = se + static_cast<std::int64_t>(i + I) * sb;
   constexpr int kstep = LPR * kKPerLane;
 
+  constexpr int kDedupChunk = 6;
   while (mask) {
-    int occ[4];
+    int occ[kDedupChunk];
     int chunk = 0;
-    while (mask && chunk < 4) {
+    while (mask && chunk < kDedupChunk) {
       const int p = __ffsll(static_cast<long long>(mask)) - 1;
       occ[chunk++] = p;
       mask &= mask - 1ull;
     }
-    const _Float16* xp[4];
+    const _Float16* xp[kDedupChunk];
     for (int c = 0; c < chunk; ++c) xp[c] = xf16 + static_cast<std::int64_t>(occ[c] / top_k) * H;
-    float ag[4] = {0.f, 0.f, 0.f, 0.f};
-    float au[4] = {0.f, 0.f, 0.f, 0.f};
+    float ag[kDedupChunk] = {0.f};
+    float au[kDedupChunk] = {0.f};
     for (int kb = lane * kKPerLane; kb < H; kb += kstep * INF) {
       uint4 wvg[INF], wvu[INF];
 #pragma unroll
@@ -357,17 +358,18 @@ __global__ __launch_bounds__(kThreads) void moe_mx_down_dedup_kernel(
   const std::uint8_t* sr = s2 + (static_cast<std::int64_t>(e) * H + h) * sb;
   constexpr int kstep = LPR * kKPerLane;
 
+  constexpr int kDedupChunk = 6;
   while (mask) {
-    int occ[4];
+    int occ[kDedupChunk];
     int chunk = 0;
-    while (mask && chunk < 4) {
+    while (mask && chunk < kDedupChunk) {
       const int p = __ffsll(static_cast<long long>(mask)) - 1;
       occ[chunk++] = p;
       mask &= mask - 1ull;
     }
-    const _Float16* ip[4];
+    const _Float16* ip[kDedupChunk];
     for (int c = 0; c < chunk; ++c) ip[c] = inter + static_cast<std::int64_t>(occ[c]) * I;
-    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc[kDedupChunk] = {0.f};
     for (int kb = lane * kKPerLane; kb < I; kb += kstep * INF) {
       uint4 wv[INF];
 #pragma unroll

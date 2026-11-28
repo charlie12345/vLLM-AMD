@@ -164,6 +164,19 @@ direct_register_custom_op("moe_w4_route", _moe_w4_route, fake_impl=_moe_w4_route
 
 # ------------------------------------------------------------------------------------------
 W8_GEMV_MAX_M = int(os.environ.get("VLLM_STRIX_W8_GEMV_MAX_M", "16"))
+_w8_scratch: dict[tuple[int, torch.dtype], torch.Tensor] = {}
+
+
+def _get_w8_scratch(n: int, k: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    need = n * k
+    key = (torch.cuda.current_stream(device).cuda_stream, dtype)
+    buf = _w8_scratch.get(key)
+    if buf is None or buf.device != device or buf.numel() < need:
+        if torch.cuda.is_current_stream_capturing():
+            return torch.empty((n, k), dtype=dtype, device=device)
+        buf = torch.empty(need, dtype=dtype, device=device)
+        _w8_scratch[key] = buf
+    return buf[:need].view(n, k)
 
 
 def _w8_linear(
@@ -191,7 +204,7 @@ def _w8_linear(
             _C.w8_gemv(x2.data_ptr(), x2.stride(0), w.data_ptr(), fmt, scale.data_ptr(), smode, bn, bk, _ptr(bias),
                        out.data_ptr(), N, M, N, K, bf16, _stream(), w.stride(0))
     else:
-        wd = torch.empty((N, K), dtype=x.dtype, device=x.device)
+        wd = _get_w8_scratch(N, K, x.dtype, x.device)
         _C.w8_dequant(w.data_ptr(), fmt, scale.data_ptr(), smode, bn, bk, wd.data_ptr(), N, K, bf16, _stream(), w.stride(0))
         out = torch.nn.functional.linear(x2, wd, bias)
     return out.reshape(x.shape[:-1] + (N,))

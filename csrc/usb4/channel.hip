@@ -49,10 +49,13 @@ __device__ inline std::uint64_t load_acquire_sys(volatile std::uint64_t* p) {
   return __hip_atomic_load(const_cast<std::uint64_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
-// Copy `bytes` (multiple of 16 when aligned, any size otherwise) then publish the op.
+// Copy `bytes` (multiple of 16 when aligned, any size otherwise) into ring slot ((seq+1) & 1), then publish.
 __global__ void post_kernel(const std::uint8_t* __restrict__ src, std::uint64_t bytes,
-                            std::uint8_t* __restrict__ tx, HostCtl* ctl, DevState* st,
+                            std::uint8_t* __restrict__ tx_base, std::uint64_t slot_stride, HostCtl* ctl, DevState* st,
                             std::uint32_t kind) {
+  const std::uint64_t next_seq = st->seq + 1;
+  const int slot = static_cast<int>(next_seq & 1ull);
+  std::uint8_t* tx = tx_base + static_cast<std::uint64_t>(slot) * slot_stride;
   const std::uint64_t tid = blockIdx.x * static_cast<std::uint64_t>(blockDim.x) + threadIdx.x;
   const std::uint64_t stride = static_cast<std::uint64_t>(gridDim.x) * blockDim.x;
   if (src) {
@@ -69,21 +72,20 @@ __global__ void post_kernel(const std::uint8_t* __restrict__ src, std::uint64_t 
   if (done != gridDim.x) return;
   // Last block: every block's copy is visible system-wide. Publish.
   st->blocks_done = 0;
-  const std::uint64_t seq = st->seq + 1;
-  st->seq = seq;
-  ctl->desc_bytes = bytes;
-  ctl->desc_kind = kind;
+  st->seq = next_seq;
+  ctl->desc_bytes[slot] = bytes;
+  ctl->desc_kind[slot] = kind;
   __threadfence_system();
-  store_release_sys(&ctl->tx_seq, seq);
+  store_release_sys(&ctl->tx_seq, next_seq);
 }
 
-// Block until the progress thread finished op st->seq (or failed). Returns false on failure.
+// Block until the progress thread finished op (st->seq - seq_lag) (or failed). Returns false on failure.
 // Only block 0 polls the coherent host page; it then opens a device-memory gate the other blocks
 // spin on in L2. Many blocks hammering host memory slowed the CPU-side transfer ~2.5x.
-__device__ inline bool wait_rx(HostCtl* ctl, DevState* st, std::uint64_t timeout_ticks) {
+__device__ inline bool wait_rx(HostCtl* ctl, DevState* st, int seq_lag, std::uint64_t timeout_ticks) {
   __shared__ int ok;
   if (threadIdx.x == 0) {
-    const std::uint64_t seq = st->seq;
+    const std::uint64_t seq = st->seq - static_cast<std::uint64_t>(seq_lag);
     int good = 1;
     if (blockIdx.x == 0) {
       const std::uint64_t t0 = wall_clock64();
@@ -143,9 +145,12 @@ struct F32 {
 // 16-byte loads from the uncached RX buffer match allreduce_small_kernel (element loads are slow).
 template <typename E>
 __global__ void finish_sum_kernel(typename E::bits* __restrict__ out, const typename E::bits* __restrict__ a,
-                                  const typename E::bits* __restrict__ rx, std::uint64_t n, HostCtl* ctl,
-                                  DevState* st, std::uint64_t timeout_ticks) {
-  if (!wait_rx(ctl, st, timeout_ticks)) return;
+                                  const std::uint8_t* __restrict__ rx_base, std::uint64_t slot_stride,
+                                  std::uint64_t n, int seq_lag, HostCtl* ctl, DevState* st,
+                                  std::uint64_t timeout_ticks) {
+  if (!wait_rx(ctl, st, seq_lag, timeout_ticks)) return;
+  const int slot = static_cast<int>((st->seq - static_cast<std::uint64_t>(seq_lag)) & 1ull);
+  const auto* rx = reinterpret_cast<const typename E::bits*>(rx_base + static_cast<std::uint64_t>(slot) * slot_stride);
   const std::uint64_t tid = blockIdx.x * static_cast<std::uint64_t>(blockDim.x) + threadIdx.x;
   const std::uint64_t stride = static_cast<std::uint64_t>(gridDim.x) * blockDim.x;
   constexpr int kPer = 16 / sizeof(typename E::bits);
@@ -172,8 +177,13 @@ __global__ void finish_sum_kernel(typename E::bits* __restrict__ out, const type
 // second launch (and its gap) of the post + finish pair for the 188 per-token decode reductions.
 template <typename E>
 __global__ void allreduce_small_kernel(typename E::bits* __restrict__ out, const typename E::bits* __restrict__ a,
-                                       std::uint8_t* __restrict__ tx, const typename E::bits* __restrict__ rx,
-                                       std::uint64_t n, HostCtl* ctl, DevState* st, std::uint64_t timeout_ticks) {
+                                       std::uint8_t* __restrict__ tx_base, const std::uint8_t* __restrict__ rx_base,
+                                       std::uint64_t slot_stride, std::uint64_t n, HostCtl* ctl, DevState* st,
+                                       std::uint64_t timeout_ticks) {
+  const std::uint64_t next_seq = st->seq + 1;
+  const int slot = static_cast<int>(next_seq & 1ull);
+  std::uint8_t* tx = tx_base + static_cast<std::uint64_t>(slot) * slot_stride;
+  const auto* rx = reinterpret_cast<const typename E::bits*>(rx_base + static_cast<std::uint64_t>(slot) * slot_stride);
   const std::uint64_t bytes = n * sizeof(typename E::bits);
   const std::uint64_t vec = bytes / 16;
   const uint4* s4 = reinterpret_cast<const uint4*>(a);
@@ -184,15 +194,14 @@ __global__ void allreduce_small_kernel(typename E::bits* __restrict__ out, const
   __threadfence_system();
   __syncthreads();
   if (threadIdx.x == 0) {
-    const std::uint64_t seq = st->seq + 1;
-    st->seq = seq;
-    ctl->desc_bytes = bytes;
-    ctl->desc_kind = kExchange;
+    st->seq = next_seq;
+    ctl->desc_bytes[slot] = bytes;
+    ctl->desc_kind[slot] = kExchange;
     __threadfence_system();
-    store_release_sys(&ctl->tx_seq, seq);
+    store_release_sys(&ctl->tx_seq, next_seq);
   }
   __syncthreads();
-  if (!wait_rx(ctl, st, timeout_ticks)) return;
+  if (!wait_rx(ctl, st, 0, timeout_ticks)) return;
   // 16-byte loads from the uncached RX buffer (element loads are slow once messages exceed a few KiB)
   constexpr int kPer = 16 / sizeof(typename E::bits);
   const bool aligned = ((reinterpret_cast<std::uintptr_t>(out) | reinterpret_cast<std::uintptr_t>(a)) & 15u) == 0;
@@ -221,9 +230,15 @@ template <typename E>
 __global__ void allreduce_add_rmsnorm_kernel(typename E::bits* __restrict__ out, typename E::bits* __restrict__ res_out,
                                              const typename E::bits* __restrict__ a,
                                              const typename E::bits* __restrict__ res,
-                                             const typename E::bits* __restrict__ w, std::uint8_t* __restrict__ tx,
-                                             const typename E::bits* __restrict__ rx, int rows, int H, float eps,
-                                             HostCtl* ctl, DevState* st, std::uint64_t timeout_ticks) {
+                                             const typename E::bits* __restrict__ w,
+                                             std::uint8_t* __restrict__ tx_base,
+                                             const std::uint8_t* __restrict__ rx_base, std::uint64_t slot_stride,
+                                             int rows, int H, float eps, HostCtl* ctl, DevState* st,
+                                             std::uint64_t timeout_ticks) {
+  const std::uint64_t next_seq = st->seq + 1;
+  const int slot = static_cast<int>(next_seq & 1ull);
+  std::uint8_t* tx = tx_base + static_cast<std::uint64_t>(slot) * slot_stride;
+  const auto* rx = reinterpret_cast<const typename E::bits*>(rx_base + static_cast<std::uint64_t>(slot) * slot_stride);
   const std::uint64_t n = static_cast<std::uint64_t>(rows) * H;
   const std::uint64_t bytes = n * sizeof(typename E::bits);
   const std::uint64_t vec = bytes / 16;
@@ -235,15 +250,14 @@ __global__ void allreduce_add_rmsnorm_kernel(typename E::bits* __restrict__ out,
   __threadfence_system();
   __syncthreads();
   if (threadIdx.x == 0) {
-    const std::uint64_t seq = st->seq + 1;
-    st->seq = seq;
-    ctl->desc_bytes = bytes;
-    ctl->desc_kind = kExchange;
+    st->seq = next_seq;
+    ctl->desc_bytes[slot] = bytes;
+    ctl->desc_kind[slot] = kExchange;
     __threadfence_system();
-    store_release_sys(&ctl->tx_seq, seq);
+    store_release_sys(&ctl->tx_seq, next_seq);
   }
   __syncthreads();
-  if (!wait_rx(ctl, st, timeout_ticks)) return;
+  if (!wait_rx(ctl, st, 0, timeout_ticks)) return;
   __shared__ float red[32];
   // Vector path: each thread owns C = H / blockDim contiguous elements, C a multiple of 8 (16 B).
   const int C = H / static_cast<int>(blockDim.x);
@@ -340,11 +354,13 @@ __global__ void allreduce_add_rmsnorm_kernel(typename E::bits* __restrict__ out,
 }
 
 // dst[i] = rx[i] (recv, gather peer half). Byte copy, vectorised.
-__global__ void finish_copy_kernel(std::uint8_t* __restrict__ dst, const std::uint8_t* __restrict__ rx,
-                                   std::uint64_t bytes, HostCtl* ctl, DevState* st,
-                                   std::uint64_t timeout_ticks) {
-  if (!wait_rx(ctl, st, timeout_ticks)) return;
+__global__ void finish_copy_kernel(std::uint8_t* __restrict__ dst, const std::uint8_t* __restrict__ rx_base,
+                                   std::uint64_t slot_stride, std::uint64_t bytes, int seq_lag, HostCtl* ctl,
+                                   DevState* st, std::uint64_t timeout_ticks) {
+  if (!wait_rx(ctl, st, seq_lag, timeout_ticks)) return;
   if (!dst) return;
+  const int slot = static_cast<int>((st->seq - static_cast<std::uint64_t>(seq_lag)) & 1ull);
+  const std::uint8_t* rx = rx_base + static_cast<std::uint64_t>(slot) * slot_stride;
   const std::uint64_t tid = blockIdx.x * static_cast<std::uint64_t>(blockDim.x) + threadIdx.x;
   const std::uint64_t stride = static_cast<std::uint64_t>(gridDim.x) * blockDim.x;
   const std::uint64_t vec = bytes / 16;
@@ -384,6 +400,10 @@ void Channel::init_buffers() {
   max_blocks_ = static_cast<unsigned>(env_int("VLLM_STRIX_USB4_MAX_BLOCKS", 80));
   fused_small_ = env_int("VLLM_STRIX_USB4_FUSED_SMALL", 1) != 0;
   fused_max_ = static_cast<std::size_t>(env_int("VLLM_STRIX_USB4_FUSED_MAX", 16384));  // bytes; spec verify rows exceed 16 KiB
+  slot_stride_ = (capacity_ / 2) & ~std::size_t{63};
+  if (slot_stride_ == 0) slot_stride_ = capacity_;
+  const int pipe_mb = env_int("VLLM_STRIX_USB4_PIPE_MB", 4);
+  pipe_chunk_ = pipe_mb > 0 ? std::min(slot_stride_, static_cast<std::size_t>(pipe_mb) << 20) : 0;
   const unsigned coherent = hipHostMallocMapped | hipHostMallocCoherent;
   check(hipHostMalloc(reinterpret_cast<void**>(&ctl_), sizeof(HostCtl), coherent), "hipHostMalloc ctl");
   std::memset(ctl_, 0, sizeof(HostCtl));
@@ -447,27 +467,33 @@ void Channel::progress_loop() {
         __builtin_ia32_pause();
       continue;
     }
-    if (seq != done + 1) {
+    if (seq > done + 2) {
       fail("sequence jumped from " + std::to_string(done) + " to " + std::to_string(seq) +
-           " (ops posted from two streams?)");
+           " (exceeded 2-slot pipeline depth)");
       return;
     }
-    const std::uint64_t bytes = ctl_->desc_bytes;
-    const std::uint64_t kind = ctl_->desc_kind;
-    bool ok = false;
-    switch (kind) {
-      case kExchange: ok = streams_.exchange(tx_, rx_, bytes, seq, timeout_ms_); break;
-      case kSend: ok = streams_.send(tx_, bytes, seq, timeout_ms_); break;
-      case kRecv: ok = streams_.recv(rx_, bytes, seq, timeout_ms_); break;
-      default: ok = false;
+    while (done < seq) {
+      const std::uint64_t next = done + 1;
+      const int slot = static_cast<int>(next & 1ull);
+      const std::uint64_t bytes = ctl_->desc_bytes[slot];
+      const std::uint64_t kind = ctl_->desc_kind[slot];
+      std::uint8_t* tx_slot = tx_ + static_cast<std::size_t>(slot) * slot_stride_;
+      std::uint8_t* rx_slot = rx_ + static_cast<std::size_t>(slot) * slot_stride_;
+      bool ok = false;
+      switch (kind) {
+        case kExchange: ok = streams_.exchange(tx_slot, rx_slot, bytes, next, timeout_ms_); break;
+        case kSend: ok = streams_.send(tx_slot, bytes, next, timeout_ms_); break;
+        case kRecv: ok = streams_.recv(rx_slot, bytes, next, timeout_ms_); break;
+        default: ok = false;
+      }
+      if (!ok) {
+        fail(streams_.failed() ? streams_.error() : "unknown op kind " + std::to_string(kind));
+        return;
+      }
+      done = next;
+      __atomic_store_n(&ctl_->rx_seq, done, __ATOMIC_RELEASE);
+      last_work = Clock::now();
     }
-    if (!ok) {
-      fail(streams_.failed() ? streams_.error() : "unknown op kind " + std::to_string(kind));
-      return;
-    }
-    done = seq;
-    __atomic_store_n(&ctl_->rx_seq, seq, __ATOMIC_RELEASE);
-    last_work = Clock::now();
   }
 }
 
@@ -498,14 +524,66 @@ std::uint64_t Channel::timeout_ticks() const {
 void Channel::launch_post(const void* src, std::size_t bytes, std::uint32_t kind, hipStream_t s) {
   const unsigned grid = src ? grid_for(bytes, 256 * 16 * 4, max_blocks_) : 1;
   hipLaunchKernelGGL(post_kernel, dim3(grid), dim3(256), 0, s, static_cast<const std::uint8_t*>(src),
-                     static_cast<std::uint64_t>(bytes), tx_dev_, ctl_dev_, st_, kind);
+                     static_cast<std::uint64_t>(bytes), tx_dev_, static_cast<std::uint64_t>(slot_stride_), ctl_dev_,
+                     st_, kind);
   check(hipGetLastError(), "post_kernel");
+}
+
+void Channel::launch_finish_sum(void* out, const void* a, std::size_t n, int dtype, int seq_lag, hipStream_t s) {
+  const std::size_t esize = dtype_size(dtype);
+  // Decode-size messages (<= 16 KiB): one block. Above that one block reading uncached RX is slow.
+  const unsigned grid = n * esize <= 16384 ? 1u : grid_for(n, 256 * 8, max_blocks_);
+  switch (dtype) {
+    case kBF16:
+      hipLaunchKernelGGL(finish_sum_kernel<BF16>, dim3(grid), dim3(256), 0, s, reinterpret_cast<std::uint16_t*>(out),
+                         reinterpret_cast<const std::uint16_t*>(a), rx_dev_, static_cast<std::uint64_t>(slot_stride_),
+                         static_cast<std::uint64_t>(n), seq_lag, ctl_dev_, st_, timeout_ticks());
+      break;
+    case kF16:
+      hipLaunchKernelGGL(finish_sum_kernel<F16>, dim3(grid), dim3(256), 0, s, reinterpret_cast<std::uint16_t*>(out),
+                         reinterpret_cast<const std::uint16_t*>(a), rx_dev_, static_cast<std::uint64_t>(slot_stride_),
+                         static_cast<std::uint64_t>(n), seq_lag, ctl_dev_, st_, timeout_ticks());
+      break;
+    case kF32:
+      hipLaunchKernelGGL(finish_sum_kernel<F32>, dim3(grid), dim3(256), 0, s, reinterpret_cast<float*>(out),
+                         reinterpret_cast<const float*>(a), rx_dev_, static_cast<std::uint64_t>(slot_stride_),
+                         static_cast<std::uint64_t>(n), seq_lag, ctl_dev_, st_, timeout_ticks());
+      break;
+    default:
+      throw std::invalid_argument("strix_usb4: all_reduce dtype must be bf16, f16 or f32");
+  }
+  check(hipGetLastError(), "finish_sum_kernel");
 }
 
 void Channel::all_reduce(void* out, const void* in, std::size_t numel, int dtype, hipStream_t s, bool split_wait) {
   check_healthy();
   const std::size_t esize = dtype_size(dtype);
-  const std::size_t per_chunk = capacity_ / esize;
+  const std::size_t total_bytes = numel * esize;
+  // Double-buffered prefill pipeline: overlap GPU->TX copy of slice k+1 and RX->GPU sum of slice k-1
+  // with the USB4 wire exchange of slice k on one HIP stream (100% graph-capturable).
+  if (!split_wait && pipe_chunk_ > 0 && slot_stride_ >= pipe_chunk_ && total_bytes >= 2 * pipe_chunk_) {
+    const std::size_t per_slice = (pipe_chunk_ / esize) & ~std::size_t{15};
+    if (per_slice > 0) {
+      std::size_t prev_off = 0;
+      std::size_t prev_n = std::min(per_slice, numel);
+      launch_post(in, prev_n * esize, kExchange, s);
+      for (std::size_t off = prev_n; off < numel; off += per_slice) {
+        const std::size_t n = std::min(per_slice, numel - off);
+        const auto* a = static_cast<const std::uint8_t*>(in) + off * esize;
+        launch_post(a, n * esize, kExchange, s);
+        const auto* pa = static_cast<const std::uint8_t*>(in) + prev_off * esize;
+        auto* po = static_cast<std::uint8_t*>(out) + prev_off * esize;
+        launch_finish_sum(po, pa, prev_n, dtype, 1, s);
+        prev_off = off;
+        prev_n = n;
+      }
+      const auto* pa = static_cast<const std::uint8_t*>(in) + prev_off * esize;
+      auto* po = static_cast<std::uint8_t*>(out) + prev_off * esize;
+      launch_finish_sum(po, pa, prev_n, dtype, 0, s);
+      return;
+    }
+  }
+  const std::size_t per_chunk = slot_stride_ / esize;
   for (std::size_t off = 0; off < numel; off += per_chunk) {
     const std::size_t n = std::min(per_chunk, numel - off);
     const auto* a = static_cast<const std::uint8_t*>(in) + off * esize;
@@ -514,50 +592,32 @@ void Channel::all_reduce(void* out, const void* in, std::size_t numel, int dtype
       switch (dtype) {
         case kBF16:
           hipLaunchKernelGGL(allreduce_small_kernel<BF16>, dim3(1), dim3(256), 0, s, reinterpret_cast<std::uint16_t*>(o),
-                             reinterpret_cast<const std::uint16_t*>(a), tx_dev_, reinterpret_cast<const std::uint16_t*>(rx_dev_),
-                             static_cast<std::uint64_t>(n), ctl_dev_, st_, timeout_ticks());
+                             reinterpret_cast<const std::uint16_t*>(a), tx_dev_, rx_dev_,
+                             static_cast<std::uint64_t>(slot_stride_), static_cast<std::uint64_t>(n), ctl_dev_, st_,
+                             timeout_ticks());
           break;
         case kF16:
           hipLaunchKernelGGL(allreduce_small_kernel<F16>, dim3(1), dim3(256), 0, s, reinterpret_cast<std::uint16_t*>(o),
-                             reinterpret_cast<const std::uint16_t*>(a), tx_dev_, reinterpret_cast<const std::uint16_t*>(rx_dev_),
-                             static_cast<std::uint64_t>(n), ctl_dev_, st_, timeout_ticks());
+                             reinterpret_cast<const std::uint16_t*>(a), tx_dev_, rx_dev_,
+                             static_cast<std::uint64_t>(slot_stride_), static_cast<std::uint64_t>(n), ctl_dev_, st_,
+                             timeout_ticks());
           break;
         default:
           hipLaunchKernelGGL(allreduce_small_kernel<F32>, dim3(1), dim3(256), 0, s, reinterpret_cast<float*>(o),
-                             reinterpret_cast<const float*>(a), tx_dev_, reinterpret_cast<const float*>(rx_dev_),
-                             static_cast<std::uint64_t>(n), ctl_dev_, st_, timeout_ticks());
+                             reinterpret_cast<const float*>(a), tx_dev_, rx_dev_,
+                             static_cast<std::uint64_t>(slot_stride_), static_cast<std::uint64_t>(n), ctl_dev_, st_,
+                             timeout_ticks());
       }
       check(hipGetLastError(), "allreduce_small_kernel");
       continue;
     }
     launch_post(a, n * esize, kExchange, s);
     if (split_wait) {
-      hipLaunchKernelGGL(finish_copy_kernel, dim3(1), dim3(64), 0, s, nullptr, rx_dev_, 0ull, ctl_dev_, st_,
-                         timeout_ticks());
+      hipLaunchKernelGGL(finish_copy_kernel, dim3(1), dim3(64), 0, s, nullptr, rx_dev_,
+                         static_cast<std::uint64_t>(slot_stride_), 0ull, 0, ctl_dev_, st_, timeout_ticks());
       check(hipGetLastError(), "finish_copy_kernel (wait)");
     }
-    // Decode-size messages (<= 16 KiB): one block. Above that one block reading uncached RX is slow.
-    const unsigned grid = n * esize <= 16384 ? 1u : grid_for(n, 256 * 8, max_blocks_);
-    switch (dtype) {
-      case kBF16:
-        hipLaunchKernelGGL(finish_sum_kernel<BF16>, dim3(grid), dim3(256), 0, s, reinterpret_cast<std::uint16_t*>(o),
-                           reinterpret_cast<const std::uint16_t*>(a), reinterpret_cast<const std::uint16_t*>(rx_dev_),
-                           static_cast<std::uint64_t>(n), ctl_dev_, st_, timeout_ticks());
-        break;
-      case kF16:
-        hipLaunchKernelGGL(finish_sum_kernel<F16>, dim3(grid), dim3(256), 0, s, reinterpret_cast<std::uint16_t*>(o),
-                           reinterpret_cast<const std::uint16_t*>(a), reinterpret_cast<const std::uint16_t*>(rx_dev_),
-                           static_cast<std::uint64_t>(n), ctl_dev_, st_, timeout_ticks());
-        break;
-      case kF32:
-        hipLaunchKernelGGL(finish_sum_kernel<F32>, dim3(grid), dim3(256), 0, s, reinterpret_cast<float*>(o),
-                           reinterpret_cast<const float*>(a), reinterpret_cast<const float*>(rx_dev_),
-                           static_cast<std::uint64_t>(n), ctl_dev_, st_, timeout_ticks());
-        break;
-      default:
-        throw std::invalid_argument("strix_usb4: all_reduce dtype must be bf16, f16 or f32");
-    }
-    check(hipGetLastError(), "finish_sum_kernel");
+    launch_finish_sum(o, a, n, dtype, 0, s);
   }
 }
 
@@ -566,7 +626,7 @@ bool Channel::allreduce_add_rmsnorm(void* out, void* res_out, const void* in, co
   check_healthy();
   const std::size_t esize = dtype_size(dtype);
   if (dtype == kF32 || rows <= 0 || H <= 0 || H > 256 * kArNormMaxPer ||
-      static_cast<std::size_t>(rows) * H * esize > 16384 || static_cast<std::size_t>(rows) * H * esize > capacity_)
+      static_cast<std::size_t>(rows) * H * esize > 16384 || static_cast<std::size_t>(rows) * H * esize > slot_stride_)
     return false;
   // the kernel's vector path assumes 16-byte aligned rows
   const auto al = [](const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0; };
@@ -575,12 +635,14 @@ bool Channel::allreduce_add_rmsnorm(void* out, void* res_out, const void* in, co
     hipLaunchKernelGGL(allreduce_add_rmsnorm_kernel<BF16>, dim3(1), dim3(256), 0, s, static_cast<std::uint16_t*>(out),
                        static_cast<std::uint16_t*>(res_out), static_cast<const std::uint16_t*>(in),
                        static_cast<const std::uint16_t*>(res), static_cast<const std::uint16_t*>(weight), tx_dev_,
-                       reinterpret_cast<const std::uint16_t*>(rx_dev_), rows, H, eps, ctl_dev_, st_, timeout_ticks());
+                       rx_dev_, static_cast<std::uint64_t>(slot_stride_), rows, H, eps, ctl_dev_, st_,
+                       timeout_ticks());
   else
     hipLaunchKernelGGL(allreduce_add_rmsnorm_kernel<F16>, dim3(1), dim3(256), 0, s, static_cast<std::uint16_t*>(out),
                        static_cast<std::uint16_t*>(res_out), static_cast<const std::uint16_t*>(in),
                        static_cast<const std::uint16_t*>(res), static_cast<const std::uint16_t*>(weight), tx_dev_,
-                       reinterpret_cast<const std::uint16_t*>(rx_dev_), rows, H, eps, ctl_dev_, st_, timeout_ticks());
+                       rx_dev_, static_cast<std::uint64_t>(slot_stride_), rows, H, eps, ctl_dev_, st_,
+                       timeout_ticks());
   check(hipGetLastError(), "allreduce_add_rmsnorm_kernel");
   return true;
 }
@@ -588,36 +650,36 @@ bool Channel::allreduce_add_rmsnorm(void* out, void* res_out, const void* in, co
 // Symmetric swap: send `bytes` from src, receive the peer's `bytes` into dst.
 void Channel::swap(void* dst, const void* src, std::size_t bytes, hipStream_t s) {
   check_healthy();
-  for (std::size_t off = 0; off < bytes; off += capacity_) {
-    const std::size_t n = std::min(capacity_, bytes - off);
+  for (std::size_t off = 0; off < bytes; off += slot_stride_) {
+    const std::size_t n = std::min(slot_stride_, bytes - off);
     launch_post(static_cast<const std::uint8_t*>(src) + off, n, kExchange, s);
     hipLaunchKernelGGL(finish_copy_kernel, dim3(grid_for(n, 256 * 16 * 4, max_blocks_)), dim3(256), 0, s,
-                       static_cast<std::uint8_t*>(dst) + off, rx_dev_, static_cast<std::uint64_t>(n), ctl_dev_,
-                       st_, timeout_ticks());
+                       static_cast<std::uint8_t*>(dst) + off, rx_dev_, static_cast<std::uint64_t>(slot_stride_),
+                       static_cast<std::uint64_t>(n), 0, ctl_dev_, st_, timeout_ticks());
     check(hipGetLastError(), "finish_copy_kernel");
   }
 }
 
 void Channel::send(const void* src, std::size_t bytes, hipStream_t s) {
   check_healthy();
-  for (std::size_t off = 0; off < bytes; off += capacity_) {
-    const std::size_t n = std::min(capacity_, bytes - off);
+  for (std::size_t off = 0; off < bytes; off += slot_stride_) {
+    const std::size_t n = std::min(slot_stride_, bytes - off);
     launch_post(static_cast<const std::uint8_t*>(src) + off, n, kSend, s);
     // Wait for completion too, so TX is not overwritten by the next op before write() copied it.
-    hipLaunchKernelGGL(finish_copy_kernel, dim3(1), dim3(64), 0, s, nullptr, rx_dev_, 0ull, ctl_dev_, st_,
-                       timeout_ticks());
+    hipLaunchKernelGGL(finish_copy_kernel, dim3(1), dim3(64), 0, s, nullptr, rx_dev_,
+                       static_cast<std::uint64_t>(slot_stride_), 0ull, 0, ctl_dev_, st_, timeout_ticks());
     check(hipGetLastError(), "finish_copy_kernel");
   }
 }
 
 void Channel::recv(void* dst, std::size_t bytes, hipStream_t s) {
   check_healthy();
-  for (std::size_t off = 0; off < bytes; off += capacity_) {
-    const std::size_t n = std::min(capacity_, bytes - off);
+  for (std::size_t off = 0; off < bytes; off += slot_stride_) {
+    const std::size_t n = std::min(slot_stride_, bytes - off);
     launch_post(nullptr, n, kRecv, s);
     hipLaunchKernelGGL(finish_copy_kernel, dim3(grid_for(n, 256 * 16 * 4, max_blocks_)), dim3(256), 0, s,
-                       static_cast<std::uint8_t*>(dst) + off, rx_dev_, static_cast<std::uint64_t>(n), ctl_dev_,
-                       st_, timeout_ticks());
+                       static_cast<std::uint8_t*>(dst) + off, rx_dev_, static_cast<std::uint64_t>(slot_stride_),
+                       static_cast<std::uint64_t>(n), 0, ctl_dev_, st_, timeout_ticks());
     check(hipGetLastError(), "finish_copy_kernel");
   }
 }

@@ -240,11 +240,24 @@ class StrixCommunicator(CudaCommunicator):
     def all_gatherv(self, input_, dim: int = 0, sizes=None):
         if self._usb4 is None:
             return super().all_gatherv(input_, dim, sizes)
-        if sizes is not None and sizes[0] != sizes[1]:
-            raise NotImplementedError("USB4 all_gatherv with unequal sizes")
         if isinstance(input_, list):
-            return [self.all_gather(t, dim) for t in input_]
-        return self.all_gather(input_, dim)
+            return [self.all_gatherv(t, dim, sizes) for t in input_]
+        if sizes is None or sizes[0] == sizes[1]:
+            return self.all_gather(input_, dim)
+        if dim < 0:
+            dim += input_.dim()
+        r = self.rank_in_group
+        s0, s1 = int(sizes[0]), int(sizes[1])
+        m = max(s0, s1)
+        x = input_.contiguous()
+        if x.shape[dim] < m:
+            pad_shape = list(x.shape)
+            pad_shape[dim] = m
+            padded = torch.empty(pad_shape, dtype=x.dtype, device=x.device)
+            padded.narrow(dim, 0, x.shape[dim]).copy_(x)
+            x = padded
+        full = self.all_gather(x, dim)
+        return torch.cat((full.narrow(dim, 0, s0), full.narrow(dim, m, s1)), dim=dim).contiguous()
 
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         if self._usb4 is None:

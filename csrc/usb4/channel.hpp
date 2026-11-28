@@ -24,9 +24,9 @@ struct alignas(64) HostCtl {
   std::uint64_t pad0[7];
   std::uint64_t rx_seq;        // CPU -> GPU: last finished op
   std::uint64_t pad1[7];
-  std::uint64_t desc_bytes;    // GPU -> CPU: op payload size
-  std::uint64_t desc_kind;     // GPU -> CPU: OpKind
-  std::uint64_t pad2[6];
+  std::uint64_t desc_bytes[2]; // GPU -> CPU: op payload size indexed by seq & 1
+  std::uint64_t desc_kind[2];  // GPU -> CPU: OpKind indexed by seq & 1
+  std::uint64_t pad2[4];
   std::uint64_t abort;         // CPU -> GPU: transport failed, release every waiter
   std::uint64_t pad3[7];
   std::uint64_t gpu_timeout;   // GPU -> CPU: a finish kernel gave up waiting
@@ -78,11 +78,14 @@ class Channel {
   void progress_loop();
   void fail(const std::string& why);
   void launch_post(const void* src, std::size_t bytes, std::uint32_t kind, hipStream_t s);
+  void launch_finish_sum(void* out, const void* a, std::size_t n, int dtype, int seq_lag, hipStream_t s);
   std::uint64_t timeout_ticks() const;
 
   TbStreamSet streams_;
   int rank_;
   std::size_t capacity_;
+  std::size_t slot_stride_ = 0;
+  std::size_t pipe_chunk_ = 0;
   int timeout_ms_ = 600000;
   int idle_spin_us_ = 20000;
   int progress_cpu_ = -1;
