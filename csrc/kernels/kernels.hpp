@@ -168,6 +168,7 @@ struct MoeW8 {
   std::int64_t out_stride = 0;
   int I = 0, H = 0;
   bool bf16 = false;
+  float swiglu_limit = 0.f;
 };
 
 void moe_fp8(const MoeW8& a, hipStream_t s);

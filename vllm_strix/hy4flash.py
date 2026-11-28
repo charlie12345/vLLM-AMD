@@ -213,8 +213,40 @@ def _patch_sparse_mla_backend() -> None:
     """Route ROCMAiterMLASparseImpl._forward_mla to Triton on gfx1151 (when AITER is off)."""
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+        ROCMAiterMLASparseBackend,
         ROCMAiterMLASparseImpl,
+        ROCMAiterMLASparseMetadataBuilder,
     )
+
+    if not getattr(ROCMAiterMLASparseBackend.supports_sink, "_strix_hy4", False):
+        @classmethod
+        def _supports_sink_gfx1151(cls) -> bool:
+            return True
+
+        _supports_sink_gfx1151.__func__._strix_hy4 = True
+        ROCMAiterMLASparseBackend.supports_sink = _supports_sink_gfx1151
+
+    # Skip AITER C++ persistent-metadata JIT compilation (module_mla_metadata) when AITER is off.
+    if not getattr(ROCMAiterMLASparseMetadataBuilder.__init__, "_strix_hy4", False):
+        orig_builder_init = ROCMAiterMLASparseMetadataBuilder.__init__
+
+        @wraps(orig_builder_init)
+        def _builder_init_gfx1151(self, *args, **kwargs):
+            if rocm_aiter_ops.is_enabled():
+                return orig_builder_init(self, *args, **kwargs)
+            import aiter
+
+            orig_info = getattr(aiter, "get_mla_metadata_info_v1", None)
+            aiter.get_mla_metadata_info_v1 = lambda *a, **kw: ((0, torch.int32),) * 6
+            try:
+                orig_builder_init(self, *args, **kwargs)
+            finally:
+                if orig_info is not None:
+                    aiter.get_mla_metadata_info_v1 = orig_info
+            self._use_persistent_metadata = False
+
+        _builder_init_gfx1151._strix_hy4 = True
+        ROCMAiterMLASparseMetadataBuilder.__init__ = _builder_init_gfx1151
 
     if getattr(ROCMAiterMLASparseImpl._forward_mla, "_strix_hy4", False):
         return
@@ -227,17 +259,45 @@ def _patch_sparse_mla_backend() -> None:
         # q may have been padded by AiterMLAHelper.get_mla_padded_q(self.num_heads, q).
         q_active = q[:, : self.num_heads].contiguous()
         fn = _get_triton_sparse_mla()
-        out, lse = fn(
-            q_active,
-            kv_c_and_k_pe_cache,
-            attn_metadata.paged_kv_indices,
-            attn_metadata.paged_kv_indptr,
-            self.scale,
-            self.kv_lora_rank,
-            self.qk_rope_head_dim,
-            sinks=self.sinks,
-            out_dtype=attn_metadata.attn_out_dtype,
+        n_indptr = int(attn_metadata.paged_kv_indptr.shape[0]) - 1
+        if q_active.shape[0] <= n_indptr:
+            out, lse = fn(
+                q_active,
+                kv_c_and_k_pe_cache,
+                attn_metadata.paged_kv_indices,
+                attn_metadata.paged_kv_indptr,
+                self.scale,
+                self.kv_lora_rank,
+                self.qk_rope_head_dim,
+                sinks=self.sinks,
+                out_dtype=attn_metadata.attn_out_dtype,
+            )
+            return out, lse
+        out = torch.zeros(
+            (q_active.shape[0], self.num_heads, self.kv_lora_rank),
+            dtype=attn_metadata.attn_out_dtype or q_active.dtype,
+            device=q_active.device,
         )
+        lse = torch.full(
+            (q_active.shape[0], self.num_heads),
+            float("-inf"),
+            dtype=torch.float32,
+            device=q_active.device,
+        )
+        if n_indptr > 0:
+            o_act, l_act = fn(
+                q_active[:n_indptr],
+                kv_c_and_k_pe_cache,
+                attn_metadata.paged_kv_indices,
+                attn_metadata.paged_kv_indptr,
+                self.scale,
+                self.kv_lora_rank,
+                self.qk_rope_head_dim,
+                sinks=self.sinks,
+                out_dtype=attn_metadata.attn_out_dtype,
+            )
+            out[:n_indptr].copy_(o_act)
+            lse[:n_indptr].copy_(l_act)
         return out, lse
 
     _forward_mla_gfx1151._strix_hy4 = True
@@ -268,7 +328,7 @@ def _patch_hy4_guards() -> None:
         _init_allow_gfx1151._strix_hy4 = True
         hy4f_attn.HYV4FlashAttention.__init__ = _init_allow_gfx1151
 
-    # 2) HYV4DFlySpeculatorConfig.verify_platform: allow gfx1151 (BF16 KV check preserved).
+    # 2) HYV4DFlySpeculatorConfig: allow gfx1151 (BF16 KV check preserved) and strix_fp8 alias.
     if not getattr(hy4_dfly_cfg.HYV4DFlySpeculatorConfig.verify_platform, "_strix_hy4", False):
         @classmethod
         def _verify_platform_gfx1151(cls, spec) -> None:
@@ -278,6 +338,38 @@ def _patch_hy4_guards() -> None:
 
         _verify_platform_gfx1151.__func__._strix_hy4 = True
         hy4_dfly_cfg.HYV4DFlySpeculatorConfig.verify_platform = _verify_platform_gfx1151
+
+    if not getattr(hy4_dfly_cfg.HYV4DFlySpeculatorConfig.adapt_draft_model_config, "_strix_hy4", False):
+        orig_adapt = hy4_dfly_cfg.HYV4DFlySpeculatorConfig.adapt_draft_model_config.__func__
+
+        @classmethod
+        def _adapt_allow_strix_fp8(cls, spec) -> None:
+            target, draft = spec.target_model_config, spec.draft_model_config
+            tq, dq = target.quantization, draft.quantization
+            if tq == "strix_fp8":
+                target.quantization = "fp8"
+            if dq == "strix_fp8":
+                draft.quantization = "fp8"
+            try:
+                return orig_adapt(cls, spec)
+            finally:
+                target.quantization = tq
+                draft.quantization = dq
+
+        _adapt_allow_strix_fp8.__func__._strix_hy4 = True
+        hy4_dfly_cfg.HYV4DFlySpeculatorConfig.adapt_draft_model_config = _adapt_allow_strix_fp8
+
+    # 2b) HYV4DFlyAttention._resolve_sink_backend: return HYV4AiterMLASparseBackend even with AITER off
+    #     (our _forward_mla_gfx1151 Triton kernel handles it with native learnable sinks).
+    from vllm.models.hy_v4.amd import dfly as hy4_amd_dfly
+    from vllm.models.hy_v4.amd.aiter_mla_sparse import HYV4AiterMLASparseBackend
+
+    if not getattr(hy4_amd_dfly.HYV4DFlyAttention._resolve_sink_backend, "_strix_hy4", False):
+        def _resolve_sink_gfx1151(self, kv_cache_dtype: str):
+            return HYV4AiterMLASparseBackend
+
+        _resolve_sink_gfx1151._strix_hy4 = True
+        hy4_amd_dfly.HYV4DFlyAttention._resolve_sink_backend = _resolve_sink_gfx1151
 
     # 3) Wire FlashCompressedIndexer's imported rocm_fp8_paged_mqa_logits to strix::indexer_logits.
     from vllm_strix.ds41.patches import patch_indexer_logits

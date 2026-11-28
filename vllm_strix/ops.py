@@ -306,6 +306,7 @@ def _moe_fp8(
     expert_map: torch.Tensor | None,
     bn: int,
     bk: int,
+    swiglu_limit: float = 0.0,
 ) -> torch.Tensor:
     T, H = x.shape
     top_k = topk_ids.shape[1]
@@ -320,11 +321,11 @@ def _moe_fp8(
         return out
     _C.moe_fp8(x.data_ptr(), x.stride(0), ids.data_ptr(), tw.data_ptr(), _ptr(emap), T, top_k, w13.data_ptr(),
                s13.data_ptr(), w2.data_ptr(), s2.data_ptr(), bn, bk, inter.data_ptr(), out.data_ptr(), H, I, H,
-               x.dtype == torch.bfloat16, _stream())
+               x.dtype == torch.bfloat16, _stream(), float(swiglu_limit))
     return out
 
 
-def _moe_fp8_fake(x, topk_weights, topk_ids, w13, s13, w2, s2, expert_map, bn, bk):
+def _moe_fp8_fake(x, topk_weights, topk_ids, w13, s13, w2, s2, expert_map, bn, bk, swiglu_limit=0.0):
     return torch.empty_like(x)
 
 

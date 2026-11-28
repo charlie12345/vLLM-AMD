@@ -210,7 +210,7 @@ void bind(py::module_& m) {
       [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t topk_ids, std::uintptr_t topk_w,
          std::uintptr_t expert_map, int T, int top_k, std::uintptr_t w13, std::uintptr_t s13, std::uintptr_t w2,
          std::uintptr_t s2, int bn, int bk, std::uintptr_t inter, std::uintptr_t out, std::int64_t out_stride, int I, int H,
-         bool bf16, std::uintptr_t stream) {
+         bool bf16, std::uintptr_t stream, float swiglu_limit) {
         MoeW8 a;
         a.x = P<const std::uint16_t>(x);
         a.x_stride = x_stride;
@@ -231,8 +231,14 @@ void bind(py::module_& m) {
         a.I = I;
         a.H = H;
         a.bf16 = bf16;
+        a.swiglu_limit = swiglu_limit;
         moe_fp8(a, S(stream));
       },
+      pybind11::arg("x"), pybind11::arg("x_stride"), pybind11::arg("topk_ids"), pybind11::arg("topk_w"),
+      pybind11::arg("expert_map"), pybind11::arg("T"), pybind11::arg("top_k"), pybind11::arg("w13"),
+      pybind11::arg("s13"), pybind11::arg("w2"), pybind11::arg("s2"), pybind11::arg("bn"), pybind11::arg("bk"),
+      pybind11::arg("inter"), pybind11::arg("out"), pybind11::arg("out_stride"), pybind11::arg("I"),
+      pybind11::arg("H"), pybind11::arg("bf16"), pybind11::arg("stream"), pybind11::arg("swiglu_limit") = 0.0f,
       "FP8 block-scaled fused MoE decode.");
   m.def(
       "moe_wmma",

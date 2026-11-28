@@ -71,13 +71,15 @@ case "${1:-}" in
       NAME=hy4-flash-strix
       export VPY=/home/caf/vllm-main-venv/bin/python
       export VLLM_STRIX_HY4FLASH=1
+      export VLLM_STRIX_LMHEAD_W8=0
       export VLLM_STRIX_W8_PAD=${HY4_W8_PAD:-1}
       export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=${HY4_INDEXER_LOGITS_MB:-256}
       export PYTORCH_HIP_ALLOC_CONF=${HY4_HIP_ALLOC_CONF:-expandable_segments:True}
       MODEL=$HY4
       ARGS="--served-model-name $NAME --dtype bfloat16 --kv-cache-dtype bfloat16 \
---max-model-len ${HY4_MAXLEN:-65536} --max-num-seqs ${HY4_MAXSEQS:-2} --max-num-batched-tokens ${HY4_MNBT:-2048} \
---limit-mm-per-prompt '{\"image\":${HY4_IMAGES:-4},\"video\":0}' --safetensors-load-strategy eager \
+--max-model-len ${HY4_MAXLEN:-65536} --max-num-seqs ${HY4_MAXSEQS:-2} --max-num-batched-tokens ${HY4_MNBT:-1024} \
+--kv-cache-memory-bytes ${HY4_KV_BYTES:-6442450944} \
+--limit-mm-per-prompt '{\"image\":${HY4_IMAGES:-4},\"video\":0}' --mm-encoder-attn-backend ${HY4_MM_ATTN:-TRITON_ATTN} --safetensors-load-strategy ${HY4_LOAD_STRAT:-lazy} \
 --enable-auto-tool-choice --tool-call-parser hy_v4 --reasoning-parser hy_v4 --distributed-timeout-seconds 7200"
       HY4_SPEC_K=${HY4_SPEC_K:-5}
       [ "$HY4_SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"dfly\",\"num_speculative_tokens\":$HY4_SPEC_K}'"
@@ -97,7 +99,7 @@ case "${1:-}" in
     log "starting $variant ($NAME) on :8080"
     scripts/strix_pair.sh up $MODEL $ARGS
     # memory watchdog while loading (a load once grew GPU memory until the OOM killer hit Firefox)
-    min_mem=30; [ "$variant" = ds41 ] && min_mem=12
+    min_mem=30; [ "$variant" = ds41 ] || [ "$variant" = hy4 ] && min_mem=12
     for i in $(seq 3600); do
       curl -sf localhost:8080/health >/dev/null && { log "up after ${i}s"; exit 0; }
       systemctl --user is-active -q vllm-strix-r0 || { log "rank 0 exited; see $LOGDIR/serve-r0.log"; exit 1; }

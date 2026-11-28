@@ -333,7 +333,8 @@ template <bool BF, int LPR>
 __global__ __launch_bounds__(kThreads) void moe_fp8_gate_up_kernel(
     const std::uint16_t* __restrict__ x, std::int64_t x_stride, const std::int32_t* __restrict__ topk_ids,
     const std::int32_t* __restrict__ expert_map, int top_k, const std::uint8_t* __restrict__ w13,
-    const float* __restrict__ s13, int bn, int bk, std::uint16_t* __restrict__ inter, int I, int H) {
+    const float* __restrict__ s13, int bn, int bk, std::uint16_t* __restrict__ inter, int I, int H,
+    float swiglu_limit) {
   constexpr int rows_per_block = (kThreads / 32) * (32 / LPR);
   const int pair = blockIdx.y;
   int e = topk_ids[pair];
@@ -360,8 +361,12 @@ __global__ __launch_bounds__(kThreads) void moe_fp8_gate_up_kernel(
   g = lane_sum<LPR>(g);
   u = lane_sum<LPR>(u);
   if (i < I && lane == 0) {
-    const float gv = from16<BF>(to16<BF>(g));
-    const float uv = from16<BF>(to16<BF>(u));
+    float gv = from16<BF>(to16<BF>(g));
+    float uv = from16<BF>(to16<BF>(u));
+    if (swiglu_limit > 0.f) {
+      gv = fminf(gv, swiglu_limit);
+      uv = fminf(fmaxf(uv, -swiglu_limit), swiglu_limit);
+    }
     dst[i] = to16<BF>(gv / (1.f + __expf(-gv)) * uv);
   }
 }
@@ -489,7 +494,8 @@ void moe_fp8(const MoeW8& a, hipStream_t s) {
     constexpr bool B = decltype(bf_tag)::value;
     constexpr int rpb = (kThreads / 32) * (32 / L);
     hipLaunchKernelGGL((moe_fp8_gate_up_kernel<B, L>), dim3((a.I + rpb - 1) / rpb, a.T * a.top_k), dim3(kThreads), 0, s,
-                       a.x, a.x_stride, a.topk_ids, a.expert_map, a.top_k, a.w13, a.s13, a.bn, a.bk, a.inter, a.I, a.H);
+                       a.x, a.x_stride, a.topk_ids, a.expert_map, a.top_k, a.w13, a.s13, a.bn, a.bk, a.inter, a.I, a.H,
+                       a.swiglu_limit);
   };
   auto down = [&](auto lpr_tag, auto bf_tag) {
     constexpr int L = decltype(lpr_tag)::value;

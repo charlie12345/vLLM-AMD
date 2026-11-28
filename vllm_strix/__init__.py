@@ -116,7 +116,7 @@ def _patch_weight_clone() -> None:
         for i, (name, t) in enumerate(orig(*args, **kwargs)):
             if skip_experts and ".mlp.experts." in name:
                 continue
-            yield name, (t.clone() if t.device.type == "cpu" else t)
+            yield name, (t.clone() if (t.device.type == "cpu" and t.nbytes < (256 << 20)) else t)
             if i % 256 == 255:
                 a, r = torch.cuda.memory_allocated() / 2**30, torch.cuda.memory_reserved() / 2**30
                 torch.cuda.empty_cache()
