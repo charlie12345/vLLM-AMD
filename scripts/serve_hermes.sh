@@ -116,7 +116,7 @@ case "${1:-}" in
       ARGS="--served-model-name $NAME --dtype bfloat16 --kv-cache-dtype bfloat16 \
 --max-model-len ${QWEN38_MAXLEN:-131072} --max-num-seqs ${QWEN38_MAXSEQS:-2} --max-num-batched-tokens ${QWEN38_MNBT:-4096} \
 --kv-cache-memory-bytes ${QWEN38_KV_BYTES:-17179869184} \
---limit-mm-per-prompt '{\"image\":${QWEN38_IMAGES:-4},\"video\":0}' --mm-encoder-tp-mode data --mm-encoder-attn-backend ${QWEN38_MM_ATTN:-TRITON_ATTN} \
+--limit-mm-per-prompt '{\"image\":${QWEN38_IMAGES:-32},\"video\":0}' --mm-encoder-tp-mode data --mm-encoder-attn-backend ${QWEN38_MM_ATTN:-TRITON_ATTN} \
 --safetensors-load-strategy ${QWEN38_LOAD_STRAT:-eager} \
 --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3 --distributed-timeout-seconds 7200"
       QWEN38_SPEC_K=${QWEN38_SPEC_K:-5}
