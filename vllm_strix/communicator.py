@@ -31,7 +31,7 @@ from vllm.logger import init_logger
 
 logger = init_logger("vllm.strix." + __name__.rsplit(".", 1)[-1])
 
-_DTYPES = {torch.bfloat16: 0, torch.float16: 1, torch.float32: 2}
+_DTYPES = {torch.bfloat16: 0, torch.float16: 1, torch.float32: 2, torch.int8: 3}
 # Under vLLM dual-batch overlap (--enable-dbo) all-reduces at least this big run on the comm
 # stream while the other microbatch computes.
 _DBO_MIN_BYTES = int(os.environ.get("VLLM_STRIX_DBO_MIN_BYTES", str(1 << 20)))

@@ -398,6 +398,181 @@ __global__ __launch_bounds__(kThreads) void moe_fp8_down_kernel(
   if (h < H && lane == 0) out[static_cast<std::int64_t>(t) * out_stride + h] = to16<BF>(total);
 }
 
+constexpr int kDedupChunk = 6;
+
+// Deduplicated FP8 gate_up for 2 <= T <= 8 (pairs <= 64): streams each unique expert once per kDedupChunk.
+template <bool BF, int LPR>
+__global__ __launch_bounds__(kThreads) void moe_fp8_gate_up_dedup_kernel(
+    const std::uint16_t* __restrict__ x, std::int64_t x_stride, const std::int32_t* __restrict__ topk_ids,
+    const std::int32_t* __restrict__ expert_map, int pairs, int top_k, const std::uint8_t* __restrict__ w13,
+    const float* __restrict__ s13, int bn, int bk, std::uint16_t* __restrict__ inter, int I, int H,
+    float swiglu_limit) {
+  const int pair = blockIdx.y;
+  const int lane32 = threadIdx.x & 31;
+  int e0 = -2, e1 = -2;
+  if (lane32 < pairs) {
+    int t = topk_ids[lane32];
+    e0 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
+  }
+  if (pairs > 32 && lane32 + 32 < pairs) {
+    int t = topk_ids[lane32 + 32];
+    e1 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
+  }
+  const int e = (pair < 32) ? __shfl(e0, pair, 32) : __shfl(e1, pair - 32, 32);
+  constexpr int rows_per_block = (kThreads / 32) * (32 / LPR);
+  const int lane = threadIdx.x % LPR;
+  const int i = blockIdx.x * rows_per_block + threadIdx.x / LPR;
+  if (e < 0) {
+    if (i < I && lane == 0) inter[static_cast<std::int64_t>(pair) * I + i] = 0;
+    return;
+  }
+  std::uint64_t mask = static_cast<std::uint64_t>(__ballot(e0 == e)) & 0xFFFFFFFFull;
+  if (pairs > 32) mask |= (static_cast<std::uint64_t>(__ballot(e1 == e)) & 0xFFFFFFFFull) << 32;
+  if ((mask & ((1ull << pair) - 1ull)) != 0ull || i >= I) return;
+
+  const std::int64_t rows = 2LL * I;
+  const int kb_n = (H + bk - 1) / bk;
+  const int nb_n = static_cast<int>((rows + bn - 1) / bn);
+  const std::uint8_t* we = w13 + static_cast<std::int64_t>(e) * rows * H;
+  const float* se = s13 + static_cast<std::int64_t>(e) * nb_n * kb_n;
+  const std::uint8_t* wg = we + static_cast<std::int64_t>(i) * H;
+  const std::uint8_t* wu = we + static_cast<std::int64_t>(i + I) * H;
+  const float* sg = se + static_cast<std::int64_t>(i / bn) * kb_n;
+  const float* su = se + static_cast<std::int64_t>((i + I) / bn) * kb_n;
+  constexpr int kstep = LPR * kKPerLane;
+
+  while (mask) {
+    int occ[kDedupChunk];
+    int chunk = 0;
+    while (mask && chunk < kDedupChunk) {
+      const int p = __ffsll(static_cast<long long>(mask)) - 1;
+      occ[chunk++] = p;
+      mask &= mask - 1ull;
+    }
+    const std::uint16_t* xp[kDedupChunk];
+    for (int c = 0; c < chunk; ++c) xp[c] = x + static_cast<std::int64_t>(occ[c] / top_k) * x_stride;
+    float ag[kDedupChunk] = {0.f};
+    float au[kDedupChunk] = {0.f};
+    for (int kb = lane * kKPerLane; kb < H; kb += kstep * kInflight) {
+      uint4 wvg[kInflight], wvu[kInflight];
+#pragma unroll
+      for (int u = 0; u < kInflight; ++u) {
+        const int k0 = kb + u * kstep;
+        if (k0 < H) {
+          wvg[u] = load_nt(wg + k0);
+          wvu[u] = load_nt(wu + k0);
+        }
+      }
+#pragma unroll
+      for (int u = 0; u < kInflight; ++u) {
+        const int k0 = kb + u * kstep;
+        if (k0 < H) {
+          const float fg = sg[k0 / bk] * fold<0, BF>();
+          const float fu = su[k0 / bk] * fold<0, BF>();
+          for (int c = 0; c < chunk; ++c) {
+            ag[c] += fg * dot16<0, BF>(wvg[u], xp[c] + k0);
+            au[c] += fu * dot16<0, BF>(wvu[u], xp[c] + k0);
+          }
+        }
+      }
+    }
+    for (int c = 0; c < chunk; ++c) {
+      const float g = lane_sum<LPR>(ag[c]);
+      const float u = lane_sum<LPR>(au[c]);
+      if (lane == 0) {
+        float gv = from16<BF>(to16<BF>(g));
+        float uv = from16<BF>(to16<BF>(u));
+        if (swiglu_limit > 0.f) {
+          gv = fminf(gv, swiglu_limit);
+          uv = fminf(fmaxf(uv, -swiglu_limit), swiglu_limit);
+        }
+        inter[static_cast<std::int64_t>(occ[c]) * I + i] = to16<BF>(gv / (1.f + __expf(-gv)) * uv);
+      }
+    }
+  }
+}
+
+// Deduplicated FP8 down projection for 2 <= T <= 8 (pairs <= 64).
+template <bool BF, int LPR>
+__global__ __launch_bounds__(kThreads) void moe_fp8_down_dedup_kernel(
+    const std::uint16_t* __restrict__ inter, const std::int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_w, const std::int32_t* __restrict__ expert_map, int pairs,
+    const std::uint8_t* __restrict__ w2, const float* __restrict__ s2, int bn, int bk,
+    float* __restrict__ down_part, int I, int H) {
+  const int pair = blockIdx.y;
+  const int lane32 = threadIdx.x & 31;
+  int e0 = -2, e1 = -2;
+  if (lane32 < pairs) {
+    int t = topk_ids[lane32];
+    e0 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
+  }
+  if (pairs > 32 && lane32 + 32 < pairs) {
+    int t = topk_ids[lane32 + 32];
+    e1 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
+  }
+  const int e = (pair < 32) ? __shfl(e0, pair, 32) : __shfl(e1, pair - 32, 32);
+  constexpr int rows_per_block = (kThreads / 32) * (32 / LPR);
+  const int lane = threadIdx.x % LPR;
+  const int h = blockIdx.x * rows_per_block + threadIdx.x / LPR;
+  if (e < 0) {
+    if (h < H && lane == 0) down_part[static_cast<std::int64_t>(pair) * H + h] = 0.f;
+    return;
+  }
+  std::uint64_t mask = static_cast<std::uint64_t>(__ballot(e0 == e)) & 0xFFFFFFFFull;
+  if (pairs > 32) mask |= (static_cast<std::uint64_t>(__ballot(e1 == e)) & 0xFFFFFFFFull) << 32;
+  if ((mask & ((1ull << pair) - 1ull)) != 0ull || h >= H) return;
+
+  const int kb_n = (I + bk - 1) / bk;
+  const int nb_n = (H + bn - 1) / bn;
+  const std::uint8_t* wr = w2 + (static_cast<std::int64_t>(e) * H + h) * I;
+  const float* sr = s2 + (static_cast<std::int64_t>(e) * nb_n + h / bn) * kb_n;
+  constexpr int kstep = LPR * kKPerLane;
+
+  while (mask) {
+    int occ[kDedupChunk];
+    int chunk = 0;
+    while (mask && chunk < kDedupChunk) {
+      const int p = __ffsll(static_cast<long long>(mask)) - 1;
+      occ[chunk++] = p;
+      mask &= mask - 1ull;
+    }
+    const std::uint16_t* ip[kDedupChunk];
+    for (int c = 0; c < chunk; ++c) ip[c] = inter + static_cast<std::int64_t>(occ[c]) * I;
+    float acc[kDedupChunk] = {0.f};
+    for (int kb = lane * kKPerLane; kb < I; kb += kstep * kInflight) {
+      uint4 wv[kInflight];
+#pragma unroll
+      for (int u = 0; u < kInflight; ++u) {
+        const int k0 = kb + u * kstep;
+        if (k0 < I) wv[u] = load_nt(wr + k0);
+      }
+#pragma unroll
+      for (int u = 0; u < kInflight; ++u) {
+        const int k0 = kb + u * kstep;
+        if (k0 < I) {
+          const float f = sr[k0 / bk] * fold<0, BF>();
+          for (int c = 0; c < chunk; ++c) acc[c] += f * dot16<0, BF>(wv[u], ip[c] + k0);
+        }
+      }
+    }
+    for (int c = 0; c < chunk; ++c) {
+      const float v = lane_sum<LPR>(acc[c]);
+      if (lane == 0) down_part[static_cast<std::int64_t>(occ[c]) * H + h] = topk_w[occ[c]] * v;
+    }
+  }
+}
+
+template <bool BF>
+__global__ __launch_bounds__(kThreads) void moe_fp8_reduce_kernel(
+    const float* __restrict__ down_part, int top_k, std::uint16_t* __restrict__ out, std::int64_t out_stride, int H) {
+  const int t = blockIdx.y;
+  const int h = blockIdx.x * kThreads + threadIdx.x;
+  if (h >= H) return;
+  float total = 0.f;
+  for (int s = 0; s < top_k; ++s) total += down_part[static_cast<std::int64_t>(t * top_k + s) * H + h];
+  out[static_cast<std::int64_t>(t) * out_stride + h] = to16<BF>(total);
+}
+
 void check(const char* what) {
   const hipError_t e = hipGetLastError();
   if (e != hipSuccess) throw std::runtime_error(std::string("strix_kernels: ") + what + ": " + hipGetErrorString(e));
@@ -489,20 +664,37 @@ void moe_fp8(const MoeW8& a, hipStream_t s) {
   if (a.H % kKPerLane != 0 || a.I % kKPerLane != 0 || a.bk % kKPerLane != 0)
     throw std::invalid_argument("strix_kernels: moe_fp8 needs H, I and block k multiples of 16");
   if (a.T <= 0) return;
+  const int pairs = a.T * a.top_k;
+  const bool use_dedup = (a.T >= 2 && a.T <= 8 && pairs <= 64 && a.down_part != nullptr);
   auto gate_up = [&](auto lpr_tag, auto bf_tag) {
     constexpr int L = decltype(lpr_tag)::value;
     constexpr bool B = decltype(bf_tag)::value;
     constexpr int rpb = (kThreads / 32) * (32 / L);
-    hipLaunchKernelGGL((moe_fp8_gate_up_kernel<B, L>), dim3((a.I + rpb - 1) / rpb, a.T * a.top_k), dim3(kThreads), 0, s,
-                       a.x, a.x_stride, a.topk_ids, a.expert_map, a.top_k, a.w13, a.s13, a.bn, a.bk, a.inter, a.I, a.H,
-                       a.swiglu_limit);
+    if (use_dedup) {
+      hipLaunchKernelGGL((moe_fp8_gate_up_dedup_kernel<B, L>), dim3((a.I + rpb - 1) / rpb, pairs), dim3(kThreads), 0, s,
+                         a.x, a.x_stride, a.topk_ids, a.expert_map, pairs, a.top_k, a.w13, a.s13, a.bn, a.bk, a.inter,
+                         a.I, a.H, a.swiglu_limit);
+    } else {
+      hipLaunchKernelGGL((moe_fp8_gate_up_kernel<B, L>), dim3((a.I + rpb - 1) / rpb, pairs), dim3(kThreads), 0, s,
+                         a.x, a.x_stride, a.topk_ids, a.expert_map, a.top_k, a.w13, a.s13, a.bn, a.bk, a.inter, a.I,
+                         a.H, a.swiglu_limit);
+    }
   };
   auto down = [&](auto lpr_tag, auto bf_tag) {
     constexpr int L = decltype(lpr_tag)::value;
     constexpr bool B = decltype(bf_tag)::value;
     constexpr int rpb = (kThreads / 32) * (32 / L);
-    hipLaunchKernelGGL((moe_fp8_down_kernel<B, L>), dim3((a.H + rpb - 1) / rpb, a.T), dim3(kThreads), 0, s, a.inter,
-                       a.topk_ids, a.topk_w, a.expert_map, a.top_k, a.w2, a.s2, a.bn, a.bk, a.out, a.out_stride, a.I, a.H);
+    if (use_dedup) {
+      hipLaunchKernelGGL((moe_fp8_down_dedup_kernel<B, L>), dim3((a.H + rpb - 1) / rpb, pairs), dim3(kThreads), 0, s,
+                         a.inter, a.topk_ids, a.topk_w, a.expert_map, pairs, a.w2, a.s2, a.bn, a.bk, a.down_part, a.I,
+                         a.H);
+      hipLaunchKernelGGL((moe_fp8_reduce_kernel<B>), dim3((a.H + kThreads - 1) / kThreads, a.T), dim3(kThreads), 0, s,
+                         a.down_part, a.top_k, a.out, a.out_stride, a.H);
+    } else {
+      hipLaunchKernelGGL((moe_fp8_down_kernel<B, L>), dim3((a.H + rpb - 1) / rpb, a.T), dim3(kThreads), 0, s, a.inter,
+                         a.topk_ids, a.topk_w, a.expert_map, a.top_k, a.w2, a.s2, a.bn, a.bk, a.out, a.out_stride, a.I,
+                         a.H);
+    }
   };
   using L8 = std::integral_constant<int, 8>;
   using L16 = std::integral_constant<int, 16>;

@@ -319,9 +319,11 @@ def _moe_fp8(
     out = torch.empty((T, H), dtype=x.dtype, device=x.device)
     if T == 0:
         return out
+    pairs = T * top_k
+    down_part = torch.empty((pairs, H), dtype=torch.float32, device=x.device) if (2 <= T <= 8 and pairs <= 64) else None
     _C.moe_fp8(x.data_ptr(), x.stride(0), ids.data_ptr(), tw.data_ptr(), _ptr(emap), T, top_k, w13.data_ptr(),
                s13.data_ptr(), w2.data_ptr(), s2.data_ptr(), bn, bk, inter.data_ptr(), out.data_ptr(), H, I, H,
-               x.dtype == torch.bfloat16, _stream(), float(swiglu_limit))
+               x.dtype == torch.bfloat16, _stream(), float(swiglu_limit), _ptr(down_part))
     return out
 
 
@@ -910,6 +912,61 @@ def _sparse_mla_bf16_fake(q, kv_cache, paged_kv_indices, paged_kv_indptr, scale,
 
 
 direct_register_custom_op("sparse_mla_bf16", _sparse_mla_bf16, fake_impl=_sparse_mla_bf16_fake, target_lib=strix_lib)
+
+
+# ---------------------------------------------------------------------------------------------
+# Paged sparse GQA (HEAD_DIM=256, GROUP_SIZE<=16, BF16) with gfx1151 WMMA (qsa_gqa.hip).
+def _qsa_sparse_gqa_bf16(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    logical_indices: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    out: torch.Tensor,
+    num_splits: int = 0,
+) -> None:
+    T, H, D = q.shape
+    if T == 0:
+        return
+    num_blocks, page_size, num_kv_heads, _ = k_cache.shape
+    group_size = H // num_kv_heads
+    num_reqs, page_table_width = block_table.shape
+    topk = logical_indices.shape[1]
+    if num_splits <= 0:
+        base_progs = T * num_kv_heads
+        num_splits = 1 if base_progs >= 80 else min(16, max(1, 80 // max(1, base_progs)))
+        num_tiles = (topk + 15) // 16
+        if num_tiles < num_splits:
+            num_splits = max(1, num_tiles)
+    if num_splits > 1:
+        part_o = torch.empty((T, num_splits, H, 256), dtype=torch.float32, device=q.device)
+        part_m = torch.empty((T, num_splits, H), dtype=torch.float32, device=q.device)
+        part_l = torch.empty((T, num_splits, H), dtype=torch.float32, device=q.device)
+    else:
+        part_o = part_m = part_l = None
+    _C.qsa_sparse_gqa_bf16(
+        q.data_ptr(), q.stride(0), q.stride(1),
+        k_cache.data_ptr(), k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+        v_cache.data_ptr(), v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
+        logical_indices.data_ptr(), logical_indices.stride(0),
+        block_table.data_ptr(), block_table.stride(0),
+        token_to_req.data_ptr(),
+        T, num_kv_heads, group_size,
+        num_blocks, page_size, page_table_width, num_reqs, topk,
+        num_splits, float(D**-0.5),
+        out.data_ptr(), out.stride(0), out.stride(1),
+        _ptr(part_o), _ptr(part_m), _ptr(part_l),
+        _stream(),
+    )
+
+
+def _qsa_sparse_gqa_bf16_fake(q, k_cache, v_cache, logical_indices, block_table, token_to_req, out, num_splits=0):
+    return None
+
+
+direct_register_custom_op("qsa_sparse_gqa_bf16", _qsa_sparse_gqa_bf16, mutates_args=["out"],
+                          fake_impl=_qsa_sparse_gqa_bf16_fake, target_lib=strix_lib)
 
 
 # ---------------------------------------------------------------------------------------------

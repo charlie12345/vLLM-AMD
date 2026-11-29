@@ -14,7 +14,7 @@
 
 namespace strix_usb4 {
 
-enum DType : int { kBF16 = 0, kF16 = 1, kF32 = 2 };
+enum DType : int { kBF16 = 0, kF16 = 1, kF32 = 2, kI8 = 3 };
 enum OpKind : std::uint32_t { kExchange = 1, kSend = 2, kRecv = 3 };
 
 // Coherent host page shared by the GPU kernels and the progress thread. Each word the two

@@ -14,6 +14,7 @@ DS41=/home/caf/models/DeepSeek-V4.1-Flash-1017-strix
 DS41_DSPARK=/home/caf/models/DeepSeek-V4.1-Flash-1017-dspark
 HY4=/home/caf/models/Hy4-flash-FP8
 GLM53=/home/caf/models/GLM-5.3-Flash-NVFP4
+QWEN38=/home/caf/models/Qwen3.8-Flash-Next-FP8
 NAME=qwen3-235b-a22b-strix
 LOGDIR=/home/caf/vllm-strix/bench/serve
 mkdir -p "$LOGDIR"
@@ -105,6 +106,23 @@ case "${1:-}" in
       [ "$GLM53_SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"mtp\",\"num_speculative_tokens\":$GLM53_SPEC_K}'"
       [ -n "${GLM53_PROF_DIR:-}" ] && ARGS="$ARGS --profiler-config '{\"profiler\":\"torch\",\"torch_profiler_dir\":\"$GLM53_PROF_DIR\",\"torch_profiler_with_stack\":false,\"torch_profiler_activities\":[\"CUDA\"]}'"
       [ -n "${GLM53_EXTRA_ARGS:-}" ] && ARGS="$ARGS $GLM53_EXTRA_ARGS"
+    elif [ "$variant" = qwen38 ]; then
+      mount_ro "$QWEN38" || { log "sshfs mount (qwen38) failed"; exit 1; }
+      NAME=qwen3.8-flash-next-strix
+      export VPY=/home/caf/vllm-main-venv/bin/python
+      export VLLM_STRIX_LMHEAD_W8=${QWEN38_LMHEAD_W8:-1}
+      export PYTORCH_HIP_ALLOC_CONF=${QWEN38_HIP_ALLOC_CONF:-expandable_segments:True}
+      MODEL=$QWEN38
+      ARGS="--served-model-name $NAME --dtype bfloat16 --kv-cache-dtype bfloat16 \
+--max-model-len ${QWEN38_MAXLEN:-131072} --max-num-seqs ${QWEN38_MAXSEQS:-2} --max-num-batched-tokens ${QWEN38_MNBT:-4096} \
+--kv-cache-memory-bytes ${QWEN38_KV_BYTES:-17179869184} \
+--limit-mm-per-prompt '{\"image\":${QWEN38_IMAGES:-4},\"video\":0}' --mm-encoder-tp-mode data --mm-encoder-attn-backend ${QWEN38_MM_ATTN:-TRITON_ATTN} \
+--safetensors-load-strategy ${QWEN38_LOAD_STRAT:-eager} \
+--enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3 --distributed-timeout-seconds 7200"
+      QWEN38_SPEC_K=${QWEN38_SPEC_K:-3}
+      [ "$QWEN38_SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"mtp\",\"num_speculative_tokens\":$QWEN38_SPEC_K}'"
+      [ -n "${QWEN38_PROF_DIR:-}" ] && ARGS="$ARGS --profiler-config '{\"profiler\":\"torch\",\"torch_profiler_dir\":\"$QWEN38_PROF_DIR\",\"torch_profiler_with_stack\":false,\"torch_profiler_activities\":[\"CUDA\"]}'"
+      [ -n "${QWEN38_EXTRA_ARGS:-}" ] && ARGS="$ARGS $QWEN38_EXTRA_ARGS"
     else
       mount_ro "$AWQ" || { log "sshfs mount failed"; exit 1; }
       export VLLM_STRIX_MOE_SPLIT=1

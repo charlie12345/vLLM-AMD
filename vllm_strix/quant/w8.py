@@ -174,12 +174,21 @@ class StrixFp8MoEMethod(Fp8MoEMethod):
     def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
         if not self._fast_ok(layer, x, shared_experts):
             return super().apply(layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input)
-        bn, bk = int(self.weight_block_size[0]), int(self.weight_block_size[1])
+        bs = getattr(self, "moe_block_shape", None) or self.weight_block_size
+        bn, bk = int(bs[0]), int(bs[1])
         limit = float(getattr(self.moe, "swiglu_limit", 0.0) or 0.0)
         s13 = getattr(layer, "strix_s13", None)
         if s13 is None:  # f32 contiguous copies of the block scales, once
             layer.strix_s13 = layer.w13_weight_scale_inv.detach().float().contiguous()
             layer.strix_s2 = layer.w2_weight_scale_inv.detach().float().contiguous()
+            E, I2, H = layer.w13_weight.shape
+            I = I2 // 2
+            exp_s13 = (E, (I2 + bn - 1) // bn, (H + bk - 1) // bk)
+            exp_s2 = (E, (H + bn - 1) // bn, (I + bk - 1) // bk)
+            assert tuple(layer.strix_s13.shape) == exp_s13 and tuple(layer.strix_s2.shape) == exp_s2, (
+                f"strix_fp8 scale shape mismatch: s13={tuple(layer.strix_s13.shape)} vs {exp_s13}, "
+                f"s2={tuple(layer.strix_s2.shape)} vs {exp_s2} (bn={bn}, bk={bk})"
+            )
         if x.shape[0] > vllm_strix.ops.MOE_MAX_T:  # prefill: grouped WMMA GEMM
             if bk % 64 != 0:
                 return super().apply(layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input)

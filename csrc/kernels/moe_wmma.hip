@@ -493,7 +493,7 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
             }
           }
           if constexpr (!kDirectAcc) {
-            if ((ks + 1) % gsteps == 0) {  // close the quantisation group: scale into acc
+            if ((ks + 1) % gsteps == 0 || ks + 1 == nk) {  // close the quantisation group (incl. partial trailing K group)
               const int g = ks / gsteps;
 #pragma unroll
               for (int j = 0; j < FN; ++j) {

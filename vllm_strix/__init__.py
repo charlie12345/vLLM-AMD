@@ -54,6 +54,9 @@ def register_general() -> None:
     from vllm_strix import glm53
 
     glm53.register()
+    from vllm_strix import qwen38
+
+    qwen38.register()
 
 
 def _patch_distributed_timeout() -> None:
@@ -127,4 +130,56 @@ def _patch_weight_clone() -> None:
                          torch.cuda.memory_reserved() / 2**30, name)
 
     dl.safetensors_weights_iterator = safetensors_weights_iterator
+
+    # Filter safetensors shards when loading MTP draft models so rank 0 does not re-read
+    # the entire main checkpoint over sshfs just to pick out MTP / lm_head / embed_tokens.
+    orig_load = dl.DefaultModelLoader.load_weights
+    orig_prep = dl.DefaultModelLoader._prepare_weights
+
+    def _load_weights(self, model, model_config):
+        self._strix_loading_model = model
+        try:
+            return orig_load(self, model, model_config)
+        finally:
+            self._strix_loading_model = None
+
+    def _prepare_weights(self, *args, **kwargs):
+        hf_folder, hf_weights_files, use_safetensors, index_file = orig_prep(self, *args, **kwargs)
+        model = getattr(self, "_strix_loading_model", None)
+        if (
+            model is not None
+            and use_safetensors
+            and len(hf_weights_files) > 1
+            and type(model).__name__.endswith("MTP")
+        ):
+            import json
+            from vllm.logger import init_logger
+
+            idx_path = os.path.join(hf_folder, index_file)
+            if os.path.isfile(idx_path):
+                with open(idx_path) as f:
+                    wm = json.load(f).get("weight_map", {})
+                mtp_start = getattr(getattr(model, "model", None), "mtp_start_layer_idx", None)
+                if mtp_start is None:
+                    mtp_start = getattr(model, "mtp_start_layer_idx", None)
+                need_shards = set()
+                for k, shard in wm.items():
+                    if ("mtp" in k or "embed_tokens" in k or "lm_head" in k or "shared_head" in k):
+                        need_shards.add(shard)
+                    elif mtp_start is not None and ".layers." in k:
+                        part = k.split(".layers.", 1)[1].split(".", 1)[0]
+                        if part.isdigit() and int(part) >= int(mtp_start):
+                            need_shards.add(shard)
+                if need_shards:
+                    filtered = [p for p in hf_weights_files if os.path.basename(p) in need_shards]
+                    if filtered:
+                        init_logger("vllm.strix.load").info(
+                            "strix load: MTP shard filter kept %d/%d shards for %s",
+                            len(filtered), len(hf_weights_files), type(model).__name__,
+                        )
+                        hf_weights_files = filtered
+        return hf_folder, hf_weights_files, use_safetensors, index_file
+
+    dl.DefaultModelLoader.load_weights = _load_weights
+    dl.DefaultModelLoader._prepare_weights = _prepare_weights
     dl._strix_clone = True

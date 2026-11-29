@@ -219,7 +219,7 @@ void bind(py::module_& m) {
       [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t topk_ids, std::uintptr_t topk_w,
          std::uintptr_t expert_map, int T, int top_k, std::uintptr_t w13, std::uintptr_t s13, std::uintptr_t w2,
          std::uintptr_t s2, int bn, int bk, std::uintptr_t inter, std::uintptr_t out, std::int64_t out_stride, int I, int H,
-         bool bf16, std::uintptr_t stream, float swiglu_limit) {
+         bool bf16, std::uintptr_t stream, float swiglu_limit, std::uintptr_t down_part) {
         MoeW8 a;
         a.x = P<const std::uint16_t>(x);
         a.x_stride = x_stride;
@@ -241,6 +241,7 @@ void bind(py::module_& m) {
         a.H = H;
         a.bf16 = bf16;
         a.swiglu_limit = swiglu_limit;
+        a.down_part = P<float>(down_part);
         moe_fp8(a, S(stream));
       },
       pybind11::arg("x"), pybind11::arg("x_stride"), pybind11::arg("topk_ids"), pybind11::arg("topk_w"),
@@ -248,6 +249,7 @@ void bind(py::module_& m) {
       pybind11::arg("s13"), pybind11::arg("w2"), pybind11::arg("s2"), pybind11::arg("bn"), pybind11::arg("bk"),
       pybind11::arg("inter"), pybind11::arg("out"), pybind11::arg("out_stride"), pybind11::arg("I"),
       pybind11::arg("H"), pybind11::arg("bf16"), pybind11::arg("stream"), pybind11::arg("swiglu_limit") = 0.0f,
+      pybind11::arg("down_part") = 0,
       "FP8 block-scaled fused MoE decode.");
   m.def(
       "moe_wmma",
@@ -546,6 +548,53 @@ void bind(py::module_& m) {
      pybind11::arg("num_splits"), pybind11::arg("out"), pybind11::arg("o_tok"), pybind11::arg("o_head"),
      pybind11::arg("lse"), pybind11::arg("lse_tok"), pybind11::arg("part_o"), pybind11::arg("part_m"),
      pybind11::arg("part_l"), pybind11::arg("stream"), pybind11::arg("rope_dim") = 64);
+  m.def("qsa_sparse_gqa_bf16", [](std::uintptr_t q, std::int64_t q_row, std::int64_t q_head,
+                                  std::uintptr_t kc, std::int64_t k_block, std::int64_t k_tok, std::int64_t k_head,
+                                  std::uintptr_t vc, std::int64_t v_block, std::int64_t v_tok, std::int64_t v_head,
+                                  std::uintptr_t indices, std::int64_t idx_row,
+                                  std::uintptr_t block_table, std::int64_t bt_req,
+                                  std::uintptr_t token_to_req,
+                                  int T, int num_kv_heads, int group_size,
+                                  int num_blocks, int page_size, int page_table_width, int num_reqs, int topk,
+                                  int num_splits, float scale,
+                                  std::uintptr_t out, std::int64_t o_row, std::int64_t o_head,
+                                  std::uintptr_t part_o, std::uintptr_t part_m, std::uintptr_t part_l,
+                                  std::uintptr_t stream) {
+    QsaSparseGqa p;
+    p.q = P<const std::uint16_t>(q);
+    p.q_row = q_row;
+    p.q_head = q_head;
+    p.kc = P<const std::uint16_t>(kc);
+    p.k_block = k_block;
+    p.k_tok = k_tok;
+    p.k_head = k_head;
+    p.vc = P<const std::uint16_t>(vc);
+    p.v_block = v_block;
+    p.v_tok = v_tok;
+    p.v_head = v_head;
+    p.indices = P<const std::int32_t>(indices);
+    p.idx_row = idx_row;
+    p.block_table = P<const std::int32_t>(block_table);
+    p.bt_req = bt_req;
+    p.token_to_req = P<const std::int32_t>(token_to_req);
+    p.T = T;
+    p.num_kv_heads = num_kv_heads;
+    p.group_size = group_size;
+    p.num_blocks = num_blocks;
+    p.page_size = page_size;
+    p.page_table_width = page_table_width;
+    p.num_reqs = num_reqs;
+    p.topk = topk;
+    p.num_splits = num_splits;
+    p.scale = scale;
+    p.out = P<std::uint16_t>(out);
+    p.o_row = o_row;
+    p.o_head = o_head;
+    p.part_o = P<float>(part_o);
+    p.part_m = P<float>(part_m);
+    p.part_l = P<float>(part_l);
+    qsa_sparse_gqa_bf16(p, S(stream));
+  });
 }
 
 }  // namespace strix_kernels

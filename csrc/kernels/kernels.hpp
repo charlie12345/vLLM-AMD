@@ -171,6 +171,7 @@ struct MoeW8 {
   int I = 0, H = 0;
   bool bf16 = false;
   float swiglu_limit = 0.f;
+  float* down_part = nullptr;         // optional [T*top_k][H] f32 scratch for dedup (2 <= T <= 8, pairs <= 64)
 };
 
 void moe_fp8(const MoeW8& a, hipStream_t s);
@@ -279,6 +280,31 @@ struct SparseMla {
   float* part_l = nullptr;
 };
 void sparse_mla_bf16(const SparseMla& p, hipStream_t s);
+
+// Paged sparse GQA (HEAD_DIM=256, GROUP_SIZE<=16, BF16 Q/K/V) with gfx1151 WMMA (qsa_gqa.hip).
+struct QsaSparseGqa {
+  const std::uint16_t* q = nullptr;
+  std::int64_t q_row = 0, q_head = 0;
+  const std::uint16_t* kc = nullptr;
+  std::int64_t k_block = 0, k_tok = 0, k_head = 0;
+  const std::uint16_t* vc = nullptr;
+  std::int64_t v_block = 0, v_tok = 0, v_head = 0;
+  const std::int32_t* indices = nullptr;
+  std::int64_t idx_row = 0;
+  const std::int32_t* block_table = nullptr;
+  std::int64_t bt_req = 0;
+  const std::int32_t* token_to_req = nullptr;
+  int T = 0, num_kv_heads = 0, group_size = 0;
+  int num_blocks = 0, page_size = 0, page_table_width = 0, num_reqs = 0, topk = 0;
+  int num_splits = 1;
+  float scale = 0.0625f;
+  std::uint16_t* out = nullptr;
+  std::int64_t o_row = 0, o_head = 0;
+  float* part_o = nullptr;
+  float* part_m = nullptr;
+  float* part_l = nullptr;
+};
+void qsa_sparse_gqa_bf16(const QsaSparseGqa& p, hipStream_t s);
 
 // 3-bit (NK3 layout, see w3.hip) single-token GEMV and MoE decode.
 struct W3Gemv {

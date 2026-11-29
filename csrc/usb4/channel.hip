@@ -139,6 +139,11 @@ struct F32 {
   __device__ static inline float load(bits v) { return v; }
   __device__ static inline bits store(float f) { return f; }
 };
+struct I8 {
+  using bits = std::int8_t;
+  __device__ static inline int load(bits v) { return static_cast<int>(v); }
+  __device__ static inline bits store(int v) { return static_cast<bits>(v); }
+};
 
 // out[i] = a[i] + rx[i], computed in f32 and rounded once. Both ranks compute the same sum
 // (addition is commutative), so the two halves of the pair stay bit-identical.
@@ -549,8 +554,13 @@ void Channel::launch_finish_sum(void* out, const void* a, std::size_t n, int dty
                          reinterpret_cast<const float*>(a), rx_dev_, static_cast<std::uint64_t>(slot_stride_),
                          static_cast<std::uint64_t>(n), seq_lag, ctl_dev_, st_, timeout_ticks());
       break;
+    case kI8:
+      hipLaunchKernelGGL(finish_sum_kernel<I8>, dim3(grid), dim3(256), 0, s, reinterpret_cast<std::int8_t*>(out),
+                         reinterpret_cast<const std::int8_t*>(a), rx_dev_, static_cast<std::uint64_t>(slot_stride_),
+                         static_cast<std::uint64_t>(n), seq_lag, ctl_dev_, st_, timeout_ticks());
+      break;
     default:
-      throw std::invalid_argument("strix_usb4: all_reduce dtype must be bf16, f16 or f32");
+      throw std::invalid_argument("strix_usb4: all_reduce dtype must be bf16, f16, f32 or i8");
   }
   check(hipGetLastError(), "finish_sum_kernel");
 }
@@ -602,11 +612,20 @@ void Channel::all_reduce(void* out, const void* in, std::size_t numel, int dtype
                              static_cast<std::uint64_t>(slot_stride_), static_cast<std::uint64_t>(n), ctl_dev_, st_,
                              timeout_ticks());
           break;
-        default:
+        case kF32:
           hipLaunchKernelGGL(allreduce_small_kernel<F32>, dim3(1), dim3(256), 0, s, reinterpret_cast<float*>(o),
                              reinterpret_cast<const float*>(a), tx_dev_, rx_dev_,
                              static_cast<std::uint64_t>(slot_stride_), static_cast<std::uint64_t>(n), ctl_dev_, st_,
                              timeout_ticks());
+          break;
+        case kI8:
+          hipLaunchKernelGGL(allreduce_small_kernel<I8>, dim3(1), dim3(256), 0, s, reinterpret_cast<std::int8_t*>(o),
+                             reinterpret_cast<const std::int8_t*>(a), tx_dev_, rx_dev_,
+                             static_cast<std::uint64_t>(slot_stride_), static_cast<std::uint64_t>(n), ctl_dev_, st_,
+                             timeout_ticks());
+          break;
+        default:
+          throw std::invalid_argument("strix_usb4: all_reduce dtype must be bf16, f16, f32 or i8");
       }
       check(hipGetLastError(), "allreduce_small_kernel");
       continue;
@@ -625,7 +644,7 @@ bool Channel::allreduce_add_rmsnorm(void* out, void* res_out, const void* in, co
                                     int rows, int H, float eps, int dtype, hipStream_t s) {
   check_healthy();
   const std::size_t esize = dtype_size(dtype);
-  if (dtype == kF32 || rows <= 0 || H <= 0 || H > 256 * kArNormMaxPer ||
+  if (dtype == kF32 || dtype == kI8 || rows <= 0 || H <= 0 || H > 256 * kArNormMaxPer ||
       static_cast<std::size_t>(rows) * H * esize > 16384 || static_cast<std::size_t>(rows) * H * esize > slot_stride_)
     return false;
   // the kernel's vector path assumes 16-byte aligned rows
@@ -725,6 +744,7 @@ std::size_t dtype_size(int dtype) {
     case kBF16:
     case kF16: return 2;
     case kF32: return 4;
+    case kI8: return 1;
     default: throw std::invalid_argument("strix_usb4: unsupported dtype");
   }
 }
