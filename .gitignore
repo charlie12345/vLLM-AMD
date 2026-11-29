@@ -3,3 +3,5 @@ bench/
 __pycache__/
 *.so
 *.egg-info/
+
+gpucore.*
