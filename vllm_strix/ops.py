@@ -631,6 +631,7 @@ def _moe_nvfp4(
     gate_cap: float,
     up_cap: float,
     interleaved_gu: bool,
+    swiglu_limit: float = 0.0,
 ) -> torch.Tensor:
     T, H = x.shape
     top_k = topk_ids.shape[1]
@@ -655,7 +656,7 @@ def _moe_nvfp4(
         _C.moe_nvfp4(x.data_ptr(), x.stride(0), bf, _ptr(xf16), ids.data_ptr(), tw.data_ptr(), _ptr(emap), T, top_k,
                      w13.data_ptr(), s13_u8.data_ptr(), _ptr(gs13_f), w2.data_ptr(), s2_u8.data_ptr(), _ptr(gs2_f),
                      inter.data_ptr(), _ptr(dp), out.data_ptr(), out.stride(0), 1 if bf else 0, I, H, gate_cap, up_cap,
-                     interleaved_gu, bf, _stream())
+                     interleaved_gu, bf, _stream(), float(swiglu_limit))
         return out
     if NVFP4_WMMA and bf:
         from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_block_size
@@ -680,17 +681,25 @@ def _moe_nvfp4(
                     N13, H, True, cg, s, 0, _ptr(gs13_f))
         if not interleaved_gu and gate_cap == 0.0 and up_cap == 0.0:
             inter = torch.empty((nv, I), dtype=x.dtype, device=x.device)
-            torch.ops._C.silu_and_mul(inter, c1)
+            if swiglu_limit > 0.0:
+                _C.swiglu_clamp(c1.data_ptr(), inter.data_ptr(), nv, I, float(swiglu_limit), s)
+            else:
+                torch.ops._C.silu_and_mul(inter, c1)
             tw_w2 = tw.data_ptr()
         else:
             g = (c1[:, 0::2] if interleaved_gu else c1[:, :I]).float()
             u = (c1[:, 1::2] if interleaved_gu else c1[:, I:]).float()
-            sig = torch.sigmoid(g)
-            if gate_cap > 0.0:
-                g = gate_cap * torch.tanh(g / gate_cap)
-            if up_cap > 0.0:
-                u = up_cap * torch.tanh(u / up_cap)
-            inter = (((g * sig) * u) * tw.view(-1, 1)).to(x.dtype).contiguous()
+            if swiglu_limit > 0.0:
+                g = g.clamp(max=swiglu_limit)
+                u = u.clamp(-swiglu_limit, swiglu_limit)
+                inter = ((torch.nn.functional.silu(g) * u) * tw.view(-1, 1)).to(x.dtype).contiguous()
+            else:
+                sig = torch.sigmoid(g)
+                if gate_cap > 0.0:
+                    g = gate_cap * torch.tanh(g / gate_cap)
+                if up_cap > 0.0:
+                    u = up_cap * torch.tanh(u / up_cap)
+                inter = (((g * sig) * u) * tw.view(-1, 1)).to(x.dtype).contiguous()
             tw_w2 = 0
         c3 = torch.empty((nv, H), dtype=x.dtype, device=x.device)
         _C.moe_wmma(inter.data_ptr(), inter.stride(0), sorted_ids.data_ptr(), expert_ids.data_ptr(), ntp.data_ptr(),
@@ -720,18 +729,23 @@ def _moe_nvfp4(
         gu = x[tok] @ _nvfp4_dequant(w13[e], s13_u8[e], g13, 0, bf).t()
         g = (gu[:, 0::2] if interleaved_gu else gu[:, :I]).float()
         u = (gu[:, 1::2] if interleaved_gu else gu[:, I:]).float()
-        sig = torch.sigmoid(g)
-        if gate_cap > 0.0:
-            g = gate_cap * torch.tanh(g / gate_cap)
-        if up_cap > 0.0:
-            u = up_cap * torch.tanh(u / up_cap)
-        a = (((g * sig) * u) * tw.view(-1)[sel].unsqueeze(1)).to(x.dtype)
+        if swiglu_limit > 0.0:
+            g = g.clamp(max=swiglu_limit)
+            u = u.clamp(-swiglu_limit, swiglu_limit)
+            a = ((torch.nn.functional.silu(g) * u) * tw.view(-1)[sel].unsqueeze(1)).to(x.dtype)
+        else:
+            sig = torch.sigmoid(g)
+            if gate_cap > 0.0:
+                g = gate_cap * torch.tanh(g / gate_cap)
+            if up_cap > 0.0:
+                u = up_cap * torch.tanh(u / up_cap)
+            a = (((g * sig) * u) * tw.view(-1)[sel].unsqueeze(1)).to(x.dtype)
         out.index_add_(0, tok, (a @ _nvfp4_dequant(w2[e], s2_u8[e], g2, 0, bf).t()).float())
     return out.to(x.dtype)
 
 
 def _moe_nvfp4_fake(x, topk_weights, topk_ids, w13, s13, gs13, w2, s2, gs2, expert_map, gate_cap, up_cap,
-                    interleaved_gu):
+                    interleaved_gu, swiglu_limit=0.0):
     return torch.empty_like(x)
 
 
@@ -778,7 +792,7 @@ def _f32(t):
 def _mhc_seam(residual: torch.Tensor, sub: torch.Tensor | None, post_prev: torch.Tensor | None,
               comb_prev: torch.Tensor | None, fn: torch.Tensor, pre_mix: torch.Tensor | None, hc_scale: torch.Tensor,
               hc_base: torch.Tensor, norm_w: torch.Tensor | None, rms_eps: float, pre_eps: float, sk_eps: float,
-              post_mult: float, norm_eps: float, sk_iters: int, do_mix: bool
+              post_mult: float, norm_eps: float, sk_iters: int, do_mix: bool, immediate: bool = False
               ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     T, HC, H = residual.shape
     dev = residual.device
@@ -795,12 +809,12 @@ def _mhc_seam(residual: torch.Tensor, sub: torch.Tensor | None, post_prev: torch
         _C.mhc_seam(residual.data_ptr(), _ptr(sub), _ptr(pp), _ptr(cp), _ptr(res_out) if sub is not None else 0,
                     fn.data_ptr(), _ptr(pm), li.data_ptr(), part.data_ptr(), hc_scale.data_ptr(), hc_base.data_ptr(),
                     post.data_ptr(), comb.data_ptr(), pre.data_ptr(), _ptr(norm_w), rms_eps, pre_eps, sk_eps,
-                    post_mult, norm_eps, sk_iters, T, H, _MHC_C, do_mix, _stream())
+                    post_mult, norm_eps, sk_iters, T, H, _MHC_C, do_mix, _stream(), immediate)
     return res_out, post, comb, li, pre
 
 
 def _mhc_seam_fake(residual, sub, post_prev, comb_prev, fn, pre_mix, hc_scale, hc_base, norm_w, rms_eps, pre_eps,
-                   sk_eps, post_mult, norm_eps, sk_iters, do_mix):
+                   sk_eps, post_mult, norm_eps, sk_iters, do_mix, immediate=False):
     T, HC, H = residual.shape
     e = lambda *s, dt=torch.float32: torch.empty(s, dtype=dt, device=residual.device)  # noqa: E731
     return (torch.empty_like(residual) if sub is not None else e(0, dt=residual.dtype), e(T, HC), e(T, HC, HC),
@@ -841,7 +855,7 @@ direct_register_custom_op("indexer_logits", _indexer_logits, fake_impl=_indexer_
 
 
 # ---------------------------------------------------------------------------------------------
-# Ragged sparse MLA (NOPE=512, ROPE=64, BF16, native sinks) with gfx1151 WMMA (sparse_mla.hip).
+# Ragged sparse MLA (NOPE=512, ROPE=0 or 64, BF16, native sinks) with gfx1151 WMMA (sparse_mla.hip).
 def _sparse_mla_bf16(
     q: torch.Tensor,
     kv_cache: torch.Tensor,
@@ -852,7 +866,8 @@ def _sparse_mla_bf16(
     num_splits: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     T, H, D = q.shape
-    assert D == 576 and q.dtype == torch.bfloat16 and kv_cache.dtype == torch.bfloat16
+    assert D in (512, 576) and q.dtype == torch.bfloat16 and kv_cache.dtype == torch.bfloat16
+    rope_dim = D - 512
     kv_flat = kv_cache.reshape(-1, D)
     assert kv_flat.stride(1) == 1
     q = q if q.stride(2) == 1 else q.contiguous()
@@ -883,7 +898,7 @@ def _sparse_mla_bf16(
         out.data_ptr(), out.stride(0), out.stride(1),
         lse.data_ptr(), lse.stride(0),
         _ptr(part_o), _ptr(part_m), _ptr(part_l),
-        _stream(),
+        _stream(), rope_dim,
     )
     return out, lse
 

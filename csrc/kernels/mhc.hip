@@ -37,7 +37,7 @@ __global__ __launch_bounds__(kThreads) void mhc_seam_partial_kernel(
     const std::uint16_t* __restrict__ res, const std::uint16_t* __restrict__ sub, const float* __restrict__ post_prev,
     const float* __restrict__ comb_prev, std::uint16_t* __restrict__ res_out, const float* __restrict__ fn,
     const float* __restrict__ pre_mix, std::uint16_t* __restrict__ li_out, float* __restrict__ part, int T, int H,
-    int chunk, int do_mix) {
+    int chunk, int do_mix, int immediate) {
   const int t = blockIdx.x, c = blockIdx.y;
   const int k0 = c * chunk, k1 = min(H, k0 + chunk);
   const std::int64_t rb = static_cast<std::int64_t>(t) * kHC * H;
@@ -50,7 +50,7 @@ __global__ __launch_bounds__(kThreads) void mhc_seam_partial_kernel(
       for (int i = 0; i < kHC; ++i) cm[i][j] = comb_prev[(t * kHC + i) * kHC + j];
     }
   }
-  if (pre_mix) {
+  if (!immediate && pre_mix) {
 #pragma unroll
     for (int h = 0; h < kHC; ++h) pm[h] = pre_mix[t * kHC + h];
   }
@@ -84,17 +84,19 @@ __global__ __launch_bounds__(kThreads) void mhc_seam_partial_kernel(
 #pragma unroll
         for (int n = 0; n < kMix; ++n) acc[n] += x[j] * fn[static_cast<std::int64_t>(n) * kHC * H + j * H + k];
       }
-      float li;
-      if (pre_mix) {
-        li = 0.f;
+      if (!immediate) {
+        float li;
+        if (pre_mix) {
+          li = 0.f;
 #pragma unroll
-        for (int h = 0; h < kHC; ++h) li += pm[h] * x[h];
-      } else {
-        li = x[0];
+          for (int h = 0; h < kHC; ++h) li += pm[h] * x[h];
+        } else {
+          li = x[0];
+        }
+        const std::uint16_t lb = tobf(li);
+        li_out[static_cast<std::int64_t>(t) * H + k] = lb;
+        ls += bf(lb) * bf(lb);
       }
-      const std::uint16_t lb = tobf(li);
-      li_out[static_cast<std::int64_t>(t) * H + k] = lb;
-      ls += bf(lb) * bf(lb);
     }
   }
   if (!do_mix) return;
@@ -124,7 +126,7 @@ __global__ __launch_bounds__(kThreads) void mhc_seam_partial_mt_kernel(
     const std::uint16_t* __restrict__ res, const std::uint16_t* __restrict__ sub, const float* __restrict__ post_prev,
     const float* __restrict__ comb_prev, std::uint16_t* __restrict__ res_out, const float* __restrict__ fn,
     const float* __restrict__ pre_mix, std::uint16_t* __restrict__ li_out, float* __restrict__ part, int T, int H,
-    int chunk) {
+    int chunk, int immediate) {
   __shared__ float fs[kMix][kHC][kChunkMT];
   const int c = blockIdx.y, k0 = c * chunk;
   const int kc = min(chunk, H - k0);
@@ -162,7 +164,7 @@ __global__ __launch_bounds__(kThreads) void mhc_seam_partial_mt_kernel(
         for (int i = 0; i < kHC; ++i) cm[i][j] = comb_prev[(t * kHC + i) * kHC + j];
       }
     }
-    if (pre_mix) {
+    if (!immediate && pre_mix) {
 #pragma unroll
       for (int h = 0; h < kHC; ++h) pm[h] = pre_mix[t * kHC + h];
     }
@@ -199,17 +201,19 @@ __global__ __launch_bounds__(kThreads) void mhc_seam_partial_mt_kernel(
 #pragma unroll
         for (int n = 0; n < kMix; ++n) acc[n] += x[j] * fs[n][j][kk];
       }
-      float li;
-      if (pre_mix) {
-        li = 0.f;
+      if (!immediate) {
+        float li;
+        if (pre_mix) {
+          li = 0.f;
 #pragma unroll
-        for (int h = 0; h < kHC; ++h) li += pm[h] * x[h];
-      } else {
-        li = x[0];
+          for (int h = 0; h < kHC; ++h) li += pm[h] * x[h];
+        } else {
+          li = x[0];
+        }
+        const std::uint16_t lb = tobf(li);
+        li_out[static_cast<std::int64_t>(t) * H + k] = lb;
+        ls += bf(lb) * bf(lb);
       }
-      const std::uint16_t lb = tobf(li);
-      li_out[static_cast<std::int64_t>(t) * H + k] = lb;
-      ls += bf(lb) * bf(lb);
     }
     float* dst = part + (static_cast<std::int64_t>(c) * T + t) * kPart;
 #pragma unroll
@@ -225,9 +229,11 @@ __global__ __launch_bounds__(kThreads) void mhc_seam_finish_kernel(
     const float* __restrict__ part, int C, int T, int H, const float* __restrict__ hc_scale,
     const float* __restrict__ hc_base, float rms_eps, float pre_eps, float sk_eps, float post_mult, int sk_iters,
     float* __restrict__ post_out, float* __restrict__ comb_out, float* __restrict__ pre_out,
-    std::uint16_t* __restrict__ li, const std::uint16_t* __restrict__ norm_w, float norm_eps) {
+    std::uint16_t* __restrict__ li, const std::uint16_t* __restrict__ norm_w, float norm_eps,
+    const std::uint16_t* __restrict__ res_src, int immediate) {
   const int t = blockIdx.x;
   __shared__ float tot[kPart];
+  __shared__ float s_pre[kHC];
   if (threadIdx.x < kPart) {
     float v = 0.f;
     for (int c = 0; c < C; ++c) v += part[(static_cast<std::int64_t>(c) * T + t) * kPart + threadIdx.x];
@@ -241,7 +247,9 @@ __global__ __launch_bounds__(kThreads) void mhc_seam_finish_kernel(
     for (int n = 0; n < kMix; ++n) m[n] = tot[n] * rs;
 #pragma unroll
     for (int j = 0; j < kHC; ++j) {
-      pre_out[t * kHC + j] = 1.f / (1.f + __expf(-(m[j] * hc_scale[0] + hc_base[j]))) + pre_eps;
+      const float pv = 1.f / (1.f + __expf(-(m[j] * hc_scale[0] + hc_base[j]))) + pre_eps;
+      s_pre[j] = pv;
+      pre_out[t * kHC + j] = pv;
       post_out[t * kHC + j] = 1.f / (1.f + __expf(-(m[kHC + j] * hc_scale[1] + hc_base[kHC + j]))) * post_mult;
     }
     float cb[kHC][kHC];
@@ -288,7 +296,35 @@ __global__ __launch_bounds__(kThreads) void mhc_seam_finish_kernel(
 #pragma unroll
       for (int j = 0; j < kHC; ++j) comb_out[(t * kHC + i) * kHC + j] = cb[i][j];
   }
-  if (norm_w) {
+  if (immediate) {
+    __syncthreads();
+    const float p0 = s_pre[0], p1 = s_pre[1], p2 = s_pre[2], p3 = s_pre[3];
+    const std::uint16_t* rb = res_src + static_cast<std::int64_t>(t) * kHC * H;
+    std::uint16_t* row = li + static_cast<std::int64_t>(t) * H;
+    float ls = 0.f;
+    for (int k = threadIdx.x; k < H; k += kThreads) {
+      const float v = p0 * bf(rb[k]) + p1 * bf(rb[H + k]) + p2 * bf(rb[2 * H + k]) + p3 * bf(rb[3 * H + k]);
+      const std::uint16_t lb = tobf(v);
+      row[k] = lb;
+      if (norm_w) ls += bf(lb) * bf(lb);
+    }
+    if (norm_w) {
+      __shared__ float wred[kThreads / 32];
+      const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+      for (int o = 16; o > 0; o >>= 1) ls += __shfl_xor(ls, o, 32);
+      if (lane == 0) wred[wave] = ls;
+      __syncthreads();
+      if (threadIdx.x == 0) {
+        float s = 0.f;
+#pragma unroll
+        for (int w = 0; w < kThreads / 32; ++w) s += wred[w];
+        wred[0] = rsqrtf(s / static_cast<float>(H) + norm_eps);
+      }
+      __syncthreads();
+      const float r = wred[0];
+      for (int k = threadIdx.x; k < H; k += kThreads) row[k] = tobf(bf(row[k]) * r * bf(norm_w[k]));
+    }
+  } else if (norm_w) {
     const float r = rsqrtf(tot[kMix + 1] / static_cast<float>(H) + norm_eps);
     std::uint16_t* row = li + static_cast<std::int64_t>(t) * H;
     for (int k = threadIdx.x; k < H; k += kThreads) row[k] = tobf(bf(row[k]) * r * bf(norm_w[k]));
@@ -366,16 +402,19 @@ void mhc_seam(const MhcSeam& a, hipStream_t s) {
   }
   if (a.do_mix && a.T > 64 && chunk <= kChunkMT) {
     hipLaunchKernelGGL(mhc_seam_partial_mt_kernel, dim3((a.T + kTPB - 1) / kTPB, C), dim3(kThreads), 0, s, a.res, a.sub,
-                       a.post_prev, a.comb_prev, a.res_out, a.fn, a.pre_mix, a.li_out, a.part, a.T, a.H, chunk);
+                       a.post_prev, a.comb_prev, a.res_out, a.fn, a.pre_mix, a.li_out, a.part, a.T, a.H, chunk,
+                       a.immediate ? 1 : 0);
   } else {
     hipLaunchKernelGGL(mhc_seam_partial_kernel, dim3(a.T, C), dim3(kThreads), 0, s, a.res, a.sub, a.post_prev,
-                       a.comb_prev, a.res_out, a.fn, a.pre_mix, a.li_out, a.part, a.T, a.H, chunk, a.do_mix ? 1 : 0);
+                       a.comb_prev, a.res_out, a.fn, a.pre_mix, a.li_out, a.part, a.T, a.H, chunk, a.do_mix ? 1 : 0,
+                       a.immediate ? 1 : 0);
   }
   check("mhc_seam_partial");
   if (!a.do_mix) return;
+  const std::uint16_t* res_src = a.sub ? a.res_out : a.res;
   hipLaunchKernelGGL(mhc_seam_finish_kernel, dim3(a.T), dim3(kThreads), 0, s, a.part, C, a.T, a.H, a.hc_scale,
                      a.hc_base, a.rms_eps, a.pre_eps, a.sk_eps, a.post_mult, a.sk_iters, a.post_out, a.comb_out,
-                     a.pre_out, a.li_out, a.norm_w, a.norm_eps);
+                     a.pre_out, a.li_out, a.norm_w, a.norm_eps, res_src, a.immediate ? 1 : 0);
   check("mhc_seam_finish");
 }
 

@@ -101,6 +101,7 @@ struct MoeNvfp4 {  // NVFP4 (E2M1 + per-16 FP8-E4M3FN + per-expert f32 global sc
   int out_fmt = 1;
   int I = 0, H = 0;
   float gate_cap = 0.f, up_cap = 0.f;  // Inkling 2 tanh softcap (0 = off)
+  float swiglu_limit = 0.f;            // hard SwiGLU clamp (GLM-5.3-Flash: 10.0; 0 = off)
   bool interleaved_gu = false;         // true = [2i]=gate, [2i+1]=up (Inkling 2); false = [i]=gate, [i+I]=up
   bool model_bf16 = true;
 };
@@ -133,6 +134,7 @@ struct MhcSeam {  // fused DeepSeek-V4.1 mHC seam (hc_mult 4), see mhc.hip
   float rms_eps = 0.f, pre_eps = 0.f, sk_eps = 0.f, post_mult = 2.f, norm_eps = 1e-6f;
   int sk_iters = 20, T = 0, H = 0, C = 40;
   bool do_mix = true;                      // false: post step only (standalone mhc_post)
+  bool immediate = false;                  // true: collapse layer_input with new pre_out (GLM-5.3-Flash)
 };
 
 struct W8Gemv {
@@ -267,7 +269,7 @@ struct SparseMla {
   const std::int32_t* indptr = nullptr;
   const float* sinks = nullptr;
   float scale = 1.f;
-  int T = 0, H = 0, num_splits = 1;
+  int T = 0, H = 0, num_splits = 1, rope_dim = 64;
   std::uint16_t* out = nullptr;
   std::int64_t o_tok = 0, o_head = 0;
   float* lse = nullptr;

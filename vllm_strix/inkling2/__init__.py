@@ -51,7 +51,8 @@ def _patch_triton_rocm() -> None:
             orig_run = JITFunction.run
 
             def _run_strip_pdl(self, *args, **kwargs):
-                kwargs.pop("launch_pdl", None)
+                if "launch_pdl" in kwargs and "launch_pdl" not in getattr(self, "arg_names", ()):
+                    kwargs.pop("launch_pdl", None)
                 if getattr(self, "__name__", "") == "_rel_attention_kernel" and kwargs.get("BLOCK_N", 0) > 64:
                     kwargs["BLOCK_N"] = 64
                 return orig_run(self, *args, **kwargs)

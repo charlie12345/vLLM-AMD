@@ -136,7 +136,8 @@ void bind(py::module_& m) {
          std::uintptr_t topk_w, std::uintptr_t expert_map, int T, int top_k, std::uintptr_t w13, std::uintptr_t s13,
          std::uintptr_t gs13, std::uintptr_t w2, std::uintptr_t s2, std::uintptr_t gs2, std::uintptr_t inter,
          std::uintptr_t down_part, std::uintptr_t out, std::int64_t out_stride, int out_fmt, int I, int H,
-         float gate_cap, float up_cap, bool interleaved_gu, bool model_bf16, std::uintptr_t stream) {
+         float gate_cap, float up_cap, bool interleaved_gu, bool model_bf16, std::uintptr_t stream,
+         float swiglu_limit) {
         MoeNvfp4 a;
         a.x = P<const std::uint16_t>(x);
         a.x_stride = x_stride;
@@ -162,11 +163,19 @@ void bind(py::module_& m) {
         a.H = H;
         a.gate_cap = gate_cap;
         a.up_cap = up_cap;
+        a.swiglu_limit = swiglu_limit;
         a.interleaved_gu = interleaved_gu;
         a.model_bf16 = model_bf16;
         moe_nvfp4(a, S(stream));
       },
-      "NVFP4 (E2M1 + per-16 FP8-E4M3 + per-expert f32 scale) MoE decode for gfx1151.");
+      "NVFP4 (E2M1 + per-16 FP8-E4M3 + per-expert f32 scale) MoE decode for gfx1151.",
+      pybind11::arg("x"), pybind11::arg("x_stride"), pybind11::arg("x_bf16"), pybind11::arg("xf16_buf"),
+      pybind11::arg("topk_ids"), pybind11::arg("topk_w"), pybind11::arg("expert_map"), pybind11::arg("T"),
+      pybind11::arg("top_k"), pybind11::arg("w13"), pybind11::arg("s13"), pybind11::arg("gs13"), pybind11::arg("w2"),
+      pybind11::arg("s2"), pybind11::arg("gs2"), pybind11::arg("inter"), pybind11::arg("down_part"),
+      pybind11::arg("out"), pybind11::arg("out_stride"), pybind11::arg("out_fmt"), pybind11::arg("I"),
+      pybind11::arg("H"), pybind11::arg("gate_cap"), pybind11::arg("up_cap"), pybind11::arg("interleaved_gu"),
+      pybind11::arg("model_bf16"), pybind11::arg("stream"), pybind11::arg("swiglu_limit") = 0.f);
   m.def(
       "nvfp4_dequant",
       [](std::uintptr_t w, std::uintptr_t s, std::uintptr_t gs, int rows_per_expert, int N, int K,
@@ -435,7 +444,7 @@ void bind(py::module_& m) {
                        std::uintptr_t part, std::uintptr_t hc_scale, std::uintptr_t hc_base, std::uintptr_t post_out,
                        std::uintptr_t comb_out, std::uintptr_t pre_out, std::uintptr_t norm_w, float rms_eps,
                        float pre_eps, float sk_eps, float post_mult, float norm_eps, int sk_iters, int T, int H, int C,
-                       bool do_mix, std::uintptr_t stream) {
+                       bool do_mix, std::uintptr_t stream, bool immediate) {
     MhcSeam a;
     a.res = P<const std::uint16_t>(res);
     a.sub = P<const std::uint16_t>(sub);
@@ -462,8 +471,15 @@ void bind(py::module_& m) {
     a.H = H;
     a.C = C;
     a.do_mix = do_mix;
+    a.immediate = immediate;
     mhc_seam(a, S(stream));
-  });
+  }, pybind11::arg("res"), pybind11::arg("sub"), pybind11::arg("post_prev"), pybind11::arg("comb_prev"),
+     pybind11::arg("res_out"), pybind11::arg("fn"), pybind11::arg("pre_mix"), pybind11::arg("li_out"),
+     pybind11::arg("part"), pybind11::arg("hc_scale"), pybind11::arg("hc_base"), pybind11::arg("post_out"),
+     pybind11::arg("comb_out"), pybind11::arg("pre_out"), pybind11::arg("norm_w"), pybind11::arg("rms_eps"),
+     pybind11::arg("pre_eps"), pybind11::arg("sk_eps"), pybind11::arg("post_mult"), pybind11::arg("norm_eps"),
+     pybind11::arg("sk_iters"), pybind11::arg("T"), pybind11::arg("H"), pybind11::arg("C"),
+     pybind11::arg("do_mix"), pybind11::arg("stream"), pybind11::arg("immediate") = false);
   m.def("indexer_logits", [](std::uintptr_t q, std::uintptr_t cache, std::uintptr_t w, std::uintptr_t ctx,
                              bool ctx_per_row, std::uintptr_t bt, int bt_stride, int B, int next_n, int H, int D,
                              int block_size, std::int64_t block_bytes, int max_len, bool shuffled,
@@ -499,7 +515,7 @@ void bind(py::module_& m) {
                               std::uintptr_t sinks, float scale, int T, int H, int num_splits, std::uintptr_t out,
                               std::int64_t o_tok, std::int64_t o_head, std::uintptr_t lse, std::int64_t lse_tok,
                               std::uintptr_t part_o, std::uintptr_t part_m, std::uintptr_t part_l,
-                              std::uintptr_t stream) {
+                              std::uintptr_t stream, int rope_dim) {
     SparseMla p;
     p.q = P<const std::uint16_t>(q);
     p.q_tok = q_tok;
@@ -514,6 +530,7 @@ void bind(py::module_& m) {
     p.T = T;
     p.H = H;
     p.num_splits = num_splits;
+    p.rope_dim = rope_dim;
     p.out = P<std::uint16_t>(out);
     p.o_tok = o_tok;
     p.o_head = o_head;
@@ -523,7 +540,12 @@ void bind(py::module_& m) {
     p.part_m = P<float>(part_m);
     p.part_l = P<float>(part_l);
     sparse_mla_bf16(p, S(stream));
-  });
+  }, pybind11::arg("q"), pybind11::arg("q_tok"), pybind11::arg("q_head"), pybind11::arg("kv"),
+     pybind11::arg("kv_stride"), pybind11::arg("num_kv"), pybind11::arg("indices"), pybind11::arg("indptr"),
+     pybind11::arg("sinks"), pybind11::arg("scale"), pybind11::arg("T"), pybind11::arg("H"),
+     pybind11::arg("num_splits"), pybind11::arg("out"), pybind11::arg("o_tok"), pybind11::arg("o_head"),
+     pybind11::arg("lse"), pybind11::arg("lse_tok"), pybind11::arg("part_o"), pybind11::arg("part_m"),
+     pybind11::arg("part_l"), pybind11::arg("stream"), pybind11::arg("rope_dim") = 64);
 }
 
 }  // namespace strix_kernels

@@ -51,6 +51,9 @@ def register_general() -> None:
     from vllm_strix import hy4flash
 
     hy4flash.register()
+    from vllm_strix import glm53
+
+    glm53.register()
 
 
 def _patch_distributed_timeout() -> None:

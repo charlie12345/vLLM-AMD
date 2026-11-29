@@ -13,6 +13,7 @@ EAGLE=/home/caf/models/Qwen3-235B-A22B-Instruct-2507-eagle3
 DS41=/home/caf/models/DeepSeek-V4.1-Flash-1017-strix
 DS41_DSPARK=/home/caf/models/DeepSeek-V4.1-Flash-1017-dspark
 HY4=/home/caf/models/Hy4-flash-FP8
+GLM53=/home/caf/models/GLM-5.3-Flash-NVFP4
 NAME=qwen3-235b-a22b-strix
 LOGDIR=/home/caf/vllm-strix/bench/serve
 mkdir -p "$LOGDIR"
@@ -84,6 +85,26 @@ case "${1:-}" in
       HY4_SPEC_K=${HY4_SPEC_K:-5}
       [ "$HY4_SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"dfly\",\"num_speculative_tokens\":$HY4_SPEC_K}'"
       [ -n "${HY4_EXTRA_ARGS:-}" ] && ARGS="$ARGS $HY4_EXTRA_ARGS"
+    elif [ "$variant" = glm53 ]; then
+      mount_ro "$GLM53" || { log "sshfs mount (glm53) failed"; exit 1; }
+      NAME=glm-5.3-flash-strix
+      export VPY=/home/caf/vllm-main-venv/bin/python
+      export VLLM_STRIX_GLM53=1
+      export VLLM_STRIX_HY4FLASH=1
+      export VLLM_STRIX_LMHEAD_W8=${GLM53_LMHEAD_W8:-0}
+      export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=${GLM53_INDEXER_LOGITS_MB:-256}
+      export PYTORCH_HIP_ALLOC_CONF=${GLM53_HIP_ALLOC_CONF:-expandable_segments:True}
+      MODEL=$GLM53
+      ARGS="--served-model-name $NAME --dtype bfloat16 --kv-cache-dtype bfloat16 \
+--max-model-len ${GLM53_MAXLEN:-131072} --max-num-seqs ${GLM53_MAXSEQS:-2} --max-num-batched-tokens ${GLM53_MNBT:-2048} \
+--kv-cache-memory-bytes ${GLM53_KV_BYTES:-17179869184} \
+--limit-mm-per-prompt '{\"image\":${GLM53_IMAGES:-0},\"video\":0}' --mm-encoder-attn-backend ${GLM53_MM_ATTN:-TRITON_ATTN} \
+--attention-backend ROCM_AITER_MLA_SPARSE --safetensors-load-strategy ${GLM53_LOAD_STRAT:-eager} \
+--enable-auto-tool-choice --tool-call-parser glm47 --reasoning-parser glm47 --distributed-timeout-seconds 7200"
+      GLM53_SPEC_K=${GLM53_SPEC_K:-5}
+      [ "$GLM53_SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"mtp\",\"num_speculative_tokens\":$GLM53_SPEC_K}'"
+      [ -n "${GLM53_PROF_DIR:-}" ] && ARGS="$ARGS --profiler-config '{\"profiler\":\"torch\",\"torch_profiler_dir\":\"$GLM53_PROF_DIR\",\"torch_profiler_with_stack\":false,\"torch_profiler_activities\":[\"CUDA\"]}'"
+      [ -n "${GLM53_EXTRA_ARGS:-}" ] && ARGS="$ARGS $GLM53_EXTRA_ARGS"
     else
       mount_ro "$AWQ" || { log "sshfs mount failed"; exit 1; }
       export VLLM_STRIX_MOE_SPLIT=1

@@ -61,20 +61,21 @@ def _make_triton_sparse_mla():
         k_end = tl.load(INDPTR + tok + 1)
 
         offs_nope = tl.arange(0, NOPE_DIM)
-        offs_rope = tl.arange(0, ROPE_DIM)
 
-        # Load Q_nope [BLOCK_H, NOPE_DIM] and Q_rope [BLOCK_H, ROPE_DIM] in bf16.
+        # Load Q_nope [BLOCK_H, NOPE_DIM] and optional Q_rope [BLOCK_H, ROPE_DIM] in bf16.
         q_base = Q + tok.to(tl.int64) * stride_qt
         q_nope = tl.load(
             q_base + offs_h[:, None] * stride_qh + offs_nope[None, :],
             mask=h_mask[:, None],
             other=0.0,
         )
-        q_rope = tl.load(
-            q_base + offs_h[:, None] * stride_qh + (NOPE_DIM + offs_rope)[None, :],
-            mask=h_mask[:, None],
-            other=0.0,
-        )
+        if ROPE_DIM > 0:
+            offs_rope = tl.arange(0, ROPE_DIM)
+            q_rope = tl.load(
+                q_base + offs_h[:, None] * stride_qh + (NOPE_DIM + offs_rope)[None, :],
+                mask=h_mask[:, None],
+                other=0.0,
+            )
 
         # Online softmax state in fp32 (natural-log space for direct sink compatibility).
         if HAS_SINKS:
@@ -93,21 +94,21 @@ def _make_triton_sparse_mla():
             valid = k_mask & (slots >= 0)
             safe_slots = tl.where(valid, slots, 0)
 
-            # KV_nope [BLOCK_K, NOPE_DIM], KV_rope [BLOCK_K, ROPE_DIM]
+            # KV_nope [BLOCK_K, NOPE_DIM], optional KV_rope [BLOCK_K, ROPE_DIM]
             kv_nope = tl.load(
                 KV + safe_slots[:, None] * stride_kv + offs_nope[None, :],
                 mask=valid[:, None],
                 other=0.0,
             )
-            kv_rope = tl.load(
-                KV + safe_slots[:, None] * stride_kv + (NOPE_DIM + offs_rope)[None, :],
-                mask=valid[:, None],
-                other=0.0,
-            )
-
-            # Scores = (Q_nope @ K_nope^T + Q_rope @ K_rope^T) * scale
+            # Scores = (Q_nope @ K_nope^T [+ Q_rope @ K_rope^T]) * scale
             qk = tl.dot(q_nope, tl.trans(kv_nope), out_dtype=tl.float32)
-            qk = tl.dot(q_rope, tl.trans(kv_rope), acc=qk, out_dtype=tl.float32)
+            if ROPE_DIM > 0:
+                kv_rope = tl.load(
+                    KV + safe_slots[:, None] * stride_kv + (NOPE_DIM + offs_rope)[None, :],
+                    mask=valid[:, None],
+                    other=0.0,
+                )
+                qk = tl.dot(q_rope, tl.trans(kv_rope), acc=qk, out_dtype=tl.float32)
             qk = qk * scale
             qk = tl.where(valid[None, :], qk, float("-inf"))
 
@@ -248,6 +249,20 @@ def _patch_sparse_mla_backend() -> None:
         _builder_init_gfx1151._strix_hy4 = True
         ROCMAiterMLASparseMetadataBuilder.__init__ = _builder_init_gfx1151
 
+    if not getattr(ROCMAiterMLASparseImpl.__init__, "_strix_hy4", False):
+        orig_impl_init = ROCMAiterMLASparseImpl.__init__
+
+        @wraps(orig_impl_init)
+        def _impl_init_gfx1151(self, *args, **kwargs):
+            orig_impl_init(self, *args, **kwargs)
+            if not rocm_aiter_ops.is_enabled():
+                # gfx1151 has no CDNA flash_attn_gpu.varlen_fwd binary; route short prefills through
+                # our native WMMA strix::sparse_mla_bf16 top-k MQA path too.
+                self.supports_dense_mha_prefill = False
+
+        _impl_init_gfx1151._strix_hy4 = True
+        ROCMAiterMLASparseImpl.__init__ = _impl_init_gfx1151
+
     if getattr(ROCMAiterMLASparseImpl._forward_mla, "_strix_hy4", False):
         return
     orig_forward_mla = ROCMAiterMLASparseImpl._forward_mla
@@ -261,7 +276,7 @@ def _patch_sparse_mla_backend() -> None:
         use_hip = (
             os.environ.get("VLLM_STRIX_SPARSE_MLA_HIP", "1") != "0"
             and self.kv_lora_rank == 512
-            and self.qk_rope_head_dim == 64
+            and self.qk_rope_head_dim in (0, 64)
             and q_active.dtype == torch.bfloat16
             and kv_c_and_k_pe_cache.dtype == torch.bfloat16
             and (attn_metadata.attn_out_dtype in (None, torch.bfloat16))

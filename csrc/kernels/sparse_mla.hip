@@ -26,11 +26,9 @@ namespace {
 
 constexpr int kNope = 512;
 constexpr int kRope = 64;
-constexpr int kDim = kNope + kRope;  // 576
-constexpr int kKB = 16;              // keys per tile
+constexpr int kKB = 16;                // keys per tile
 constexpr int kWaves = 8;
 constexpr int kThreads = kWaves * 32;  // 256
-constexpr int kKS = kDim + 8;          // 584 bf16 = 1168 B (16 B aligned)
 constexpr float kLog2E = 1.4426950408889634f;
 constexpr float kLn2 = 0.6931471805599453f;
 
@@ -39,7 +37,7 @@ __device__ __forceinline__ v16bf zero_bf16_frag() {
   return halo::mk<v16bf>(z);
 }
 
-template <bool SPLIT>
+template <bool SPLIT, bool HAS_ROPE>
 __global__ __launch_bounds__(kThreads) void sparse_mla_bf16_kernel(
     const std::uint16_t* __restrict__ q, std::int64_t q_tok, std::int64_t q_head,
     const std::uint16_t* __restrict__ kv, std::int64_t kv_stride, int num_kv,
@@ -48,6 +46,8 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_bf16_kernel(
     std::uint16_t* __restrict__ out, std::int64_t o_tok, std::int64_t o_head,
     float* __restrict__ lse, std::int64_t lse_tok,
     float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l) {
+  constexpr int kDim = HAS_ROPE ? (kNope + kRope) : kNope;  // 576 or 512
+  constexpr int kKS = kDim + 8;                             // 584 or 520 bf16 (16 B aligned)
   __shared__ alignas(16) std::uint16_t sKV[kKB * kKS];
   __shared__ alignas(16) float sST[kWaves][256];
   __shared__ std::int32_t sValid[kKB];
@@ -89,7 +89,7 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_bf16_kernel(
     }
   }
 
-  // Load wave's Q slice: 4 NoPE chunks (64 dims) + 1 RoPE chunk for waves 0..3.
+  // Load wave's Q slice: 4 NoPE chunks (64 dims) + optional 1 RoPE chunk for waves 0..3.
   v16bf q_nope[4];
   v16bf q_rope = zero_bf16_frag();
   if (head_ok) {
@@ -98,8 +98,10 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_bf16_kernel(
     for (int c = 0; c < 4; ++c) {
       q_nope[c] = halo::mk_ldg<v16bf>(qp + wave * 64 + c * 16);
     }
-    if (wave < 4) {
-      q_rope = halo::mk_ldg<v16bf>(qp + kNope + wave * 16);
+    if constexpr (HAS_ROPE) {
+      if (wave < 4) {
+        q_rope = halo::mk_ldg<v16bf>(qp + kNope + wave * 16);
+      }
     }
   } else {
 #pragma unroll
@@ -147,9 +149,11 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_bf16_kernel(
       const v16bf kf = halo::mk_ldg<v16bf>(krow + wave * 64 + c * 16);
       st = halo::mma(kf, q_nope[c], st);
     }
-    if (wave < 4) {
-      const v16bf kf = halo::mk_ldg<v16bf>(krow + kNope + wave * 16);
-      st = halo::mma(kf, q_rope, st);
+    if constexpr (HAS_ROPE) {
+      if (wave < 4) {
+        const v16bf kf = halo::mk_ldg<v16bf>(krow + kNope + wave * 16);
+        st = halo::mma(kf, q_rope, st);
+      }
     }
 
     // Reduce S^T across the 8 waves in LDS (bank-conflict-free).
@@ -319,19 +323,37 @@ void check_err(const char* what) {
 
 void sparse_mla_bf16(const SparseMla& p, hipStream_t s) {
   if (p.T <= 0 || p.H <= 0) return;
+  if (p.rope_dim != 0 && p.rope_dim != kRope) {
+    throw std::invalid_argument("strix_kernels: sparse_mla_bf16 only supports rope_dim 0 or 64");
+  }
   const int hblocks = (p.H + 15) / 16;
   const float scale_log2e = p.scale * kLog2E;
+  const bool has_rope = (p.rope_dim == kRope);
   if (p.num_splits <= 1) {
-    hipLaunchKernelGGL((sparse_mla_bf16_kernel<false>), dim3(p.T, hblocks), dim3(kThreads), 0, s,
-                       p.q, p.q_tok, p.q_head, p.kv, p.kv_stride, p.num_kv, p.indices, p.indptr, p.sinks,
-                       scale_log2e, p.H, 1, p.out, p.o_tok, p.o_head, p.lse, p.lse_tok,
-                       nullptr, nullptr, nullptr);
+    if (has_rope) {
+      hipLaunchKernelGGL((sparse_mla_bf16_kernel<false, true>), dim3(p.T, hblocks), dim3(kThreads), 0, s,
+                         p.q, p.q_tok, p.q_head, p.kv, p.kv_stride, p.num_kv, p.indices, p.indptr, p.sinks,
+                         scale_log2e, p.H, 1, p.out, p.o_tok, p.o_head, p.lse, p.lse_tok,
+                         nullptr, nullptr, nullptr);
+    } else {
+      hipLaunchKernelGGL((sparse_mla_bf16_kernel<false, false>), dim3(p.T, hblocks), dim3(kThreads), 0, s,
+                         p.q, p.q_tok, p.q_head, p.kv, p.kv_stride, p.num_kv, p.indices, p.indptr, p.sinks,
+                         scale_log2e, p.H, 1, p.out, p.o_tok, p.o_head, p.lse, p.lse_tok,
+                         nullptr, nullptr, nullptr);
+    }
     check_err("sparse_mla_bf16");
   } else {
-    hipLaunchKernelGGL((sparse_mla_bf16_kernel<true>), dim3(p.T, p.num_splits, hblocks), dim3(kThreads), 0, s,
-                       p.q, p.q_tok, p.q_head, p.kv, p.kv_stride, p.num_kv, p.indices, p.indptr, p.sinks,
-                       scale_log2e, p.H, p.num_splits, p.out, p.o_tok, p.o_head, p.lse, p.lse_tok,
-                       p.part_o, p.part_m, p.part_l);
+    if (has_rope) {
+      hipLaunchKernelGGL((sparse_mla_bf16_kernel<true, true>), dim3(p.T, p.num_splits, hblocks), dim3(kThreads), 0, s,
+                         p.q, p.q_tok, p.q_head, p.kv, p.kv_stride, p.num_kv, p.indices, p.indptr, p.sinks,
+                         scale_log2e, p.H, p.num_splits, p.out, p.o_tok, p.o_head, p.lse, p.lse_tok,
+                         p.part_o, p.part_m, p.part_l);
+    } else {
+      hipLaunchKernelGGL((sparse_mla_bf16_kernel<true, false>), dim3(p.T, p.num_splits, hblocks), dim3(kThreads), 0, s,
+                         p.q, p.q_tok, p.q_head, p.kv, p.kv_stride, p.num_kv, p.indices, p.indptr, p.sinks,
+                         scale_log2e, p.H, p.num_splits, p.out, p.o_tok, p.o_head, p.lse, p.lse_tok,
+                         p.part_o, p.part_m, p.part_l);
+    }
     check_err("sparse_mla_bf16_split");
     hipLaunchKernelGGL(sparse_mla_reduce_kernel, dim3(p.T, p.H), dim3(256), 0, s,
                        p.part_o, p.part_m, p.part_l, p.sinks, p.H, p.num_splits,

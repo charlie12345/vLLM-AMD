@@ -91,7 +91,13 @@ __device__ __forceinline__ float round_model(float v, bool bf) {
   return bf ? bf16_to_f(f_to_bf16(v)) : static_cast<float>(static_cast<_Float16>(v));
 }
 
-__device__ __forceinline__ float activate_situ(float g, float u, float gate_cap, float up_cap, float gamma) {
+__device__ __forceinline__ float activate_situ(float g, float u, float gate_cap, float up_cap, float swiglu_limit,
+                                               float gamma) {
+  if (swiglu_limit > 0.f) {
+    g = fminf(g, swiglu_limit);
+    u = fminf(fmaxf(u, -swiglu_limit), swiglu_limit);
+    return ((g / (1.f + __expf(-g))) * u) * gamma;
+  }
   const float sig = 1.f / (1.f + __expf(-g));
   if (gate_cap > 0.f) g = gate_cap * tanhf(g / gate_cap);
   if (up_cap > 0.f) u = up_cap * tanhf(u / up_cap);
@@ -112,7 +118,7 @@ __global__ __launch_bounds__(kThreads) void moe_nvfp4_gate_up_kernel(
     const _Float16* __restrict__ xf16, const std::int32_t* __restrict__ topk_ids, const float* __restrict__ topk_w,
     const std::int32_t* __restrict__ expert_map, int top_k, const std::uint8_t* __restrict__ w13,
     const std::uint8_t* __restrict__ s13, const float* __restrict__ gs13, _Float16* __restrict__ inter,
-    int I, int H, float gate_cap, float up_cap, int interleaved_gu, int model_bf16) {
+    int I, int H, float gate_cap, float up_cap, float swiglu_limit, int interleaved_gu, int model_bf16) {
   constexpr int rows_per_block = (kThreads / 32) * (32 / LPR);
   const int pair = blockIdx.y;
   int e = topk_ids[pair];
@@ -170,7 +176,7 @@ __global__ __launch_bounds__(kThreads) void moe_nvfp4_gate_up_kernel(
     const float gs = (gs13 ? gs13[e] : 1.f) * 4194304.f;
     const float g = round_model(g0 * gs, model_bf16 != 0);
     const float u = round_model(u0 * gs, model_bf16 != 0);
-    const float a = activate_situ(g, u, gate_cap, up_cap, topk_w ? topk_w[pair] : 1.f);
+    const float a = activate_situ(g, u, gate_cap, up_cap, swiglu_limit, topk_w ? topk_w[pair] : 1.f);
     inter[static_cast<std::int64_t>(pair) * I + i] = static_cast<_Float16>(round_model(a, model_bf16 != 0));
   }
 }
@@ -181,7 +187,7 @@ __global__ __launch_bounds__(kThreads) void moe_nvfp4_gate_up_dedup_kernel(
     const _Float16* __restrict__ xf16, const std::int32_t* __restrict__ topk_ids, const float* __restrict__ topk_w,
     const std::int32_t* __restrict__ expert_map, int pairs, int top_k, const std::uint8_t* __restrict__ w13,
     const std::uint8_t* __restrict__ s13, const float* __restrict__ gs13, _Float16* __restrict__ inter,
-    int I, int H, float gate_cap, float up_cap, int interleaved_gu, int model_bf16) {
+    int I, int H, float gate_cap, float up_cap, float swiglu_limit, int interleaved_gu, int model_bf16) {
   const int pair = blockIdx.y;
   const int lane32 = threadIdx.x & 31;
   int e0 = -2, e1 = -2;
@@ -265,7 +271,7 @@ __global__ __launch_bounds__(kThreads) void moe_nvfp4_gate_up_dedup_kernel(
         const int p = occ[c];
         const float g = round_model(g0 * gs, model_bf16 != 0);
         const float u = round_model(u0 * gs, model_bf16 != 0);
-        const float a = activate_situ(g, u, gate_cap, up_cap, topk_w ? topk_w[p] : 1.f);
+        const float a = activate_situ(g, u, gate_cap, up_cap, swiglu_limit, topk_w ? topk_w[p] : 1.f);
         inter[static_cast<std::int64_t>(p) * I + i] = static_cast<_Float16>(round_model(a, model_bf16 != 0));
       }
     }
@@ -479,7 +485,7 @@ void moe_nvfp4(const MoeNvfp4& a, hipStream_t s) {
   if (dedup) {
     hipLaunchKernelGGL((moe_nvfp4_gate_up_dedup_kernel<LPR, INF>), dim3((a.I + rpb - 1) / rpb, pairs),
                        dim3(kThreads), 0, s, xf16, a.topk_ids, a.topk_w, a.expert_map, pairs, a.top_k, a.w13, a.s13,
-                       a.gs13, reinterpret_cast<_Float16*>(a.inter), a.I, a.H, a.gate_cap, a.up_cap,
+                       a.gs13, reinterpret_cast<_Float16*>(a.inter), a.I, a.H, a.gate_cap, a.up_cap, a.swiglu_limit,
                        a.interleaved_gu ? 1 : 0, a.model_bf16 ? 1 : 0);
     check("moe_nvfp4_gate_up_dedup");
     hipLaunchKernelGGL((moe_nvfp4_down_dedup_kernel<LPR, INF>), dim3((a.H + rpb - 1) / rpb, pairs),
@@ -492,7 +498,7 @@ void moe_nvfp4(const MoeNvfp4& a, hipStream_t s) {
   } else {
     hipLaunchKernelGGL((moe_nvfp4_gate_up_kernel<LPR, INF>), dim3((a.I + rpb - 1) / rpb, pairs), dim3(kThreads), 0, s,
                        xf16, a.topk_ids, a.topk_w, a.expert_map, a.top_k, a.w13, a.s13, a.gs13,
-                       reinterpret_cast<_Float16*>(a.inter), a.I, a.H, a.gate_cap, a.up_cap,
+                       reinterpret_cast<_Float16*>(a.inter), a.I, a.H, a.gate_cap, a.up_cap, a.swiglu_limit,
                        a.interleaved_gu ? 1 : 0, a.model_bf16 ? 1 : 0);
     check("moe_nvfp4_gate_up");
     hipLaunchKernelGGL((moe_nvfp4_down_kernel<LPR, INF>), dim3((a.H + rpb - 1) / rpb, a.T), dim3(kThreads), 0, s,
