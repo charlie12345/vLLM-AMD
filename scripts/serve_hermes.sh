@@ -119,7 +119,7 @@ case "${1:-}" in
 --limit-mm-per-prompt '{\"image\":${QWEN38_IMAGES:-4},\"video\":0}' --mm-encoder-tp-mode data --mm-encoder-attn-backend ${QWEN38_MM_ATTN:-TRITON_ATTN} \
 --safetensors-load-strategy ${QWEN38_LOAD_STRAT:-eager} \
 --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3 --distributed-timeout-seconds 7200"
-      QWEN38_SPEC_K=${QWEN38_SPEC_K:-3}
+      QWEN38_SPEC_K=${QWEN38_SPEC_K:-5}
       [ "$QWEN38_SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"mtp\",\"num_speculative_tokens\":$QWEN38_SPEC_K}'"
       [ -n "${QWEN38_PROF_DIR:-}" ] && ARGS="$ARGS --profiler-config '{\"profiler\":\"torch\",\"torch_profiler_dir\":\"$QWEN38_PROF_DIR\",\"torch_profiler_with_stack\":false,\"torch_profiler_activities\":[\"CUDA\"]}'"
       [ -n "${QWEN38_EXTRA_ARGS:-}" ] && ARGS="$ARGS $QWEN38_EXTRA_ARGS"

@@ -108,8 +108,60 @@ def _patch_lm_head() -> None:
             _wrap_init(cls)
 
 
+def _patch_qsa_ring_capacity() -> None:
+    """Ensure QSARawKeyCache ring capacity divides vLLM's Mamba-aligned attention block size.
+
+    For MTP k=5 with compress_ratio=4, span=9 rounds to 12, which does not divide the
+    64-aligned attention block size (1664). Rounding capacity up to the smallest multiple
+    of compress_ratio that divides block_size (16) satisfies both CircularBufferManager
+    and every kernel reading state_cache.shape[1].
+    """
+    try:
+        from vllm.models.qwen4_exp.common import qsa_indexer as qi
+        from vllm.utils.math_utils import round_up
+        from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+        from vllm.v1.kv_cache_interface import AttentionSpec
+    except ImportError:
+        return
+
+    cls = qi.QSARawKeyCache
+    if getattr(cls, "_strix_ring_cap", False):
+        return
+    orig = cls.get_kv_cache_config
+
+    @wraps(orig)
+    def get_kv_cache_config(self, vllm_config):
+        span = self.compress_ratio + vllm_config.num_speculative_tokens
+        capacity = round_up(span, self.compress_ratio)
+        bs = self.cache_config.block_size
+        if bs % capacity == 0:
+            return orig(self, vllm_config)
+        # Pick the smallest multiple of compress_ratio >= capacity that divides block_size.
+        cap = capacity
+        while cap <= bs and bs % cap != 0:
+            cap += self.compress_ratio
+        if cap > bs:
+            return orig(self, vllm_config)
+        logger.info(
+            "vllm-strix: widened QSA ring capacity %d -> %d to divide attention block_size %d",
+            capacity, cap, bs,
+        )
+        spec = AttentionSpec(
+            block_size=cap,
+            num_kv_heads=1,
+            head_size=self.head_size,
+            head_size_v=0,
+            dtype=self.dtype,
+        )
+        return CircularBufferManager.layer_config(spec)
+
+    cls.get_kv_cache_config = get_kv_cache_config
+    cls._strix_ring_cap = True
+
+
 def register() -> None:
     if os.environ.get("VLLM_STRIX_QWEN38", "1") == "0":
         return
     _patch_qsa_attention()
     _patch_lm_head()
+    _patch_qsa_ring_capacity()
