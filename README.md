@@ -218,13 +218,28 @@ VLLM_STRIX_INKLING2=1 VLLM_STRIX_USB4=0 \
 
 Models larger than one machine's memory (176B–400B+ parameters) run across **two Strix Halo boxes using Tensor Parallelism (`TP=2`)** — NOT pipeline splitting. Both machines execute every layer simultaneously in lockstep, each holding half of every attention head, dense projection, and MoE expert in its own unified RAM (~376 GiB combined), while syncing activations over **2 × USB4 cables** (`4 × /dev/tbstreamN` channels, `~17–22 µs` per all-reduce). Clients only talk to **Node 0** (`http://127.0.0.1:8080/v1`); **Node 1** runs headless.
 
-##### 1. Wire & Verify Both Machines
+##### 1. Wire & Set Up USB4 Streams (`/dev/tbstream0..3`) on Both Machines
 1. Connect **2 × USB4 / Thunderbolt 4 cables** directly between Node 0 and Node 1 (cable order doesn't matter — `vllm-strix` exchanges hellos and auto-remaps crossed cables).
 2. Connect both machines to the same LAN (used only for initial Gloo control-plane rendezvous, not token-generation collectives).
-3. Verify the 4 USB4 stream devices exist and are readable/writable on **both** machines:
+3. **Kernel support (Linux 7.2+ / 7.3 / 7.4-rc):** Mainline Linux already includes the `thunderbolt_stream` driver (`USB4STREAM`, merged in **Linux 7.2** and included in **7.3** and **7.4-rc**). Because `vllm-strix` uses pure POSIX `read()`/`write()`/`poll()` with **zero custom ioctls**, no custom kernel patch is required — just make sure your kernel has `CONFIG_USB4_STREAM=m` and `CONFIG_USB4_CONFIGFS=y` enabled. *(Optional: custom `perfopt-usb4s` builds add extra tuning knobs like `rx_napi`, `spin_us`, and `contig_buffers` for lower tail latency, but stock mainline 7.2–7.4-rc works out of the box.)*
+4. Load `thunderbolt_stream` and create 2 stream endpoints per cable via configfs on **both** machines (or configure via Intel [`tbtools`](https://github.com/intel/tbtools)):
    ```bash
+   # Run on BOTH Node 0 and Node 1:
+   sudo modprobe thunderbolt_stream
+
+   # Confirm both USB4 cables appear as peer stream services (e.g. 0-2.1 and 1-2.1):
+   ls /sys/kernel/config/thunderbolt/stream/
+
+   # Create two stream endpoints per cable -> exposes /dev/tbstream0..3:
+   for svc in /sys/kernel/config/thunderbolt/stream/*; do
+     sudo mkdir -p "$svc/data0" "$svc/data1"
+   done
+
+   # Grant your user read/write access and verify all 4 devices exist:
+   sudo chown "$USER:$USER" /dev/tbstream0 /dev/tbstream1 /dev/tbstream2 /dev/tbstream3
    ls -l /dev/tbstream0 /dev/tbstream1 /dev/tbstream2 /dev/tbstream3
    ```
+   *(Testing with 1 USB4 cable instead of 2? Create `data0`/`data1` on the single cable and export `VLLM_STRIX_USB4_DEVICES=/dev/tbstream0,/dev/tbstream1` on both nodes.)*
 
 ##### 2. Make the Model Files Accessible on Both Machines
 Both nodes load their shard from the same model directory path. Choose whichever fits your storage:
