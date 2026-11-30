@@ -1,6 +1,6 @@
 # vllm-strix
 
-An out-of-tree **vLLM plugin for AMD Strix Halo (`gfx1151`, Radeon 8060S)** that turns a single Strix Halo—or a pair connected over **dual USB4 / Thunderbolt cables (`TP=2`)**—into a high-throughput local inference engine for frontier Mixture-of-Experts (MoE) models up to **400B–600B parameters**.
+An out-of-tree **vLLM plugin for AMD Gorgon Halo & Strix Halo (`gfx1151`, Radeon 8065S / 8060S)** that turns a single box—or a pair connected over **dual USB4 / Thunderbolt cables (`TP=2`)**—into a high-throughput local inference engine for frontier Mixture-of-Experts (MoE) models up to **400B–600B parameters**.
 
 Stock vLLM assumes CDNA data-center GPUs (`gfx942`/`gfx950`, wave64, AITER/CK) on ROCm and has no consumer dual-USB4 tensor-parallel transport. `vllm-strix` fills both gaps cleanly without modifying vLLM's core files:
 
@@ -20,8 +20,9 @@ Stock vLLM assumes CDNA data-center GPUs (`gfx942`/`gfx950`, wave64, AITER/CK) o
 
 | Component | Configuration |
 |---|---|
-| **Nodes** | 2 × AMD Ryzen AI Max+ 395 / PRO 495 (Strix Halo, `gfx1151`, Radeon 8060S / 8065S, 40 CUs, wave32) |
-| **Unified Memory** | 2 × 188 GiB usable (192 GiB LPDDR5X-8000 total per node, ~250 GB/s peak bandwidth/node) |
+| **Nodes** | 2 × **AMD Ryzen AI Max+ PRO 495** *(Gorgon Halo, `gfx1151`, Radeon 8065S, 40 CUs, wave32)* |
+| **Unified Memory** | 2 × 188 GiB usable (**192 GiB** LPDDR5X-8000 per node = **376 GiB combined**, ~250 GB/s peak bandwidth/node) |
+| **Strix Halo (`395+`) Compat** | Also runs on **AMD Ryzen AI Max+ 395** (`gfx1151`, Radeon 8060S, 128 GiB/node = ~248 GiB dual): fits ERNIE-5.5-Flash (82 GiB/node), Qwen3.8-FP8, GLM-5.3-NVFP4, Qwen3-235B AWQ/DWQ, and Inkling 2 Mini; lossless 268–320 GiB models (DeepSeek-V4.1, HY4-Flash-FP8) require `2 × 192 GiB` Gorgon Halo (`PRO 495+`) or a smaller quant / KV budget on `2 × 128 GiB` `395+` |
 | **Interconnect** | 2 × USB4 / Thunderbolt 4 cables (`4 × /dev/tbstreamN` streams, striped 64 B aligned) |
 | **Software Stack** | ROCm 10.2 / PyTorch + vLLM `0.34+` (`vllm-main` / `vllm-dfly` for newer architectures) |
 
@@ -122,7 +123,8 @@ Lifecycle guarantees (to avoid AMD v1 USB4 NHI hangs): open each stream once, re
 
 ### Prerequisites
 
-- **Hardware:** 1 or 2 AMD Strix Halo machines (`gfx1151` — Ryzen AI Max+ 395 / PRO 495, Radeon 8060S / 8065S).
+- **Hardware:** 1 or 2 AMD **Gorgon Halo (`Ryzen AI Max+ PRO 495`, Radeon 8065S, up to 192 GiB/node)** or **Strix Halo (`Ryzen AI Max+ 395`, Radeon 8060S, up to 128 GiB/node)** machines (`gfx1151`).
+  - **Memory sizing note:** Models using >120 GiB/node at lossless precision (DeepSeek-V4.1-Flash, HY4-Flash-FP8) require **2 × 192 GiB Gorgon Halo (`PRO 495+`)** or a smaller quant on **2 × 128 GiB Strix Halo (`395+`)**; ERNIE-5.5-Flash (~82 GiB/node), Qwen3.8-FP8 (~95 GiB/node), GLM-5.3-NVFP4 (~95 GiB/node), and Qwen3-235B AWQ/DWQ fit on either dual setup (trim `--kv-cache-memory-bytes` to `8 GiB` on 128 GiB nodes where needed).
   - For **single-node (`TP=1`)**: no USB4 cables or kernel driver needed.
   - For **dual-node (`TP=2`)**: 2 × USB4 / Thunderbolt 4 cables connecting both nodes with the `tbstream` driver exposing `/dev/tbstream0..3`, plus a LAN link for Gloo rendezvous (and passwordless SSH if using the helper scripts).
 - **Software (on every node):**
