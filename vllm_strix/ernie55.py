@@ -772,5 +772,29 @@ def register() -> None:
     except Exception as e:
         logger.debug("vllm_strix ernie55: hf_config_override compat skipped (%s)", e)
 
+    # Fix vllm_ernie + vLLM 0.34 streaming tool-call corruption:
+    # ernie5_config() inherits minimax_m2_config().arg_value_extender, which assumes the open
+    # <parameter> was NOT popped by _ernie5_arg_converter. When a new <parameter> opens with an
+    # empty value ("" matches prefix of "null"/"none"/"nil"), _ernie5_arg_converter pops it while
+    # minimax_m2's extender stays armed and blindly appends the new parameter's value onto the
+    # previous parameter's unclosed JSON string! Clearing arg_value_extender=None keeps every
+    # streaming delta consistent with _ernie5_arg_converter.
+    try:
+        from dataclasses import replace as _dc_replace
+        import functools as _ft
+        from vllm_ernie.models.ernie5_5 import parser as ernie_parser
+
+        if not getattr(ernie_parser.ernie5_config, "_strix_no_extender", False):
+            _orig_ernie5_cfg = ernie_parser.ernie5_config
+
+            @_ft.cache
+            def _ernie5_config_fixed(thinking: bool = True):
+                return _dc_replace(_orig_ernie5_cfg(thinking), arg_value_extender=None)
+
+            _ernie5_config_fixed._strix_no_extender = True  # type: ignore[attr-defined]
+            ernie_parser.ernie5_config = _ernie5_config_fixed
+    except Exception as e:
+        logger.debug("vllm_strix ernie55: ernie5_config parser patch skipped (%s)", e)
+
     _REGISTERED = True
     logger.info("vllm_strix: registered lazy ROCm/gfx1151 ERNIE-5.5-Flash adapter")
