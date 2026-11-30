@@ -122,13 +122,26 @@ __device__ inline void rows_dot(const std::uint8_t* const* w_row, const std::uin
   }
 }
 
-// gate_up + SwiGLU + routing weight. One block = rows_per_block intermediate rows of one (token, slot).
+__device__ inline float apply_mx_act(float g, float u, float limit, float situ_beta, float situ_linear_beta) {
+  if (situ_beta > 0.f) {
+    const float gf = situ_beta * tanhf(g / situ_beta) / (1.f + __expf(-g));
+    const float uf = situ_linear_beta > 0.f ? (situ_linear_beta * tanhf(u / situ_linear_beta)) : u;
+    return gf * uf;
+  }
+  if (limit > 0.f) {
+    u = fminf(fmaxf(u, -limit), limit);
+    g = fminf(g, limit);
+  }
+  return g / (1.f + __expf(-g)) * u;
+}
+
+// gate_up + SwiGLU/SiTU-GLU + routing weight. One block = rows_per_block intermediate rows of one (token, slot).
 template <int LPR, int INF>
 __global__ __launch_bounds__(kThreads) void moe_mx_gate_up_kernel(
     const std::uint16_t* __restrict__ x, std::int64_t x_stride, bool x_bf16, const std::int32_t* __restrict__ topk_ids,
     const float* __restrict__ topk_w, const std::int32_t* __restrict__ expert_map, int top_k,
     const std::uint8_t* __restrict__ w13, const std::uint8_t* __restrict__ s13, _Float16* __restrict__ inter, int I,
-    int H, float limit, bool model_bf16) {
+    int H, float limit, float situ_beta, float situ_linear_beta, bool model_bf16) {
   extern __shared__ uint4 xs_dyn[];
   const int pair = blockIdx.y;
   int e = topk_ids[pair];
@@ -158,12 +171,8 @@ __global__ __launch_bounds__(kThreads) void moe_mx_gate_up_kernel(
   const float g0 = reduce_lanes<LPR>(acc[0]);
   const float u0 = reduce_lanes<LPR>(acc[1]);
   if (lane == 0) {
-    float g = round_model(g0, model_bf16), u = round_model(u0, model_bf16);
-    if (limit > 0.f) {
-      u = fminf(fmaxf(u, -limit), limit);
-      g = fminf(g, limit);
-    }
-    const float a = g / (1.f + __expf(-g)) * u * (topk_w ? topk_w[pair] : 1.f);
+    const float g = round_model(g0, model_bf16), u = round_model(u0, model_bf16);
+    const float a = apply_mx_act(g, u, limit, situ_beta, situ_linear_beta) * (topk_w ? topk_w[pair] : 1.f);
     dst[i] = static_cast<_Float16>(round_model(a, model_bf16));
   }
 }
@@ -230,7 +239,7 @@ __global__ __launch_bounds__(kThreads) void moe_mx_gate_up_dedup_kernel(
     const _Float16* __restrict__ xf16, const std::int32_t* __restrict__ topk_ids,
     const float* __restrict__ topk_w, const std::int32_t* __restrict__ expert_map, int top_k, int pairs,
     const std::uint8_t* __restrict__ w13, const std::uint8_t* __restrict__ s13, _Float16* __restrict__ inter, int I,
-    int H, float limit, bool model_bf16) {
+    int H, float limit, float situ_beta, float situ_linear_beta, bool model_bf16) {
   const int pair = blockIdx.y;
   const int lane32 = threadIdx.x & 31;
   int e0 = -2, e1 = -2;
@@ -311,12 +320,8 @@ __global__ __launch_bounds__(kThreads) void moe_mx_gate_up_dedup_kernel(
       const float u0 = reduce_lanes<LPR>(au[c]);
       if (lane == 0) {
         const int p = occ[c];
-        float g = round_model(g0, model_bf16), u = round_model(u0, model_bf16);
-        if (limit > 0.f) {
-          u = fminf(fmaxf(u, -limit), limit);
-          g = fminf(g, limit);
-        }
-        const float a = g / (1.f + __expf(-g)) * u * (topk_w ? topk_w[p] : 1.f);
+        const float g = round_model(g0, model_bf16), u = round_model(u0, model_bf16);
+        const float a = apply_mx_act(g, u, limit, situ_beta, situ_linear_beta) * (topk_w ? topk_w[p] : 1.f);
         inter[static_cast<std::int64_t>(p) * I + i] = static_cast<_Float16>(round_model(a, model_bf16));
       }
     }
@@ -530,7 +535,8 @@ void launch_gu(const MoeMx& a, int pairs, hipStream_t s) {
   constexpr int rpb = (kThreads / 32) * (32 / LPR);
   hipLaunchKernelGGL((moe_mx_gate_up_kernel<LPR, INF>), dim3((a.I + rpb - 1) / rpb, pairs), dim3(kThreads),
                      a.H * sizeof(_Float16), s, a.x, a.x_stride, a.x_bf16, a.topk_ids, a.topk_w, a.expert_map,
-                     a.top_k, a.w13, a.s13, reinterpret_cast<_Float16*>(a.inter), a.I, a.H, a.limit, a.model_bf16);
+                     a.top_k, a.w13, a.s13, reinterpret_cast<_Float16*>(a.inter), a.I, a.H, a.limit, a.situ_beta,
+                     a.situ_linear_beta, a.model_bf16);
 }
 
 template <int LPR, int INF>
@@ -546,7 +552,8 @@ void launch_gu_dedup(const MoeMx& a, int pairs, hipStream_t s) {
   constexpr int rpb = (kThreads / 32) * (32 / LPR);
   hipLaunchKernelGGL((moe_mx_gate_up_dedup_kernel<LPR, INF>), dim3((a.I + rpb - 1) / rpb, pairs), dim3(kThreads), 0, s,
                      reinterpret_cast<const _Float16*>(a.down_part), a.topk_ids, a.topk_w, a.expert_map, a.top_k, pairs,
-                     a.w13, a.s13, reinterpret_cast<_Float16*>(a.inter), a.I, a.H, a.limit, a.model_bf16);
+                     a.w13, a.s13, reinterpret_cast<_Float16*>(a.inter), a.I, a.H, a.limit, a.situ_beta,
+                     a.situ_linear_beta, a.model_bf16);
 }
 
 template <int LPR, int INF>

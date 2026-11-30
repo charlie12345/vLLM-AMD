@@ -57,6 +57,9 @@ def register_general() -> None:
     from vllm_strix import qwen38
 
     qwen38.register()
+    from vllm_strix import ernie55
+
+    ernie55.register()
 
 
 def _patch_distributed_timeout() -> None:

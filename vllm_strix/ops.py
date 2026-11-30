@@ -375,6 +375,8 @@ def _moe_wmma(
     w13_bias: torch.Tensor | None = None,
     w2_bias: torch.Tensor | None = None,
     swiglu_limit: float = 0.0,
+    situ_beta: float = 0.0,
+    situ_linear_beta: float = 0.0,
 ) -> torch.Tensor:
     """bfmt 0: int4 NK4 (w13 [E][2I][H/2]); 1: fp8 block (w13 [E][2I][H]); 2: int8 per-channel;
     3: int3 NK3 (w13 = low plane [E][2I][H/4], w13_hi = high plane [E][2I][H/8], u8 zeros per group);
@@ -438,7 +440,9 @@ def _moe_wmma(
         _C.moe_wmma(x.data_ptr(), x.stride(0), sid.data_ptr(), eid.data_ptr(), ntp_ptr, blocks, nv, top_k,
                     w13.data_ptr(), s13.data_ptr(), _ptr(z13), bfmt, zmode, group, bn, bk, 0, c1.data_ptr(),
                     c1.stride(0), N13, H, bf16, cg, s, _ptr(w13_hi), _ptr(w13_bias))
-    if swiglu_limit > 0 and bf16:  # DeepSeek: up clamped to +-limit, gate from above, then SiLU(gate) * up
+    if situ_beta > 0:
+        torch.ops._C.situ_and_mul(inter, c1, float(situ_beta), -1.0 if situ_linear_beta <= 0 else float(situ_linear_beta))
+    elif swiglu_limit > 0 and bf16:  # DeepSeek: up clamped to +-limit, gate from above, then SiLU(gate) * up
         _C.swiglu_clamp(c1.data_ptr(), inter.data_ptr(), nv, I, swiglu_limit, s)
     else:
         torch.ops._C.silu_and_mul(inter, c1)
@@ -454,7 +458,8 @@ def _moe_wmma(
 
 
 def _moe_wmma_fake(x, topk_weights, topk_ids, w13, s13, z13, w2, s2, z2, expert_map, global_num_experts, bfmt, zmode,
-                   group, bn, bk, cfg, w13_hi=None, w2_hi=None, w13_bias=None, w2_bias=None, swiglu_limit=0.0):
+                   group, bn, bk, cfg, w13_hi=None, w2_hi=None, w13_bias=None, w2_bias=None, swiglu_limit=0.0,
+                   situ_beta=0.0, situ_linear_beta=0.0):
     return torch.empty_like(x)
 
 
@@ -531,6 +536,8 @@ def _moe_mxfp4(
     s2: torch.Tensor,
     expert_map: torch.Tensor | None,
     limit: float,
+    situ_beta: float = 0.0,
+    situ_linear_beta: float = 0.0,
 ) -> torch.Tensor:
     T, H = x.shape
     top_k = topk_ids.shape[1]
@@ -551,12 +558,12 @@ def _moe_mxfp4(
               if (MX_DEDUP and 2 <= T <= 8 and T * top_k <= 64) else None)
         _C.moe_mxfp4(x.data_ptr(), x.stride(0), bf, ids.data_ptr(), tw.data_ptr(), _ptr(emap), T, top_k,
                      w13.data_ptr(), s13.data_ptr(), w2.data_ptr(), s2.data_ptr(), inter.data_ptr(), out.data_ptr(),
-                     out.stride(0), 1 if bf else 0, I, H, limit, bf, _stream(), _ptr(dp))
+                     out.stride(0), 1 if bf else 0, I, H, limit, bf, _stream(), _ptr(dp), situ_beta, situ_linear_beta)
         return out
     if MX_WMMA:  # prefill: grouped WMMA GEMM, E2M1 widened in registers, E8M0 per 32 folded into f32
         return torch.ops.strix.moe_wmma(x, tw, ids, w13, s13, None, w2, s2, None, emap,
                                         w13.shape[0] if emap is None else emap.numel(), 5, 0, 32, 0, 0, -1,
-                                        None, None, None, None, limit)
+                                        None, None, None, None, limit, situ_beta, situ_linear_beta)
     # Reference fallback (VLLM_STRIX_MX_WMMA=0): per active expert, dequantise to the model dtype and run the
     # two GEMMs with the reference rounding points.
     out = torch.zeros((T, H), dtype=torch.float32, device=x.device)
@@ -575,15 +582,21 @@ def _moe_mxfp4(
         gu = x[tok] @ _mx_dequant(w13[e], s13[e], x.dtype).t()
         g = gu[:, :I].float()
         u = gu[:, I:].float()
-        if limit > 0:
-            u = u.clamp(-limit, limit)
-            g = g.clamp(max=limit)
-        a = (torch.nn.functional.silu(g) * u * tw.view(-1)[sel].unsqueeze(1)).to(x.dtype)
+        if situ_beta > 0:
+            gf = situ_beta * torch.tanh(g / situ_beta) * torch.sigmoid(g)
+            uf = situ_linear_beta * torch.tanh(u / situ_linear_beta) if situ_linear_beta > 0 else u
+            a = (gf * uf * tw.view(-1)[sel].unsqueeze(1)).to(x.dtype)
+        else:
+            if limit > 0:
+                u = u.clamp(-limit, limit)
+                g = g.clamp(max=limit)
+            a = (torch.nn.functional.silu(g) * u * tw.view(-1)[sel].unsqueeze(1)).to(x.dtype)
         out.index_add_(0, tok, (a @ _mx_dequant(w2[e], s2[e], x.dtype).t()).float())
     return out.to(x.dtype)
 
 
-def _moe_mxfp4_fake(x, topk_weights, topk_ids, w13, s13, w2, s2, expert_map, limit):
+def _moe_mxfp4_fake(x, topk_weights, topk_ids, w13, s13, w2, s2, expert_map, limit, situ_beta=0.0,
+                    situ_linear_beta=0.0):
     return torch.empty_like(x)
 
 

@@ -241,7 +241,9 @@ __global__ __launch_bounds__(kThreads) void mhc_seam_finish_kernel(
   }
   __syncthreads();
   if (threadIdx.x == 0) {
-    const float rs = rsqrtf(tot[kMix] / static_cast<float>(kHC * H) + rms_eps);
+    // Negative rms_eps signals ERNIE-5.5's outside-sqrt convention: 1 / (sqrt(mean) + |rms_eps|).
+    const float mean_sq = tot[kMix] / static_cast<float>(kHC * H);
+    const float rs = rms_eps < 0.f ? (1.f / (sqrtf(mean_sq) - rms_eps)) : rsqrtf(mean_sq + rms_eps);
     float m[kMix];
 #pragma unroll
     for (int n = 0; n < kMix; ++n) m[n] = tot[n] * rs;

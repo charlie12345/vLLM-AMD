@@ -76,6 +76,8 @@ struct MoeMx {  // MXFP4 routed experts (DeepSeek-V4.1), see mxfp4.hip
   int out_fmt = 1;
   int I = 0, H = 0;
   float limit = 0.f;                  // SwiGLU clamp (DeepSeek swiglu_limit), 0 = none
+  float situ_beta = 0.f;              // SiTU-GLU beta (ERNIE-5.5: 4.0; 0 = standard SwiGLU)
+  float situ_linear_beta = 0.f;       // SiTU-GLU up soft-clip beta (ERNIE-5.5: 25.0; <=0 = none)
   bool model_bf16 = true;             // round projections/intermediate like the model dtype
 };
 
