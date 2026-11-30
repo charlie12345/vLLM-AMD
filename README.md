@@ -212,20 +212,79 @@ VLLM_STRIX_INKLING2=1 VLLM_STRIX_USB4=0 \
   --host 127.0.0.1 --port 8080
 ```
 
-#### Option B: Dual-USB4 (`TP=2`) — Run Directly with `vllm serve`
+#### Option B: Running a Large Model Across Two Machines (Dual-USB4 `TP=2`)
 
-For any 2-node `TP=2` model, start **Rank 0** (API server) on Node 0 (`<MASTER_IP>`) and **Rank 1** (`--headless`) on Node 1 (`<PEER_IP>`) with the same model args and these distributed flags:
+Models larger than one machine's memory (176B–400B+ parameters) run across **two Strix Halo boxes using Tensor Parallelism (`TP=2`)** — NOT pipeline splitting. Both machines execute every layer simultaneously in lockstep, each holding half of every attention head, dense projection, and MoE expert in its own unified RAM (~376 GiB combined), while syncing activations over **2 × USB4 cables** (`4 × /dev/tbstreamN` channels, `~17–22 µs` per all-reduce). Clients only talk to **Node 0** (`http://127.0.0.1:8080/v1`); **Node 1** runs headless.
 
-- **Shared env on both nodes:**
+##### 1. Wire & Verify Both Machines
+1. Connect **2 × USB4 / Thunderbolt 4 cables** directly between Node 0 and Node 1 (cable order doesn't matter — `vllm-strix` exchanges hellos and auto-remaps crossed cables).
+2. Connect both machines to the same LAN (used only for initial Gloo control-plane rendezvous, not token-generation collectives).
+3. Verify the 4 USB4 stream devices exist and are readable/writable on **both** machines:
+   ```bash
+   ls -l /dev/tbstream0 /dev/tbstream1 /dev/tbstream2 /dev/tbstream3
+   ```
+
+##### 2. Make the Model Files Accessible on Both Machines
+Both nodes load their shard from the same model directory path. Choose whichever fits your storage:
+
+- **Fastest (if both NVMe drives have space):** Keep a full copy of the model at the same path on both machines.
+- **Single copy on Node 1 (recommended when only one box has space):** Mount Node 1's model folder read-only on Node 0 via `sshfs` or NFS, and set `VLLM_STRIX_LOAD_CLONE=1`:
   ```bash
-  export GLOO_SOCKET_IFNAME=<your_lan_nic>   # e.g. eth0 / enp191s0
-  export VLLM_STRIX_LOAD_CLONE=1
-  export VLLM_STRIX_USB4=1
+  # Run on Node 0:
+  mkdir -p /path/to/models/Qwen3.8-Flash-Next-FP8
+  sshfs -o ro,reconnect,ServerAliveInterval=15 node1:/path/to/models/Qwen3.8-Flash-Next-FP8 /path/to/models/Qwen3.8-Flash-Next-FP8
   ```
-- **Node 0 (API server):** `export VLLM_HOST_IP=<MASTER_IP>` + `--distributed-executor-backend mp --nnodes 2 --tensor-parallel-size 2 --master-addr <MASTER_IP> --master-port 29500 --node-rank 0 --host 127.0.0.1 --port 8080`
-- **Node 1 (headless peer):** `export VLLM_HOST_IP=<PEER_IP>` + `--distributed-executor-backend mp --nnodes 2 --tensor-parallel-size 2 --master-addr <MASTER_IP> --master-port 29500 --node-rank 1 --headless`
+- **Split across BOTH NVMe drives (when a checkpoint doesn't fit on one drive):** `vllm-strix` supports split-NVMe loading via a `.strix_remote.json` manifest mapping remote shard filenames to a transient read-only HTTP server (`python3 -m http.server 18999`) on the peer node — each node reads its local shards off NVMe and streams the remaining shards over LAN at line rate with zero FUSE/sshfs overhead (see the `ernie55` block in `scripts/serve_hermes.sh`).
 
-#### Per-Model Serving Recipes (`TP=2` flags to append to `vllm serve <model_path>`)
+##### 3. Start Both Nodes (Side-by-Side Example: `Qwen3.8-Flash-Next-FP8`)
+Replace `<NODE0_IP>`, `<NODE1_IP>`, and `<LAN_NIC>` (e.g. `enp191s0` / `eth0`) with your LAN values, then run **Terminal 1 on Node 0** and **Terminal 2 on Node 1** at the same time:
+
+**Node 0 (API Server — rank 0):**
+```bash
+export VLLM_ROCM_USE_AITER=0 VLLM_NO_USAGE_STATS=1 PYTORCH_ROCM_ARCH=gfx1151
+export PYTORCH_HIP_ALLOC_CONF=expandable_segments:True
+export VLLM_TUNED_CONFIG_FOLDER=/path/to/vllm-strix/vllm_strix/configs
+export GLOO_SOCKET_IFNAME=<LAN_NIC> VLLM_HOST_IP=<NODE0_IP>
+export VLLM_STRIX_USB4=1 VLLM_STRIX_LOAD_CLONE=1 VLLM_STRIX_LMHEAD_W8=1
+
+"$VPY" -m vllm.entrypoints.cli.main serve /path/to/models/Qwen3.8-Flash-Next-FP8 \
+  --distributed-executor-backend mp --nnodes 2 --tensor-parallel-size 2 \
+  --master-addr <NODE0_IP> --master-port 29500 --node-rank 0 \
+  --host 127.0.0.1 --port 8080 \
+  --served-model-name qwen3.8-flash-next-strix \
+  --dtype bfloat16 --kv-cache-dtype bfloat16 \
+  --max-model-len 131072 --max-num-seqs 2 --max-num-batched-tokens 4096 \
+  --kv-cache-memory-bytes 17179869184 --safetensors-load-strategy eager \
+  --limit-mm-per-prompt '{"image":32,"video":0}' --mm-encoder-tp-mode data --mm-encoder-attn-backend TRITON_ATTN \
+  --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3 \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":5}' \
+  --distributed-timeout-seconds 7200 --cpu-distributed-timeout-seconds 7200
+```
+
+**Node 1 (Headless Peer — rank 1):**
+```bash
+export VLLM_ROCM_USE_AITER=0 VLLM_NO_USAGE_STATS=1 PYTORCH_ROCM_ARCH=gfx1151
+export PYTORCH_HIP_ALLOC_CONF=expandable_segments:True
+export VLLM_TUNED_CONFIG_FOLDER=/path/to/vllm-strix/vllm_strix/configs
+export GLOO_SOCKET_IFNAME=<LAN_NIC> VLLM_HOST_IP=<NODE1_IP>
+export VLLM_STRIX_USB4=1 VLLM_STRIX_LOAD_CLONE=1 VLLM_STRIX_LMHEAD_W8=1
+
+"$VPY" -m vllm.entrypoints.cli.main serve /path/to/models/Qwen3.8-Flash-Next-FP8 \
+  --distributed-executor-backend mp --nnodes 2 --tensor-parallel-size 2 \
+  --master-addr <NODE0_IP> --master-port 29500 --node-rank 1 --headless \
+  --served-model-name qwen3.8-flash-next-strix \
+  --dtype bfloat16 --kv-cache-dtype bfloat16 \
+  --max-model-len 131072 --max-num-seqs 2 --max-num-batched-tokens 4096 \
+  --kv-cache-memory-bytes 17179869184 --safetensors-load-strategy eager \
+  --limit-mm-per-prompt '{"image":32,"video":0}' --mm-encoder-tp-mode data --mm-encoder-attn-backend TRITON_ATTN \
+  --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3 \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":5}' \
+  --distributed-timeout-seconds 7200 --cpu-distributed-timeout-seconds 7200
+```
+
+> **Tip:** To run any of the other models below across two machines, keep the exact same `--distributed-executor-backend mp --nnodes 2 --tensor-parallel-size 2 --master-addr ... --node-rank 0/1` block and swap in that model's env vars and flags.
+
+#### Per-Model Serving Recipes (`TP=2` flags to substitute into the command above)
 
 <details>
 <summary><strong>1. Qwen3.8-Flash-Next-FP8</strong> (Fastest all-rounder: 71 tok/s code, 1,510 tok/s prefill, 128K, Vision)</summary>
