@@ -20,7 +20,7 @@ Stock vLLM assumes CDNA data-center GPUs (`gfx942`/`gfx950`, wave64, AITER/CK) o
 
 | Component | Configuration |
 |---|---|
-| **Nodes** | 2 × AMD Ryzen AI Max+ 395 / Strix Halo (`gfx1151`, Radeon 8060S, 40 CUs, wave32) |
+| **Nodes** | 2 × AMD Ryzen AI Max+ 395 / PRO 495 (Strix Halo, `gfx1151`, Radeon 8060S / 8065S, 40 CUs, wave32) |
 | **Unified Memory** | 2 × 188 GiB usable (192 GiB LPDDR5X-8000 total per node, ~250 GB/s peak bandwidth/node) |
 | **Interconnect** | 2 × USB4 / Thunderbolt 4 cables (`4 × /dev/tbstreamN` streams, striped 64 B aligned) |
 | **Software Stack** | ROCm 10.2 / PyTorch + vLLM `0.34+` (`vllm-main` / `vllm-dfly` for newer architectures) |
@@ -116,21 +116,244 @@ Lifecycle guarantees (to avoid AMD v1 USB4 NHI hangs): open each stream once, re
 
 ---
 
-## Quick Start
+## Installation & Usage Guide
 
-### Install (build natively on each Strix Halo node)
+`vllm-strix` is a standard vLLM plugin — once built and installed into your vLLM Python environment, `vllm serve` automatically activates it on `gfx1151` without modifying vLLM's core source files.
+
+### Prerequisites
+
+- **Hardware:** 1 or 2 AMD Strix Halo machines (`gfx1151` — Ryzen AI Max+ 395 / PRO 495, Radeon 8060S / 8065S).
+  - For **single-node (`TP=1`)**: no USB4 cables or kernel driver needed.
+  - For **dual-node (`TP=2`)**: 2 × USB4 / Thunderbolt 4 cables connecting both nodes with the `tbstream` driver exposing `/dev/tbstream0..3`, plus a LAN link for Gloo rendezvous (and passwordless SSH if using the helper scripts).
+- **Software (on every node):**
+  - Linux with ROCm (`10.2` / PyTorch ROCm SDK) and a working **vLLM `0.34+`** virtualenv (`Python 3.12+`).
+  - Build tools: `cmake >= 3.24`, `ninja` or `make`, `pybind11` (`pip install pybind11`), and `uv` (or `pip`).
+
+---
+
+### Step 1: Clone, Build & Install (run natively on EACH node)
+
+> **Important:** Always build `vllm_strix/_C*.so` natively on each machine rather than copying compiled `.so` files across nodes.
 
 ```bash
-uv pip install --python <path-to-vllm-venv>/bin/python --no-deps -e /path/to/vllm-strix
+git clone https://github.com/charlie12345/vLLM-AMD.git vllm-strix
+cd vllm-strix
+
+# Point VPY at your vLLM virtualenv's python binary
+export VPY=/path/to/vllm-venv/bin/python
+
+# Locate your ROCm SDK (either PyTorch's bundled _rocm_sdk_* or system /opt/rocm)
+export ROCM_DEVEL=/path/to/_rocm_sdk_devel   # or /opt/rocm
+export ROCM_CORE=/path/to/_rocm_sdk_core     # or /opt/rocm
+export PATH="$ROCM_DEVEL/bin:$ROCM_DEVEL/lib/llvm/bin:$PATH"
+
+# 1) Compile the native gfx1151 HIP/C++ kernels + USB4 transport into vllm_strix/_C*.so
+cmake -B build -G Ninja \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1151 \
+  -DROCM_SDK_DEVEL="$ROCM_DEVEL" \
+  -DROCM_SDK_CORE="$ROCM_CORE" \
+  -DPython3_EXECUTABLE="$VPY" \
+  -Dpybind11_DIR="$($VPY -m pybind11 --cmakedir)"
+cmake --build build --target _C -j"$(nproc)"
+
+# 2) Install the plugin in editable mode into your vLLM venv
+uv pip install --python "$VPY" --no-deps -e .
+
+# 3) Verify the plugin and HIP extension load cleanly
+"$VPY" -c "import vllm_strix, vllm_strix._C; print('vllm-strix OK')"
 ```
 
-> **Note:** Build the C++/HIP extension (`vllm_strix/_C*.so`) natively on each node rather than copying compiled `.so` binaries across machines.
-
-### Launch a TP=2 Pair
+#### Optional: Extra dependency for Baidu ERNIE-5.5-Flash-Preview
+If you plan to run `baidu/ERNIE-5.5-Flash-Preview`, install Baidu's pure-Python model package (`--no-deps`) on each node (`vllm-strix` automatically bridges it onto ROCm/`gfx1151`):
 
 ```bash
-# Generic launcher (rank 0 API server + rank 1 headless peer)
-scripts/strix_pair.sh up <model_path> [vllm serve args...]
+git clone https://github.com/baidu/vLLM-ERNIE.git vllm-ernie
+uv pip install --python "$VPY" --no-deps -e ./vllm-ernie
+```
+
+---
+
+### Step 2: Download a Model
+
+Download any tested checkpoint from Hugging Face (make sure both nodes can access the model directory — either locally on each node, over NFS/`sshfs`, or split across drives):
+
+```bash
+# Examples (pick the model you want to run):
+hf download Qwen/Qwen3.8-Flash-Next-FP8 --local-dir /path/to/models/Qwen3.8-Flash-Next-FP8
+hf download baidu/ERNIE-5.5-Flash-Preview --local-dir /path/to/models/ERNIE-5.5-Flash-Preview
+hf download RedHatAI/GLM-5.3-Flash-NVFP4 --local-dir /path/to/models/GLM-5.3-Flash-NVFP4
+hf download thinkingmachines/Inkling-2-Mini --local-dir /path/to/models/Inkling-2-Mini
+```
+
+---
+
+### Step 3: Run Models
+
+#### Common ROCm / Strix Halo Environment Variables
+Export these on every node before running `vllm serve`:
+
+```bash
+export VLLM_ROCM_USE_AITER=0
+export VLLM_NO_USAGE_STATS=1
+export PYTORCH_ROCM_ARCH=gfx1151
+export PYTORCH_HIP_ALLOC_CONF=expandable_segments:True
+export VLLM_TUNED_CONFIG_FOLDER=/path/to/vllm-strix/vllm_strix/configs
+```
+
+#### Option A: Single-Node (`TP=1`) Example — Inkling 2 Mini (26B, DSpark `k=7`)
+
+```bash
+VLLM_STRIX_INKLING2=1 VLLM_STRIX_USB4=0 \
+"$VPY" -m vllm.entrypoints.cli.main serve /path/to/models/Inkling-2-Mini \
+  --served-model-name inkling-2-mini \
+  --dtype bfloat16 --kv-cache-dtype bfloat16 \
+  --max-model-len 65536 --max-num-seqs 2 \
+  --speculative-config '{"method":"dspark","num_speculative_tokens":7}' \
+  --host 127.0.0.1 --port 8080
+```
+
+#### Option B: Dual-USB4 (`TP=2`) — Run Directly with `vllm serve`
+
+For any 2-node `TP=2` model, start **Rank 0** (API server) on Node 0 (`<MASTER_IP>`) and **Rank 1** (`--headless`) on Node 1 (`<PEER_IP>`) with the same model args and these distributed flags:
+
+- **Shared env on both nodes:**
+  ```bash
+  export GLOO_SOCKET_IFNAME=<your_lan_nic>   # e.g. eth0 / enp191s0
+  export VLLM_STRIX_LOAD_CLONE=1
+  export VLLM_STRIX_USB4=1
+  ```
+- **Node 0 (API server):** `export VLLM_HOST_IP=<MASTER_IP>` + `--distributed-executor-backend mp --nnodes 2 --tensor-parallel-size 2 --master-addr <MASTER_IP> --master-port 29500 --node-rank 0 --host 127.0.0.1 --port 8080`
+- **Node 1 (headless peer):** `export VLLM_HOST_IP=<PEER_IP>` + `--distributed-executor-backend mp --nnodes 2 --tensor-parallel-size 2 --master-addr <MASTER_IP> --master-port 29500 --node-rank 1 --headless`
+
+#### Per-Model Serving Recipes (`TP=2` flags to append to `vllm serve <model_path>`)
+
+<details>
+<summary><strong>1. Qwen3.8-Flash-Next-FP8</strong> (Fastest all-rounder: 71 tok/s code, 1,510 tok/s prefill, 128K, Vision)</summary>
+
+```bash
+# Extra env:
+export VLLM_STRIX_LMHEAD_W8=1
+
+# Model flags:
+--served-model-name qwen3.8-flash-next-strix \
+--dtype bfloat16 --kv-cache-dtype bfloat16 \
+--max-model-len 131072 --max-num-seqs 2 --max-num-batched-tokens 4096 \
+--kv-cache-memory-bytes 17179869184 \
+--limit-mm-per-prompt '{"image":32,"video":0}' --mm-encoder-tp-mode data --mm-encoder-attn-backend TRITON_ATTN \
+--safetensors-load-strategy eager \
+--enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3 \
+--speculative-config '{"method":"mtp","num_speculative_tokens":5}'
+```
+</details>
+
+<details>
+<summary><strong>2. Baidu ERNIE-5.5-Flash-Preview</strong> (100% lossless MXFP4+FP8+BF16 lm_head, 51 tok/s math, 128K, DSpark k=7)</summary>
+
+```bash
+# Extra env (requires baidu/vLLM-ERNIE installed):
+export VLLM_STRIX_LMHEAD_W8=0
+export VLLM_STRIX_W8_PAD=1
+export VLLM_STRIX_MOE_WMMA_CFG=3
+export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=256
+
+# Model flags:
+--served-model-name ernie-5.5-flash-strix \
+--dtype bfloat16 --kv-cache-dtype auto \
+--max-model-len 131072 --max-num-seqs 2 --max-num-batched-tokens 4096 \
+--kv-cache-memory-bytes 17179869184 \
+--safetensors-load-strategy eager --trust-remote-code \
+--enable-auto-tool-choice --tool-call-parser ernie5 --reasoning-parser ernie5 \
+--speculative-config '{"method":"dspark","num_speculative_tokens":7}'
+```
+</details>
+
+<details>
+<summary><strong>3. GLM-5.3-Flash-NVFP4</strong> (321B/18B active, 35 tok/s, 128K, MTP k=5)</summary>
+
+```bash
+# Extra env:
+export VLLM_STRIX_GLM53=1
+export VLLM_STRIX_HY4FLASH=1
+export VLLM_STRIX_LMHEAD_W8=0
+export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=256
+
+# Model flags:
+--served-model-name glm-5.3-flash-strix \
+--dtype bfloat16 --kv-cache-dtype bfloat16 \
+--max-model-len 131072 --max-num-seqs 2 --max-num-batched-tokens 2048 \
+--kv-cache-memory-bytes 17179869184 \
+--limit-mm-per-prompt '{"image":0,"video":0}' \
+--attention-backend ROCM_AITER_MLA_SPARSE --safetensors-load-strategy eager \
+--enable-auto-tool-choice --tool-call-parser glm47 --reasoning-parser glm47 \
+--speculative-config '{"method":"mtp","num_speculative_tokens":5}'
+```
+</details>
+
+<details>
+<summary><strong>4. DeepSeek-V4.1-Flash-1017</strong> (Lossless MXFP4+MXFP8, 1,140 tok/s prefill, 256K, Vision, DSpark k=4)</summary>
+
+```bash
+# Extra env:
+export VLLM_STRIX_W8_PAD=1
+export VLLM_STRIX_DS41_REPLAY=2
+export VLLM_STRIX_DS41_ENGRAM_DEFER=1
+export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=256
+
+# Model flags:
+--served-model-name deepseek-v4.1-flash-strix \
+--max-model-len 262144 --max-num-seqs 2 --max-num-batched-tokens 4096 \
+--kv-cache-memory-bytes 2147483648 \
+--limit-mm-per-prompt '{"image":32}' --mm-encoder-tp-mode data --mm-encoder-attn-backend TRITON_ATTN \
+--safetensors-load-strategy eager \
+--attention-config '{"sparse_mla_shard_q_min_tokens":256}' \
+--enable-auto-tool-choice --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41 \
+--speculative-config '{"method":"dspark","model":"/path/to/DeepSeek-V4.1-Flash-1017-dspark","num_speculative_tokens":4,"enable_adaptive_verification":true}'
+```
+</details>
+
+<details>
+<summary><strong>5. Tencent HY4-Flash-FP8</strong> (Lossless FP8, 850 tok/s prefill, 64K, Vision, DFly2 k=5)</summary>
+
+```bash
+# Extra env:
+export VLLM_STRIX_HY4FLASH=1
+export VLLM_STRIX_LMHEAD_W8=0
+export VLLM_STRIX_W8_PAD=1
+export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=256
+
+# Model flags:
+--served-model-name hy4-flash-strix \
+--dtype bfloat16 --kv-cache-dtype bfloat16 \
+--max-model-len 65536 --max-num-seqs 2 --max-num-batched-tokens 1024 \
+--kv-cache-memory-bytes 6442450944 \
+--limit-mm-per-prompt '{"image":4,"video":0}' --mm-encoder-attn-backend TRITON_ATTN \
+--safetensors-load-strategy lazy \
+--enable-auto-tool-choice --tool-call-parser hy_v4 --reasoning-parser hy_v4 \
+--speculative-config '{"method":"dfly","num_speculative_tokens":5}'
+```
+</details>
+
+<details>
+<summary><strong>6. Qwen3-235B-A22B AWQ / 3-bit DWQ</strong> (256K, EAGLE3 k=1)</summary>
+
+```bash
+# Extra env (add VLLM_STRIX_W3_MLX=/path/to/3bit-DWQ to use hybrid 3-bit experts):
+export VLLM_STRIX_MOE_SPLIT=1
+
+# Model flags:
+--served-model-name qwen3-235b-a22b-strix \
+--max-model-len 262144 --max-num-seqs 4 --kv-cache-memory-bytes 34359738368 \
+--safetensors-load-strategy eager --enable-auto-tool-choice --tool-call-parser hermes \
+--speculative-config '{"model":"/path/to/Qwen3-235B-A22B-Instruct-2507-eagle3","num_speculative_tokens":1}'
+```
+</details>
+
+#### Option C: Using the Bundled Launcher Scripts
+Edit the model paths, venv path, and node IPs at the top of `scripts/strix_pair.sh` and `scripts/serve_hermes.sh` to match your machines, then launch/stop any profile in one command:
+
+```bash
+# Generic launcher (rank 0 API server + rank 1 headless peer via systemd-run)
+scripts/strix_pair.sh up /path/to/model [vllm serve args...]
 scripts/strix_pair.sh down
 
 # Preconfigured model profiles (ernie55 | qwen38 | glm53 | hy4 | ds41 | w4 | dwq)
@@ -141,6 +364,37 @@ scripts/serve_hermes.sh up hy4
 scripts/serve_hermes.sh up ds41
 scripts/serve_hermes.sh down
 ```
+
+---
+
+### Step 4: Test & Connect Clients
+
+Once `/health` returns `200 OK`, any OpenAI-compatible client (Open WebUI, Cline, Roo Code, Hermes, `dsh`, Python `openai` SDK) can connect to `http://127.0.0.1:8080/v1`:
+
+```bash
+# Check server health and active model name
+curl -sf http://127.0.0.1:8080/health && echo "OK"
+curl -s http://127.0.0.1:8080/v1/models
+
+# Run a quick streaming chat completion
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "ernie-5.5-flash-strix",
+    "messages": [{"role": "user", "content": "Write a 10-line Python LRU cache."}],
+    "temperature": 0.0,
+    "stream": true
+  }'
+```
+
+### Troubleshooting Checklist
+
+- **Always set `VLLM_ROCM_USE_AITER=0`** on `gfx1151` — AITER targets CDNA (`gfx942`/`gfx950`) and will fail or mis-select kernels on RDNA 3.5.
+- **Check USB4 stream permissions** (`ls -l /dev/tbstream*`) and make sure `GLOO_SOCKET_IFNAME` matches the LAN interface connecting both nodes.
+- **Long checkpoint loads:** pass `--distributed-timeout-seconds 7200 --cpu-distributed-timeout-seconds 7200` and `VLLM_STRIX_LOAD_CLONE=1` so multi-shard loads over `sshfs`/LAN don't time out or spike GTT memory.
+- **KV cache dtype:** use `--kv-cache-dtype auto` for ERNIE-5.5 (HCA requires `fp8_ds_mla`; `ernie55.py` automatically keeps DSA layers in BF16) and `--kv-cache-dtype bfloat16` for Qwen3.8, GLM-5.3, HY4-Flash, and Inkling 2.
+
+---
 
 ### Key Environment Variables
 
