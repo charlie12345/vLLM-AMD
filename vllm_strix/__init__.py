@@ -117,12 +117,67 @@ def _patch_weight_clone() -> None:
 
         dl.DefaultModelLoader.track_weights_loading = track_weights_loading
 
+    def _iter_remote_shards(remote_items):
+        import concurrent.futures
+        import urllib.request
+        import safetensors.torch as st
+        import torch
+        from vllm.logger import init_logger
+
+        st._TYPES.setdefault("F8_E8M0", torch.float8_e8m0fnu)
+        log = init_logger("vllm.strix.load")
+
+        def _fetch(url: str) -> bytes:
+            with urllib.request.urlopen(url, timeout=600) as resp:
+                return resp.read()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(_fetch, remote_items[0][1]) if remote_items else None
+            for idx, (fname, _url) in enumerate(remote_items):
+                data = fut.result()
+                if idx + 1 < len(remote_items):
+                    fut = pool.submit(_fetch, remote_items[idx + 1][1])
+                else:
+                    fut = None
+                log.info("strix load: remote shard %d/%d (%s, %.1f MiB)", idx + 1, len(remote_items), fname, len(data) / (1 << 20))
+                tensors = st.load(data)
+                del data
+                for name, t in tensors.items():
+                    yield name, t
+                del tensors
+                torch.cuda.empty_cache()
+
     def safetensors_weights_iterator(*args, **kwargs):
+        import json
         import torch
         from vllm.logger import init_logger
 
         log = init_logger("vllm.strix.load")
-        for i, (name, t) in enumerate(orig(*args, **kwargs)):
+        hf_files = args[0] if args else kwargs.get("hf_weights_files", [])
+        remote_map = {}
+        if hf_files:
+            rmap_path = os.path.join(os.path.dirname(os.path.abspath(hf_files[0])), ".strix_remote.json")
+            if os.path.isfile(rmap_path):
+                with open(rmap_path) as f:
+                    remote_map = json.load(f)
+
+        def _raw_iter():
+            if not remote_map:
+                yield from orig(*args, **kwargs)
+                return
+            local_files = [p for p in hf_files if os.path.basename(p) not in remote_map]
+            remote_items = [(os.path.basename(p), remote_map[os.path.basename(p)]) for p in hf_files if os.path.basename(p) in remote_map]
+            if local_files:
+                if args:
+                    yield from orig(local_files, *args[1:], **kwargs)
+                else:
+                    kw = dict(kwargs)
+                    kw["hf_weights_files"] = local_files
+                    yield from orig(**kw)
+            if remote_items:
+                yield from _iter_remote_shards(remote_items)
+
+        for i, (name, t) in enumerate(_raw_iter()):
             if skip_experts and ".mlp.experts." in name:
                 continue
             yield name, (t.clone() if (t.device.type == "cpu" and t.nbytes < (256 << 20)) else t)
@@ -134,8 +189,38 @@ def _patch_weight_clone() -> None:
 
     dl.safetensors_weights_iterator = safetensors_weights_iterator
 
-    # Filter safetensors shards when loading MTP draft models so rank 0 does not re-read
-    # the entire main checkpoint over sshfs just to pick out MTP / lm_head / embed_tokens.
+    # Avoid safe_open() on 0-byte remote HTTP placeholder shards inside vLLM's
+    # filter_safetensors_files_by_weight_name: consult model.safetensors.index.json instead.
+    from vllm.model_executor.model_loader import weight_utils as wu
+
+    orig_filter_st = getattr(dl, "filter_safetensors_files_by_weight_name", None)
+    if orig_filter_st is not None:
+        def _filter_st_remote_safe(hf_weights_files, is_unused_weight):
+            import json
+            from collections import defaultdict
+
+            if hf_weights_files:
+                base_dir = os.path.dirname(os.path.abspath(hf_weights_files[0]))
+                rmap_path = os.path.join(base_dir, ".strix_remote.json")
+                idx_path = os.path.join(base_dir, "model.safetensors.index.json")
+                if os.path.isfile(rmap_path) and os.path.isfile(idx_path):
+                    with open(idx_path) as f:
+                        wm = json.load(f).get("weight_map", {})
+                    by_shard = defaultdict(list)
+                    for k, shard in wm.items():
+                        by_shard[shard].append(k)
+                    kept = [
+                        p for p in hf_weights_files
+                        if not all(is_unused_weight(k) for k in by_shard.get(os.path.basename(p), ()))
+                    ]
+                    return kept if kept else hf_weights_files
+            return orig_filter_st(hf_weights_files, is_unused_weight)
+
+        dl.filter_safetensors_files_by_weight_name = _filter_st_remote_safe
+        wu.filter_safetensors_files_by_weight_name = _filter_st_remote_safe
+
+    # Filter safetensors shards when loading MTP / bundled DSpark draft models so neither rank
+    # re-reads all main checkpoint shards just to pick out draft / embed / lm_head tensors.
     orig_load = dl.DefaultModelLoader.load_weights
     orig_prep = dl.DefaultModelLoader._prepare_weights
 
@@ -149,11 +234,12 @@ def _patch_weight_clone() -> None:
     def _prepare_weights(self, *args, **kwargs):
         hf_folder, hf_weights_files, use_safetensors, index_file = orig_prep(self, *args, **kwargs)
         model = getattr(self, "_strix_loading_model", None)
+        mname = type(model).__name__ if model is not None else ""
         if (
             model is not None
             and use_safetensors
             and len(hf_weights_files) > 1
-            and type(model).__name__.endswith("MTP")
+            and (mname.endswith("MTP") or "DSpark" in mname)
         ):
             import json
             from vllm.logger import init_logger
@@ -167,7 +253,7 @@ def _patch_weight_clone() -> None:
                     mtp_start = getattr(model, "mtp_start_layer_idx", None)
                 need_shards = set()
                 for k, shard in wm.items():
-                    if ("mtp" in k or "embed_tokens" in k or "lm_head" in k or "shared_head" in k):
+                    if ("mtp" in k or "embed_tokens" in k or "lm_head" in k or "shared_head" in k or "multimax" in k):
                         need_shards.add(shard)
                     elif mtp_start is not None and ".layers." in k:
                         part = k.split(".layers.", 1)[1].split(".", 1)[0]
@@ -177,8 +263,8 @@ def _patch_weight_clone() -> None:
                     filtered = [p for p in hf_weights_files if os.path.basename(p) in need_shards]
                     if filtered:
                         init_logger("vllm.strix.load").info(
-                            "strix load: MTP shard filter kept %d/%d shards for %s",
-                            len(filtered), len(hf_weights_files), type(model).__name__,
+                            "strix load: draft shard filter kept %d/%d shards for %s",
+                            len(filtered), len(hf_weights_files), mname,
                         )
                         hf_weights_files = filtered
         return hf_folder, hf_weights_files, use_safetensors, index_file

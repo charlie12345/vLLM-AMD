@@ -15,6 +15,7 @@ DS41_DSPARK=/home/caf/models/DeepSeek-V4.1-Flash-1017-dspark
 HY4=/home/caf/models/Hy4-flash-FP8
 GLM53=/home/caf/models/GLM-5.3-Flash-NVFP4
 QWEN38=/home/caf/models/Qwen3.8-Flash-Next-FP8
+ERNIE55=/home/caf/models/ERNIE-5.5-Flash-Preview
 NAME=qwen3-235b-a22b-strix
 LOGDIR=/home/caf/vllm-strix/bench/serve
 mkdir -p "$LOGDIR"
@@ -123,6 +124,33 @@ case "${1:-}" in
       [ "$QWEN38_SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"mtp\",\"num_speculative_tokens\":$QWEN38_SPEC_K}'"
       [ -n "${QWEN38_PROF_DIR:-}" ] && ARGS="$ARGS --profiler-config '{\"profiler\":\"torch\",\"torch_profiler_dir\":\"$QWEN38_PROF_DIR\",\"torch_profiler_with_stack\":false,\"torch_profiler_activities\":[\"CUDA\"]}'"
       [ -n "${QWEN38_EXTRA_ARGS:-}" ] && ARGS="$ARGS $QWEN38_EXTRA_ARGS"
+    elif [ "$variant" = ernie55 ]; then
+      NAME=ernie-5.5-flash-strix
+      export VPY=/home/caf/vllm-main-venv/bin/python
+      # Lossless: keep native BF16 lm_head + MultiMax (ERNIE-5.5 uses only ~81 GiB weights/node).
+      export VLLM_STRIX_LMHEAD_W8=${ERNIE55_LMHEAD_W8:-0}
+      # 128 B row padding on K%4096==0 block-FP8 weights avoids MALL/DRAM aliasing (+30-48% GEMV).
+      export VLLM_STRIX_W8_PAD=${ERNIE55_W8_PAD:-1}
+      # BM=128 WMMA tile (cfg 3) measured 12% faster at 4K / 6% faster at 8K on ERNIE's 512E MXFP4 MoE.
+      export VLLM_STRIX_MOE_WMMA_CFG=${ERNIE55_MOE_CFG:-3}
+      export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=${ERNIE55_INDEXER_LOGITS_MB:-256}
+      export PYTORCH_HIP_ALLOC_CONF=${ERNIE55_HIP_ALLOC_CONF:-expandable_segments:True}
+      MODEL=$ERNIE55
+      # Start transient read-only HTTP shard servers on both nodes for split-NVMe loading (zero sshfs overhead).
+      if [ -f "$ERNIE55/.strix_remote.json" ]; then
+        systemctl --user stop strix-shard-http 2>/dev/null || true
+        systemd-run --user --unit=strix-shard-http --collect \
+          /usr/bin/python3 -m http.server 18999 --bind 192.168.68.68 -d /home/caf/models/ERNIE-5.5-Flash-Preview-part2 >/dev/null
+        ssh amd-halo 'systemctl --user stop strix-shard-http 2>/dev/null || true; systemd-run --user --unit=strix-shard-http --collect /usr/bin/python3 -m http.server 18999 --bind 192.168.68.67 -d /home/caf/models/ERNIE-5.5-Flash-Preview-part1 >/dev/null'
+      fi
+      ARGS="--served-model-name $NAME --dtype bfloat16 --kv-cache-dtype ${ERNIE55_KV_DTYPE:-auto} \
+--max-model-len ${ERNIE55_MAXLEN:-131072} --max-num-seqs ${ERNIE55_MAXSEQS:-2} --max-num-batched-tokens ${ERNIE55_MNBT:-4096} \
+--kv-cache-memory-bytes ${ERNIE55_KV_BYTES:-17179869184} \
+--safetensors-load-strategy ${ERNIE55_LOAD_STRAT:-eager} --trust-remote-code \
+--enable-auto-tool-choice --tool-call-parser ernie5 --reasoning-parser ernie5 --distributed-timeout-seconds 7200"
+      ERNIE55_SPEC_K=${ERNIE55_SPEC_K:-7}
+      [ "$ERNIE55_SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"dspark\",\"num_speculative_tokens\":$ERNIE55_SPEC_K}'"
+      [ -n "${ERNIE55_EXTRA_ARGS:-}" ] && ARGS="$ARGS $ERNIE55_EXTRA_ARGS"
     else
       mount_ro "$AWQ" || { log "sshfs mount failed"; exit 1; }
       export VLLM_STRIX_MOE_SPLIT=1
@@ -140,7 +168,11 @@ case "${1:-}" in
     # memory watchdog while loading (a load once grew GPU memory until the OOM killer hit Firefox)
     min_mem=30; [ "$variant" = ds41 ] || [ "$variant" = hy4 ] && min_mem=12
     for i in $(seq 3600); do
-      curl -sf localhost:8080/health >/dev/null && { log "up after ${i}s"; exit 0; }
+      if curl -sf localhost:8080/health >/dev/null; then
+        systemctl --user stop strix-shard-http 2>/dev/null || true
+        ssh amd-halo 'systemctl --user stop strix-shard-http 2>/dev/null || true' 2>/dev/null || true
+        log "up after ${i}s"; exit 0
+      fi
       systemctl --user is-active -q vllm-strix-r0 || { log "rank 0 exited; see $LOGDIR/serve-r0.log"; exit 1; }
       ma=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
       if [ "$ma" -lt "$min_mem" ]; then log "WATCHDOG: MemAvailable ${ma}G (<${min_mem}G), stopping pair"; TAG=serve LOGDIR=$LOGDIR scripts/strix_pair.sh down; exit 1; fi
@@ -149,6 +181,8 @@ case "${1:-}" in
     log "not up after an hour"; exit 1
     ;;
   down)
+    systemctl --user stop strix-shard-http 2>/dev/null || true
+    ssh amd-halo 'systemctl --user stop strix-shard-http 2>/dev/null || true' 2>/dev/null || true
     TAG=serve LOGDIR=$LOGDIR scripts/strix_pair.sh down
     log "stopped"
     ;;

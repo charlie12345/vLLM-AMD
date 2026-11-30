@@ -555,7 +555,7 @@ def _moe_mxfp4(
             return out
         inter = torch.empty((T * top_k, I), dtype=torch.float16, device=x.device)
         dp = (torch.empty((T * top_k, H), dtype=torch.float32, device=x.device)
-              if (MX_DEDUP and 2 <= T <= 8 and T * top_k <= 64) else None)
+              if (MX_DEDUP and 2 <= T <= 8 and T * top_k <= 96) else None)
         _C.moe_mxfp4(x.data_ptr(), x.stride(0), bf, ids.data_ptr(), tw.data_ptr(), _ptr(emap), T, top_k,
                      w13.data_ptr(), s13.data_ptr(), w2.data_ptr(), s2.data_ptr(), inter.data_ptr(), out.data_ptr(),
                      out.stride(0), 1 if bf else 0, I, H, limit, bf, _stream(), _ptr(dp), situ_beta, situ_linear_beta)

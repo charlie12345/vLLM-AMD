@@ -100,6 +100,15 @@ class StrixFp8BlockKernel(Fp8BlockScaledMMLinearKernel):
         super().process_weights_after_loading(layer)
         p = self._get_layer_params(layer)
         layer.strix_s = p.block_scale.detach().float().contiguous()
+        if os.environ.get("VLLM_STRIX_W8_PAD", "0") == "1":
+            w = p.weight.data
+            if w.dim() == 2 and w.shape[1] % 4096 == 0 and w.is_contiguous():
+                # Rows that are a multiple of 4 KiB alias the same DRAM/MALL channels in decode GEMV
+                # (1.3-1.5x faster on K=4096/8192); both w8_gemv and w8_dequant honour w.stride(0).
+                N, K = w.shape
+                padded = torch.empty((N, K + 128), dtype=w.dtype, device=w.device)
+                padded[:, :K].copy_(w)
+                setattr(layer, p.WEIGHT, torch.nn.Parameter(padded[:, :K], requires_grad=False))
 
     def apply_weights(self, layer, x, bias=None, **kwargs):
         w = self._get_layer_params(layer).weight
