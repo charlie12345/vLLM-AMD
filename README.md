@@ -156,7 +156,7 @@ You can run `vllm-strix` either via **Docker Compose (easiest — prebuilt ROCm 
    On startup, the container entrypoint (`docker/entrypoint.py`) auto-detects `/dev/tbstream0..3` and your LAN NIC, runs zero-SSH metadata sync (`scripts/strix_usb4_sync.py`, ~0.2s), and streams all missing `.safetensors` shards directly over dual USB4 at **`2.2–2.6 GiB/s`** (host-direct, zero GPU stalls).
    - **Single USB4 cable (`TP=2`):** `ROLE=head docker compose --profile 1cable up vllm-dual-1cable`
    - **Single machine (`TP=1`, no USB4 cables):** `docker compose --profile single up vllm-single`
-   - **Fast, clean updates:** The `Dockerfile` uses 3 layers — Base ROCm/PyTorch (~12 GiB), upstream `vllm` (~1.5 GiB), and `vllm-strix` (~15 MB). Updating `vllm-strix` only rebuilds/pulls the tiny ~15 MB top layer, while host-mounted `/models` and `/root/.cache/vllm` caches stay intact. Always update both nodes together (`docker compose pull && docker compose up -d`).
+   - **Slim runtime + fast updates:** The multi-stage `Dockerfile` strips the 5.4 GB `_rocm_sdk_devel` compiler toolchain from the final runtime image (**~2.5–3 GB compressed pull**) while keeping `vllm-strix` + `_C.so` in its own **~15 MB** top layer (~2s `docker compose pull` on plugin/kernel updates). Host-mounted `/models` and `/root/.cache/vllm` caches survive every update; always update both nodes together (`docker compose pull && docker compose up -d`).
 
 ---
 
