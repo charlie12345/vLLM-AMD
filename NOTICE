@@ -16,12 +16,16 @@ This product includes software developed by third parties:
    the upstream NOTICE, contributor list, and license text.
 
 -------------------------------------------------------------------------------
-2. GORGON Engine 2 / strix-halo-engine-lab (Apache License 2.0)
+2. Strix Engine / Strix Halo engine lab (Apache License 2.0)
    https://github.com/hyukudan/strix-halo-engine-lab
+   Author: hyukudan (and contributors)
    Consulted at commit f621ac403ed97de615ef619dd7b582671b062367
+   Licensed under the Apache License, Version 2.0 (see root LICENSE).
 
-   The USB4 tbstream wire contract used by csrc/usb4/ was learned from its
-   usb4_host transport. Files derived from or referencing it note so in their
+   The USB4 tbstream userspace wire contract used by csrc/usb4/ was learned
+   from its Apache-2.0 usb4_host transport (and pairs with mainline Linux
+   thunderbolt_stream; no GPL-2.0 kernel code from lab/direct_gpu_stream/kernel/
+   is used or included). Files referencing this contract note so in their
    headers.
 
 -------------------------------------------------------------------------------

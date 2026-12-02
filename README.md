@@ -657,7 +657,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 This plugin incorporates ideas and/or code patterns from the following open-source projects (see [NOTICE](NOTICE)):
 
 - **radiance / `libhalo`** (Deadcode and contributors, Apache-2.0): `gfx1151` FP8/WMMA kernel design and tuning methodology.
-- **GORGON Engine 2** (`strix-halo-engine-lab` / hyukudan, Apache-2.0): `tbstream` USB4 wire contract.
+- **Strix Engine (`strix-halo-engine-lab`)** ([hyukudan/strix-halo-engine-lab](https://github.com/hyukudan/strix-halo-engine-lab), Apache-2.0): `tbstream` USB4 userspace wire contract (`usb4_host`).
 - **ggml / `llama.cpp`** (ikawrakow and contributors, MIT): i-quant lookup grids (`csrc/kernels/iq_grids.h`).
 - **AngelSpec / Tencent** (Apache-2.0 / MIT TorchSpec headers): DFly2 speculative decoding reference.
 - **Baidu `vLLM-ERNIE`** (`baidu/vLLM-ERNIE`, Apache-2.0): upstream ERNIE-5.5-Flash model definitions bridged onto ROCm/`gfx1151` by `vllm_strix/ernie55.py`.

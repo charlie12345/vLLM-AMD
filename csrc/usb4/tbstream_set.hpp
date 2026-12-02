@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Host transport over the thunderbolt_stream character devices (/dev/tbstreamN).
 //
+// Wire contract & lifecycle informed by Strix Engine (hyukudan/strix-halo-engine-lab,
+// usb4_host transport, Apache-2.0; see NOTICE). Uses mainline Linux thunderbolt_stream
+// POSIX read()/write()/poll() only (no custom ioctls or kernel module code).
+//
 // The driver contract this relies on (drivers/thunderbolt/stream.c, host mode):
 //  - read()/write() are a plain byte stream per device; no ioctls, no mmap.
 //  - write() queues 4 KiB frames and returns without waiting for the peer to read; a frame
