@@ -51,6 +51,16 @@ PYBIND11_MODULE(_C, m) {
                       std::uintptr_t s) { c.swap(P(dst), P(src), bytes, S(s)); })
       .def("send", [](Channel& c, std::uintptr_t src, std::size_t bytes, std::uintptr_t s) { c.send(P(src), bytes, S(s)); })
       .def("recv", [](Channel& c, std::uintptr_t dst, std::size_t bytes, std::uintptr_t s) { c.recv(P(dst), bytes, S(s)); })
+      .def("host_send",
+           [](Channel& c, std::uintptr_t src, std::size_t bytes, std::uint64_t seq) {
+             py::gil_scoped_release nogil;
+             c.host_send(P(src), bytes, seq);
+           })
+      .def("host_recv",
+           [](Channel& c, std::uintptr_t dst, std::size_t bytes, std::uint64_t seq) {
+             py::gil_scoped_release nogil;
+             c.host_recv(P(dst), bytes, seq);
+           })
       .def("quiesce",
            [](Channel& c, int timeout_ms) {
              py::gil_scoped_release nogil;

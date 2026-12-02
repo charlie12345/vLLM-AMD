@@ -62,6 +62,11 @@ class Channel {
   void swap(void* dst, const void* src, std::size_t bytes, hipStream_t s);
   void send(const void* src, std::size_t bytes, hipStream_t s);
   void recv(void* dst, std::size_t bytes, hipStream_t s);
+  // Host-direct one-way transfer over the paired tbstreams (for weight loading):
+  // quiesces GPU ops and transfers plain CPU buffers directly without launching any GPU
+  // kernels or touching the GPU ring (prevents desktop compositor stalls during load).
+  void host_send(const void* src, std::size_t bytes, std::uint64_t seq);
+  void host_recv(void* dst, std::size_t bytes, std::uint64_t seq);
 
   bool quiesce(int timeout_ms);
   bool goodbye(int timeout_ms);  // stops the progress thread, then the stream goodbye barrier

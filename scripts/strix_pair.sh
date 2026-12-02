@@ -67,8 +67,15 @@ ${PYTORCH_TUNABLEOP_TUNING:+--setenv=PYTORCH_TUNABLEOP_TUNING=$PYTORCH_TUNABLEOP
 ${PYTORCH_TUNABLEOP_FILENAME:+--setenv=PYTORCH_TUNABLEOP_FILENAME=$PYTORCH_TUNABLEOP_FILENAME} \
 ${PYTORCH_TUNABLEOP_MAX_TUNING_DURATION_MS:+--setenv=PYTORCH_TUNABLEOP_MAX_TUNING_DURATION_MS=$PYTORCH_TUNABLEOP_MAX_TUNING_DURATION_MS} \
 ${VLLM_STRIX_HY4FLASH:+--setenv=VLLM_STRIX_HY4FLASH=$VLLM_STRIX_HY4FLASH} \
+${VLLM_STRIX_HY4_COMMUTATIVE_UP:+--setenv=VLLM_STRIX_HY4_COMMUTATIVE_UP=$VLLM_STRIX_HY4_COMMUTATIVE_UP} \
+${VLLM_STRIX_EAGLE3_DUMP_DIR:+--setenv=VLLM_STRIX_EAGLE3_DUMP_DIR=$VLLM_STRIX_EAGLE3_DUMP_DIR} \
 ${VLLM_STRIX_GLM53:+--setenv=VLLM_STRIX_GLM53=$VLLM_STRIX_GLM53} \
-${VLLM_STRIX_INKLING2:+--setenv=VLLM_STRIX_INKLING2=$VLLM_STRIX_INKLING2}"
+${VLLM_STRIX_INKLING2:+--setenv=VLLM_STRIX_INKLING2=$VLLM_STRIX_INKLING2} \
+${VLLM_STRIX_W4_DEDUP:+--setenv=VLLM_STRIX_W4_DEDUP=$VLLM_STRIX_W4_DEDUP} \
+${VLLM_STRIX_MOE_GU_LPR:+--setenv=VLLM_STRIX_MOE_GU_LPR=$VLLM_STRIX_MOE_GU_LPR} \
+${VLLM_STRIX_MOE_DN:+--setenv=VLLM_STRIX_MOE_DN=$VLLM_STRIX_MOE_DN} \
+${VLLM_STRIX_W4_PAD:+--setenv=VLLM_STRIX_W4_PAD=$VLLM_STRIX_W4_PAD} \
+${VLLM_STRIX_USB4_LOAD:+--setenv=VLLM_STRIX_USB4_LOAD=$VLLM_STRIX_USB4_LOAD}"
 }
 
 case "${1:-}" in
@@ -91,7 +98,9 @@ $(envs 192.168.68.67) -p StandardOutput=file:$LOGDIR/$TAG-r1.log -p StandardErro
 $VPY -m vllm.entrypoints.cli.main $common --node-rank 1 --headless"
     # R0_MEMMAX (e.g. 40G): cap the rank-0 unit's memory so an OOM during loading kills vLLM, not the
     # desktop session (2026-11-25: loading over sshfs OOM-killed a Firefox tab).
-    memcap=""; [ -n "${R0_MEMMAX:-}" ] && memcap="-p MemoryMax=$R0_MEMMAX -p MemorySwapMax=0"
+    # OOMScoreAdjust=500 + best-effort/6 IO keeps KDE/Wayland/journald responsive during 295 GiB loads.
+    memcap="-p OOMScoreAdjust=500 -p IOSchedulingClass=best-effort -p IOSchedulingPriority=6"
+    [ -n "${R0_MEMMAX:-}" ] && memcap="$memcap -p MemoryMax=$R0_MEMMAX -p MemorySwapMax=0"
     eval systemd-run --user --unit=vllm-strix-r0 --collect -p KillMode=mixed -p TimeoutStopSec=90 $memcap \
       $(envs "$MASTER") -p StandardOutput=file:$LOGDIR/$TAG-r0.log -p StandardError=file:$LOGDIR/$TAG-r0.log \
       $VPY -m vllm.entrypoints.cli.main $common --node-rank 0 --host 127.0.0.1 --port $PORT

@@ -703,6 +703,30 @@ void Channel::recv(void* dst, std::size_t bytes, hipStream_t s) {
   }
 }
 
+void Channel::host_send(const void* src, std::size_t bytes, std::uint64_t seq) {
+  check_healthy();
+  if (!quiesce(timeout_ms_)) {
+    fail("host_send: quiesce timed out");
+    check_healthy();
+  }
+  if (!streams_.send(src, bytes, seq, timeout_ms_)) {
+    fail(streams_.failed() ? streams_.error() : "host_send failed");
+    check_healthy();
+  }
+}
+
+void Channel::host_recv(void* dst, std::size_t bytes, std::uint64_t seq) {
+  check_healthy();
+  if (!quiesce(timeout_ms_)) {
+    fail("host_recv: quiesce timed out");
+    check_healthy();
+  }
+  if (!streams_.recv(dst, bytes, seq, timeout_ms_)) {
+    fail(streams_.failed() ? streams_.error() : "host_recv failed");
+    check_healthy();
+  }
+}
+
 // Wait until the progress thread has finished everything the GPU published.
 bool Channel::quiesce(int timeout_ms) {
   const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
