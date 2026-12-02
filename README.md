@@ -132,19 +132,28 @@ You can run `vllm-strix` either via **Docker Compose (easiest — prebuilt ROCm 
 
 Works on **Ubuntu, Fedora, Arch/CachyOS, Debian, openSUSE, and Bazzite** (any distro on **Linux 7.2+** with `amdgpu` + `thunderbolt_stream`). `docker-compose.yml` already includes `security_opt: [label=disable]` for Fedora/SELinux hosts.
 
-1. **One-time host USB4 setup (run on BOTH machines):**
-   Loads mainline `thunderbolt_stream`, exposes `/dev/tbstream0..3`, installs persistent udev + systemd rules across reboots/kernel updates, and **auto-detects active firewalls** (`firewalld` on Fedora/openSUSE, `ufw` on Ubuntu/Debian, or warns on custom `nftables`/`iptables`) to open LAN rendezvous ports `29500–29501/tcp` (pass `--no-firewall` to skip):
+1. **One-time host setup & preflight check (run on BOTH machines):**
+   - **Unlock unified GPU memory (required on stock Linux):** Default Linux `ttm` caps GPU-accessible RAM at 50% of system RAM (only 64 GiB on 128 GiB Strix Halo / 96 GiB on 192 GiB Gorgon Halo). Add to `GRUB_CMDLINE_LINUX` (then regenerate GRUB & reboot):
+     - **192 GiB Gorgon Halo (`PRO 495+`):** `iommu=pt ttm.pages_limit=46137344 ttm.page_pool_size=46137344` *(176 GiB usable)*
+     - **128 GiB Strix Halo (`395+`):** `iommu=pt ttm.pages_limit=29360128 ttm.page_pool_size=29360128` *(112 GiB usable)*
+   - **Enable USB4 streams & verify everything:** Loads mainline `thunderbolt_stream`, exposes `/dev/tbstream0..3`, installs persistent udev + systemd rules across reboots/kernel updates, and **auto-detects active firewalls** (`firewalld` on Fedora/openSUSE, `ufw` on Ubuntu/Debian, or warns on custom `nftables`/`iptables`) to open LAN rendezvous ports `29500–29501/tcp` (pass `--no-firewall` to skip):
    ```bash
    git clone https://github.com/charlie12345/vLLM-AMD.git vllm-strix
    cd vllm-strix
    sudo ./scripts/usb4_setup.sh --install-service
+   ./scripts/strix_doctor.sh --peer <PEER_LAN_IP>
    ```
 2. **Download a model on ONE node (or split shards across both drives):**
-   You do **not** need to copy the model to both machines, configure SSH keys, or set up `sshfs`/NFS. Just put the checkpoint (or half of its `.safetensors` shards) under your `MODELS_DIR` on either machine.
+   You do **not** need to copy the model to both machines, configure SSH keys, set up `sshfs`/NFS, or even install Python/`hf` on the host — you can download directly via the container image:
+   ```bash
+   # Example (run on ONE node — the other node streams weights over dual USB4 automatically):
+   docker compose run --rm --entrypoint hf vllm-dual download Qwen/Qwen3.8-Flash-Next-FP8 --local-dir /models/Qwen3.8-Flash-Next-FP8
+   ```
 3. **Configure `.env` and start both nodes:**
    ```bash
    cp .env.example .env
    # Edit .env on both machines: set MODELS_DIR, MASTER_ADDR (Node 0 IP), PROFILE, MODEL_PATH
+   # (KV_CACHE_GB=auto automatically trims >=16 GiB profiles to 8 GiB on 128 GiB Strix Halo)
 
    # Build locally (or `docker compose pull` once published to GHCR):
    docker compose build

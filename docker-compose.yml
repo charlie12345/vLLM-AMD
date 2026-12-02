@@ -45,6 +45,7 @@ x-vllm-common: &vllm-common
     LAN_NIC: ${LAN_NIC:-}
     PORT: ${PORT:-8080}
     API_HOST: ${API_HOST:-0.0.0.0}
+    KV_CACHE_GB: ${KV_CACHE_GB:-auto}
     USB4_SYNC: ${USB4_SYNC:-1}
     VLLM_STRIX_USB4_LOAD: ${VLLM_STRIX_USB4_LOAD:-1}
     EXTRA_ARGS: ${EXTRA_ARGS:-}

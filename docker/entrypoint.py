@@ -14,6 +14,7 @@ Environment variables:
   LAN_NIC        : Optional GLOO_SOCKET_IFNAME (auto-detected from route to MASTER_ADDR if unset)
   PORT           : API server port on head/single (default: 8080)
   API_HOST       : API server bind host on head/single (default: 0.0.0.0)
+  KV_CACHE_GB    : KV cache size in GiB, or 'auto' (default: auto-trims >=16 GiB profiles to 8 GiB on 128 GiB Strix Halo)
   USB4_SYNC      : 1 (default) to auto-sync metadata & stage USB4 shard loading before launch
   EXTRA_ARGS     : Additional raw `vllm serve` CLI flags
 """
@@ -184,6 +185,42 @@ PROFILES: dict[str, dict] = {
 }
 
 
+def _total_ram_gib() -> float:
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) / (1024 * 1024)
+    except OSError:
+        pass
+    return 0.0
+
+
+def _apply_kv_cache_sizing(vllm_args: list[str], kv_env: str) -> None:
+    """Honor explicit KV_CACHE_GB or auto-trim >=16 GiB defaults to 8 GiB on 128 GiB Strix Halo."""
+    kv_env = kv_env.strip().lower()
+    idx = vllm_args.index("--kv-cache-memory-bytes") if "--kv-cache-memory-bytes" in vllm_args else -1
+    if kv_env and kv_env != "auto":
+        nbytes = str(int(float(kv_env) * (1 << 30)))
+        if idx >= 0 and idx + 1 < len(vllm_args):
+            vllm_args[idx + 1] = nbytes
+        else:
+            vllm_args += ["--kv-cache-memory-bytes", nbytes]
+        print(f"[strix-docker] KV cache set via KV_CACHE_GB={kv_env} ({nbytes} bytes)", flush=True)
+        return
+    ram_gib = _total_ram_gib()
+    if 0 < ram_gib < 150.0 and idx >= 0 and idx + 1 < len(vllm_args):
+        cur_bytes = int(vllm_args[idx + 1])
+        if cur_bytes >= (16 << 30):
+            trimmed = str(8 << 30)
+            vllm_args[idx + 1] = trimmed
+            print(
+                f"[strix-docker] detected {ram_gib:.0f} GiB host RAM (<150 GiB): "
+                f"auto-trimmed --kv-cache-memory-bytes from {cur_bytes >> 30} GiB -> 8 GiB (override with KV_CACHE_GB)",
+                flush=True,
+            )
+
+
 def _detect_nic_and_ip(target_ip: str) -> tuple[str | None, str | None]:
     """Detect local LAN interface name and source IP used to reach target_ip."""
     try:
@@ -253,6 +290,7 @@ def main() -> int:
         vllm_args += ["--served-model-name", served_name]
 
     vllm_args += list(prof["args"])
+    _apply_kv_cache_sizing(vllm_args, os.environ.get("KV_CACHE_GB", "auto"))
     if draft_path and prof.get("spec_template"):
         vllm_args += ["--speculative-config", prof["spec_template"].format(draft=draft_path)]
 
