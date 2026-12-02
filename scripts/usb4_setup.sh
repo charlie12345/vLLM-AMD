@@ -4,15 +4,17 @@
 # Run on BOTH Strix/Gorgon Halo machines connected by 1 or 2 USB4 / Thunderbolt 4 cables.
 #
 # Usage:
-#   sudo ./scripts/usb4_setup.sh                      # bring up /dev/tbstream* now
-#   sudo ./scripts/usb4_setup.sh --user "$USER"       # also chown devices to $USER
-#   sudo ./scripts/usb4_setup.sh --install-service    # persist across reboots & kernel updates
+#   sudo ./scripts/usb4_setup.sh                                   # bring up /dev/tbstream* now
+#   sudo ./scripts/usb4_setup.sh --user "$USER"                    # also chown devices to $USER
+#   sudo ./scripts/usb4_setup.sh --install-service                 # persist across reboots & kernel updates
+#   sudo ./scripts/usb4_setup.sh --install-service --open-firewall # also open LAN TCP 29500-29501 (Fedora/Ubuntu)
 set -euo pipefail
 
 STREAMS_PER_CABLE=2
 OWNER_USER="${SUDO_USER:-}"
 OWNER_GROUP="render"
 INSTALL_SERVICE=0
+OPEN_FIREWALL=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -20,8 +22,9 @@ while [ $# -gt 0 ]; do
     --group) OWNER_GROUP="$2"; shift 2 ;;
     --streams-per-cable) STREAMS_PER_CABLE="$2"; shift 2 ;;
     --install-service) INSTALL_SERVICE=1; shift ;;
+    --open-firewall) OPEN_FIREWALL=1; shift ;;
     -h|--help)
-      sed -n '3,9p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '3,10p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -121,4 +124,18 @@ EOF
   systemctl daemon-reload
   systemctl enable strix-usb4-streams.service
   echo "Installed persistent udev rule (/etc/udev/rules.d/99-tbstream.rules) and systemd service (strix-usb4-streams.service)."
+fi
+
+# 5. Optional: open LAN rendezvous & zero-SSH sync ports (TCP 29500-29501) on firewalld / ufw
+if [ "$OPEN_FIREWALL" -eq 1 ]; then
+  if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active -q firewalld; then
+    firewall-cmd --add-port=29500-29501/tcp --permanent
+    firewall-cmd --reload
+    echo "Opened TCP 29500-29501 in firewalld (Fedora/RHEL/openSUSE)."
+  elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    ufw allow 29500:29501/tcp
+    echo "Opened TCP 29500-29501 in ufw (Ubuntu/Debian)."
+  else
+    echo "No active firewalld/ufw detected; skipping firewall rule."
+  fi
 fi

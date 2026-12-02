@@ -128,14 +128,16 @@ Lifecycle guarantees (to avoid AMD v1 USB4 NHI hangs): open each stream once, re
 
 You can run `vllm-strix` either via **Docker Compose (easiest — prebuilt ROCm + PyTorch + vLLM + `gfx1151` kernels, zero SSH keys, automatic USB4 model sync)** or as a **native Python vLLM plugin** in your existing virtualenv.
 
-### Quick Start with Docker (Recommended for Dual-USB4 `TP=2`)
+### Quick Start with Docker / Podman (Recommended for Dual-USB4 `TP=2`)
+
+Works on **Ubuntu, Fedora, Arch/CachyOS, Debian, openSUSE, and Bazzite** (any distro on **Linux 7.2+** with `amdgpu` + `thunderbolt_stream`). `docker-compose.yml` already includes `security_opt: [label=disable]` for Fedora/SELinux hosts.
 
 1. **One-time host USB4 setup (run on BOTH machines):**
-   Mainline Linux 7.2+ includes `thunderbolt_stream` (`CONFIG_USB4_STREAM=m`). Run the bundled setup script once per node to expose `/dev/tbstream0..3` and persist across reboots & kernel updates:
+   Loads mainline `thunderbolt_stream`, exposes `/dev/tbstream0..3`, installs persistent udev + systemd rules across reboots/kernel updates, and opens LAN rendezvous ports `29500–29501/tcp` if `firewalld` (Fedora) or `ufw` (Ubuntu) is active:
    ```bash
    git clone https://github.com/charlie12345/vLLM-AMD.git vllm-strix
    cd vllm-strix
-   sudo ./scripts/usb4_setup.sh --install-service
+   sudo ./scripts/usb4_setup.sh --install-service --open-firewall
    ```
 2. **Download a model on ONE node (or split shards across both drives):**
    You do **not** need to copy the model to both machines, configure SSH keys, or set up `sshfs`/NFS. Just put the checkpoint (or half of its `.safetensors` shards) under your `MODELS_DIR` on either machine.
@@ -153,6 +155,7 @@ You can run `vllm-strix` either via **Docker Compose (easiest — prebuilt ROCm 
    # Terminal on Node 1 (headless peer):
    ROLE=worker docker compose up
    ```
+   *(Using **Podman** on Fedora instead of Docker? Swap `docker compose` for `podman compose`, or with rootless `podman run` add `--security-opt label=disable --group-add=keep-groups`.)*
    On startup, the container entrypoint (`docker/entrypoint.py`) auto-detects `/dev/tbstream0..3` and your LAN NIC, runs zero-SSH metadata sync (`scripts/strix_usb4_sync.py`, ~0.2s), and streams all missing `.safetensors` shards directly over dual USB4 at **`2.2–2.6 GiB/s`** (host-direct, zero GPU stalls).
    - **Single USB4 cable (`TP=2`):** `ROLE=head docker compose --profile 1cable up vllm-dual-1cable`
    - **Single machine (`TP=1`, no USB4 cables):** `docker compose --profile single up vllm-single`

@@ -21,6 +21,7 @@ x-vllm-common: &vllm-common
   oom_score_adj: 500
   security_opt:
     - seccomp=unconfined
+    - label=disable  # allows Fedora/RHEL/Bazzite SELinux hosts to access /models & /dev/tbstream*
   group_add:
     - video
     - render
