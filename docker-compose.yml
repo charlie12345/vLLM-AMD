@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: Apache-2.0
+# Docker Compose for AMD Strix Halo / Gorgon Halo (gfx1151).
+#
+# Quick start (dual-USB4 TP=2):
+#   1. Once per host:  sudo ./scripts/usb4_setup.sh --install-service
+#   2. Copy .env.example -> .env and set MASTER_ADDR, PROFILE, MODEL_PATH
+#   3. On Node 0:      ROLE=head   docker compose up
+#   4. On Node 1:      ROLE=worker docker compose up
+#
+# Single-node TP=1 (no USB4 cables needed):
+#   docker compose --profile single up vllm-single
+
+x-vllm-common: &vllm-common
+  image: ${STRIX_IMAGE:-ghcr.io/charlie12345/vllm-amd:gfx1151}
+  build:
+    context: .
+    dockerfile: Dockerfile
+  network_mode: host
+  ipc: host
+  stop_grace_period: 90s
+  oom_score_adj: 500
+  security_opt:
+    - seccomp=unconfined
+  group_add:
+    - video
+    - render
+  ulimits:
+    memlock:
+      soft: -1
+      hard: -1
+  volumes:
+    - ${MODELS_DIR:-./models}:/models
+    - ${VLLM_CACHE_DIR:-./cache/vllm}:/root/.cache/vllm
+    - ${HF_CACHE_DIR:-./cache/hf}:/root/.cache/huggingface
+  environment:
+    ROLE: ${ROLE:-head}
+    PROFILE: ${PROFILE:-glm53reap}
+    MODEL_PATH: ${MODEL_PATH:-/models/GLM-5.3-REAP25-MLX-4bit}
+    DRAFT_MODEL_PATH: ${DRAFT_MODEL_PATH:-/models/GLM-5.3-DSpark}
+    SERVED_NAME: ${SERVED_NAME:-}
+    MASTER_ADDR: ${MASTER_ADDR:-192.168.1.100}
+    MASTER_PORT: ${MASTER_PORT:-29500}
+    HOST_IP: ${HOST_IP:-}
+    LAN_NIC: ${LAN_NIC:-}
+    PORT: ${PORT:-8080}
+    API_HOST: ${API_HOST:-0.0.0.0}
+    USB4_SYNC: ${USB4_SYNC:-1}
+    VLLM_STRIX_USB4_LOAD: ${VLLM_STRIX_USB4_LOAD:-1}
+    EXTRA_ARGS: ${EXTRA_ARGS:-}
+
+services:
+  # Default: Dual-USB4 TP=2 (2 cables -> /dev/tbstream0..3)
+  vllm-dual:
+    <<: *vllm-common
+    container_name: vllm-strix-dual
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+      - /dev/tbstream0:/dev/tbstream0
+      - /dev/tbstream1:/dev/tbstream1
+      - /dev/tbstream2:/dev/tbstream2
+      - /dev/tbstream3:/dev/tbstream3
+
+  # Optional: Single USB4 cable TP=2 (1 cable -> /dev/tbstream0..1)
+  vllm-dual-1cable:
+    <<: *vllm-common
+    profiles: ["1cable"]
+    container_name: vllm-strix-dual-1cable
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+      - /dev/tbstream0:/dev/tbstream0
+      - /dev/tbstream1:/dev/tbstream1
+
+  # Optional: Single-node TP=1 (no USB4 cables required)
+  vllm-single:
+    <<: *vllm-common
+    profiles: ["single"]
+    container_name: vllm-strix-single
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    environment:
+      ROLE: single
+      PROFILE: ${PROFILE:-inkling2}
+      MODEL_PATH: ${MODEL_PATH:-/models/Inkling-2-Mini}
+      DRAFT_MODEL_PATH: ${DRAFT_MODEL_PATH:-}
+      SERVED_NAME: ${SERVED_NAME:-}
+      PORT: ${PORT:-8080}
+      API_HOST: ${API_HOST:-0.0.0.0}
+      EXTRA_ARGS: ${EXTRA_ARGS:-}

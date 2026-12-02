@@ -126,6 +126,42 @@ Lifecycle guarantees (to avoid AMD v1 USB4 NHI hangs): open each stream once, re
 
 ## Installation & Usage Guide
 
+You can run `vllm-strix` either via **Docker Compose (easiest — prebuilt ROCm + PyTorch + vLLM + `gfx1151` kernels, zero SSH keys, automatic USB4 model sync)** or as a **native Python vLLM plugin** in your existing virtualenv.
+
+### Quick Start with Docker (Recommended for Dual-USB4 `TP=2`)
+
+1. **One-time host USB4 setup (run on BOTH machines):**
+   Mainline Linux 7.2+ includes `thunderbolt_stream` (`CONFIG_USB4_STREAM=m`). Run the bundled setup script once per node to expose `/dev/tbstream0..3` and persist across reboots & kernel updates:
+   ```bash
+   git clone https://github.com/charlie12345/vLLM-AMD.git vllm-strix
+   cd vllm-strix
+   sudo ./scripts/usb4_setup.sh --install-service
+   ```
+2. **Download a model on ONE node (or split shards across both drives):**
+   You do **not** need to copy the model to both machines, configure SSH keys, or set up `sshfs`/NFS. Just put the checkpoint (or half of its `.safetensors` shards) under your `MODELS_DIR` on either machine.
+3. **Configure `.env` and start both nodes:**
+   ```bash
+   cp .env.example .env
+   # Edit .env on both machines: set MODELS_DIR, MASTER_ADDR (Node 0 IP), PROFILE, MODEL_PATH
+
+   # Build locally (or `docker compose pull` once published to GHCR):
+   docker compose build
+
+   # Terminal on Node 0 (API server on :8080):
+   ROLE=head docker compose up
+
+   # Terminal on Node 1 (headless peer):
+   ROLE=worker docker compose up
+   ```
+   On startup, the container entrypoint (`docker/entrypoint.py`) auto-detects `/dev/tbstream0..3` and your LAN NIC, runs zero-SSH metadata sync (`scripts/strix_usb4_sync.py`, ~0.2s), and streams all missing `.safetensors` shards directly over dual USB4 at **`2.2–2.6 GiB/s`** (host-direct, zero GPU stalls).
+   - **Single USB4 cable (`TP=2`):** `ROLE=head docker compose --profile 1cable up vllm-dual-1cable`
+   - **Single machine (`TP=1`, no USB4 cables):** `docker compose --profile single up vllm-single`
+   - **Fast, clean updates:** The `Dockerfile` uses 3 layers — Base ROCm/PyTorch (~12 GiB), upstream `vllm` (~1.5 GiB), and `vllm-strix` (~15 MB). Updating `vllm-strix` only rebuilds/pulls the tiny ~15 MB top layer, while host-mounted `/models` and `/root/.cache/vllm` caches stay intact. Always update both nodes together (`docker compose pull && docker compose up -d`).
+
+---
+
+### Native / Bare-Metal Install
+
 `vllm-strix` is a standard vLLM plugin — once built and installed into your vLLM Python environment, `vllm serve` automatically activates it on `gfx1151` without modifying vLLM's core source files.
 
 ### Prerequisites
@@ -231,24 +267,12 @@ Models larger than one machine's memory (176B–400B+ parameters) run across **t
 1. Connect **2 × USB4 / Thunderbolt 4 cables** directly between Node 0 and Node 1 (cable order doesn't matter — `vllm-strix` exchanges hellos and auto-remaps crossed cables).
 2. Connect both machines to the same LAN (used only for initial Gloo control-plane rendezvous, not token-generation collectives).
 3. **Kernel support (Linux 7.2+ / 7.3 / 7.4-rc):** Mainline Linux already includes the `thunderbolt_stream` driver (`USB4STREAM`, merged in **Linux 7.2** and included in **7.3** and **7.4-rc**). Because `vllm-strix` uses pure POSIX `read()`/`write()`/`poll()` with **zero custom ioctls**, no custom kernel patch is required — just make sure your kernel has `CONFIG_USB4_STREAM=m` and `CONFIG_USB4_CONFIGFS=y` enabled. *(Optional: custom `perfopt-usb4s` builds add extra tuning knobs like `rx_napi`, `spin_us`, and `contig_buffers` for lower tail latency, but stock mainline 7.2–7.4-rc works out of the box.)*
-4. Load `thunderbolt_stream` and create 2 stream endpoints per cable via configfs on **both** machines (or configure via Intel [`tbtools`](https://github.com/intel/tbtools)):
+4. Load `thunderbolt_stream` and create 2 stream endpoints per cable via `scripts/usb4_setup.sh` on **both** machines (or configure manually via configfs / Intel [`tbtools`](https://github.com/intel/tbtools)):
    ```bash
-   # Run on BOTH Node 0 and Node 1:
-   sudo modprobe thunderbolt_stream
-
-   # Confirm both USB4 cables appear as peer stream services (e.g. 0-2.1 and 1-2.1):
-   ls /sys/kernel/config/thunderbolt/stream/
-
-   # Create two stream endpoints per cable -> exposes /dev/tbstream0..3:
-   for svc in /sys/kernel/config/thunderbolt/stream/*; do
-     sudo mkdir -p "$svc/data0" "$svc/data1"
-   done
-
-   # Grant your user read/write access and verify all 4 devices exist:
-   sudo chown "$USER:$USER" /dev/tbstream0 /dev/tbstream1 /dev/tbstream2 /dev/tbstream3
-   ls -l /dev/tbstream0 /dev/tbstream1 /dev/tbstream2 /dev/tbstream3
+   # Run on BOTH Node 0 and Node 1 (add --install-service to persist across reboots & kernel upgrades):
+   sudo ./scripts/usb4_setup.sh --user "$USER" --install-service
    ```
-   *(Testing with 1 USB4 cable instead of 2? Create `data0`/`data1` on the single cable and export `VLLM_STRIX_USB4_DEVICES=/dev/tbstream0,/dev/tbstream1` on both nodes.)*
+   *(Testing with 1 USB4 cable instead of 2? `usb4_setup.sh` creates `/dev/tbstream0..1` automatically; export `VLLM_STRIX_USB4_DEVICES=/dev/tbstream0,/dev/tbstream1` on both nodes.)*
 
 ##### 2. Make the Model Files Accessible on Both Machines
 Both nodes load their TP=2 shard from the same model directory path. Choose whichever fits your storage:
@@ -256,18 +280,21 @@ Both nodes load their TP=2 shard from the same model directory path. Choose whic
 - **Method 1 — Direct Dual-USB4 Model Loading (Recommended, Default — `2.2–2.6 GiB/s`, zero `sshfs`/NFS, zero GPU stalls):**
   Keep **one copy** of the model on a single machine (or **split** large 300+ GiB checkpoints across both NVMe drives). `vllm-strix` automatically streams every missing `.safetensors` shard directly over the paired `/dev/tbstream0..3` USB4 cables from CPU memory (`Channel::host_send` / `host_recv`, enabled by default via `VLLM_STRIX_USB4_LOAD=1`) while dropping read-once pages via `POSIX_FADV_DONTNEED` so desktop UI and swap stay completely untouched. It has **zero impact on inference USB4 streams** (runs only during weight loading, then hands the paired channels straight back to HIP-graph collectives).
 
-  Use the bundled one-command helper `scripts/usb4_link_model.py`:
+  Use either **zero-SSH automatic sync** (`scripts/strix_usb4_sync.py`, run automatically by Docker Compose) or the one-shot SSH helper (`scripts/usb4_link_model.py`):
   ```bash
-  # Option 1A — Single copy on Node 1 (run ONCE on Node 0):
-  # Copies only ~15 MB of config/tokenizer JSONs, creates 0-byte shard placeholders + .strix_remote.json.
-  # Node 1 stays untouched and streams all shards to Node 0 over dual USB4 at ~2.5 GiB/s!
+  # Option 1A — Zero-SSH automatic sync (works for BOTH single-copy and split-NVMe, run on both nodes before vllm serve):
+  # Node 0:
+  python3 scripts/strix_usb4_sync.py --node-rank 0 --master-addr <NODE0_IP> --dir /path/to/models/GLM-5.3-REAP25-MLX-4bit
+  # Node 1:
+  python3 scripts/strix_usb4_sync.py --node-rank 1 --master-addr <NODE0_IP> --dir /path/to/models/GLM-5.3-REAP25-MLX-4bit
+
+  # Option 1B — One-shot SSH staging (single copy on Node 1 -> run ONCE on Node 0):
   python3 scripts/usb4_link_model.py \
     --peer node1 \
     --remote-dir /path/to/models/Qwen3.8-Flash-Next-FP8 \
     --local-dir  /path/to/models/Qwen3.8-Flash-Next-FP8
 
-  # Option 1B — Split across BOTH NVMe drives (e.g. 295 GiB GLM-5.3 REAP25: shards 1-20 on Node 1, shards 21-30 on Node 0):
-  # Assembles unified symlink + placeholder + .strix_remote.json dirs on BOTH nodes automatically:
+  # Option 1C — One-shot SSH staging for split-NVMe (shards 1-20 on Node 1, shards 21-30 on Node 0):
   python3 scripts/usb4_link_model.py \
     --peer node1 \
     --remote-dir       /path/to/models/GLM-5.3-REAP25-part1 \

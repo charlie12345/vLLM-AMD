@@ -96,6 +96,94 @@ def _patch_deepseek_v32_indexer() -> None:
     logger.info("vllm_strix: patched SparseAttnIndexer.forward_hip for gfx1151")
 
 
+def _patch_sparse_mla_adaptive_verification() -> None:
+    """Enable Adaptive Verification (e.g. DSpark k=8) on ROCM_AITER_MLA_SPARSE +
+    DeepseekV32IndexerBackend on stock upstream vLLM without patching vLLM core."""
+    try:
+        from vllm.platforms import current_platform
+        from vllm.v1.attention.backend import AttentionCGSupport
+        from vllm.v1.attention.backends.mla import indexer as dsa_idx
+        from vllm.v1.attention.backends.mla import rocm_aiter_mla_sparse as rms
+    except ImportError:
+        return
+
+    # 1. DeepseekV32IndexerBackend: allow device/CPU query-len mismatch on ROCm
+    idx_cls = getattr(dsa_idx, "DeepseekV32IndexerBackend", None)
+    if idx_cls is not None and not getattr(idx_cls, "_strix_adaptive_ver", False):
+        orig_idx_sup = idx_cls.supports_device_cpu_query_lens_mismatch.__func__
+
+        @classmethod  # type: ignore[misc]
+        def _idx_supports_mismatch(cls) -> bool:
+            return bool(current_platform.is_rocm() or orig_idx_sup(cls))
+
+        idx_cls.supports_device_cpu_query_lens_mismatch = _idx_supports_mismatch
+        idx_cls._strix_adaptive_ver = True  # type: ignore[attr-defined]
+
+    # 2. ROCMAiterMLASparseBackend: allow device/CPU query-len mismatch
+    be_cls = getattr(rms, "ROCMAiterMLASparseBackend", None)
+    if be_cls is not None and not getattr(be_cls, "_strix_adaptive_ver", False):
+        be_cls.supports_device_cpu_query_lens_mismatch = classmethod(lambda cls: True)
+        be_cls._strix_adaptive_ver = True  # type: ignore[attr-defined]
+
+    # 3. ROCMAiterMLASparseMetadataBuilder: FULL cudagraph + GPU-side req_id_per_token
+    mb_cls = getattr(rms, "ROCMAiterMLASparseMetadataBuilder", None)
+    if mb_cls is not None and not getattr(mb_cls, "_strix_adaptive_ver", False):
+        @classmethod  # type: ignore[misc]
+        def _get_cg_support(cls, vllm_config, kv_cache_spec):
+            spec_cfg = vllm_config.speculative_config
+            if (
+                spec_cfg is not None
+                and getattr(spec_cfg, "enable_adaptive_verification", False)
+                and vllm_config.parallel_config.decode_context_parallel_size == 1
+            ):
+                return AttentionCGSupport.ALWAYS
+            return cls._cudagraph_support
+
+        @classmethod  # type: ignore[misc]
+        def _get_varlen_max_qlen(cls, vllm_config, kv_cache_spec):
+            spec_cfg = vllm_config.speculative_config
+            if (
+                spec_cfg is not None
+                and getattr(spec_cfg, "enable_adaptive_verification", False)
+                and vllm_config.parallel_config.decode_context_parallel_size == 1
+            ):
+                return 1 + vllm_config.num_speculative_tokens
+            return None
+
+        orig_build = mb_cls.build
+
+        @wraps(orig_build)
+        def _build_adaptive(self, common_prefix_len, common_attn_metadata, fast_build: bool = False):
+            meta = orig_build(self, common_prefix_len, common_attn_metadata, fast_build=fast_build)
+            spec_cfg = self.vllm_config.speculative_config
+            dcp = self.vllm_config.parallel_config.decode_context_parallel_size > 1
+            if (
+                spec_cfg is not None
+                and getattr(spec_cfg, "enable_adaptive_verification", False)
+                and not dcp
+                and getattr(meta, "num_prefills", 0) == 0
+                and getattr(meta, "decode", None) is not None
+            ):
+                num_reqs = int(common_attn_metadata.num_reqs)
+                num_tokens = int(common_attn_metadata.num_actual_tokens)
+                if num_tokens > 0 and num_reqs > 0:
+                    q_end = common_attn_metadata.query_start_loc[1 : num_reqs + 1]
+                    row_ids = torch.arange(num_tokens, device=self.device, dtype=torch.int32)
+                    req_ids_gpu = (
+                        (row_ids[:, None] >= q_end[None, :])
+                        .sum(dim=1, dtype=torch.int32)
+                        .clamp(max=max(0, num_reqs - 1))
+                    )
+                    self.req_id_per_token_buffer[:num_tokens].copy_(req_ids_gpu)
+            return meta
+
+        mb_cls.get_cudagraph_support = _get_cg_support
+        mb_cls.get_varlen_cudagraph_max_query_len = _get_varlen_max_qlen
+        mb_cls.build = _build_adaptive
+        mb_cls._strix_adaptive_ver = True  # type: ignore[attr-defined]
+        logger.info("vllm_strix: enabled Adaptive Verification runtime patch on ROCM_AITER_MLA_SPARSE")
+
+
 def _patch_deepseek_v32_mlx4_loader() -> None:
     """Enable zero-copy MLX-4bit loading on DeepseekV32ForCausalLM / DeepseekV32Model."""
     try:
@@ -308,5 +396,6 @@ def register() -> None:
     if _REGISTERED or os.environ.get("VLLM_STRIX_GLM53_REAP", "1") == "0":
         return
     _patch_deepseek_v32_indexer()
+    _patch_sparse_mla_adaptive_verification()
     _patch_deepseek_v32_mlx4_loader()
     _REGISTERED = True

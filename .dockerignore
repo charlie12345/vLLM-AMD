@@ -1,0 +1,13 @@
+.git
+.gitignore
+build/
+bench/
+__pycache__/
+*.pyc
+*.pyo
+*.so
+*.o
+*.log
+.env
+models/
+cache/
