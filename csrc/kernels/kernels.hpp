@@ -44,6 +44,7 @@ struct MoeW4 {
   const std::uint8_t* z2 = nullptr;
   int zmode = 0;
   std::uint16_t* inter = nullptr;     // workspace [T*top_k][I]
+  float* down_part = nullptr;         // optional workspace f32 [T*top_k][H] for T>=2 expert dedup
   std::uint16_t* out = nullptr;       // [T][H]
   std::int64_t out_stride = 0;
   int I = 0, H = 0, G = 128;

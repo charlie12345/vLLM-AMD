@@ -14,8 +14,11 @@ DS41=/home/caf/models/DeepSeek-V4.1-Flash-1017-strix
 DS41_DSPARK=/home/caf/models/DeepSeek-V4.1-Flash-1017-dspark
 HY4=/home/caf/models/Hy4-flash-FP8
 GLM53=/home/caf/models/GLM-5.3-Flash-NVFP4
+GLM53REAP=/home/caf/models/GLM-5.3-REAP25-MLX-4bit
+GLM53REAP_DSPARK=/home/caf/models/GLM-5.3-DSpark
 QWEN38=/home/caf/models/Qwen3.8-Flash-Next-FP8
 ERNIE55=/home/caf/models/ERNIE-5.5-Flash-Preview
+LING31=/home/caf/models/LingSante-3.1-flash-MXFP4
 NAME=qwen3-235b-a22b-strix
 LOGDIR=/home/caf/vllm-strix/bench/serve
 mkdir -p "$LOGDIR"
@@ -107,6 +110,33 @@ case "${1:-}" in
       [ "$GLM53_SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"mtp\",\"num_speculative_tokens\":$GLM53_SPEC_K}'"
       [ -n "${GLM53_PROF_DIR:-}" ] && ARGS="$ARGS --profiler-config '{\"profiler\":\"torch\",\"torch_profiler_dir\":\"$GLM53_PROF_DIR\",\"torch_profiler_with_stack\":false,\"torch_profiler_activities\":[\"CUDA\"]}'"
       [ -n "${GLM53_EXTRA_ARGS:-}" ] && ARGS="$ARGS $GLM53_EXTRA_ARGS"
+    elif [ "$variant" = glm53reap ]; then
+      NAME=glm-5.3-reap25-strix
+      export VPY=/home/caf/vllm-main-venv/bin/python
+      # cfg 1 (BM=64/BN=64/BK=64) is 4.8x faster than cfg 3 on MLX-4bit (bfmt=7) 192E/top-8 prefill.
+      export VLLM_STRIX_MOE_WMMA_CFG=${GLM53REAP_MOE_CFG:-1}
+      export VLLM_STRIX_W4_DEDUP=${GLM53REAP_W4_DEDUP:-1}
+      export VLLM_STRIX_MOE_GU_LPR=${GLM53REAP_GU_LPR:-16}
+      export VLLM_STRIX_W4_PAD=${GLM53REAP_W4_PAD:-1}
+      export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=${GLM53REAP_INDEXER_LOGITS_MB:-256}
+      export PYTORCH_HIP_ALLOC_CONF=${GLM53REAP_HIP_ALLOC_CONF:-expandable_segments:True}
+      MODEL=$GLM53REAP
+      # Split-NVMe shards stream directly over dual USB4 (tbstream0..3); only start HTTP fallback if VLLM_STRIX_USB4_LOAD=0.
+      if [ "${VLLM_STRIX_USB4_LOAD:-1}" = 0 ] && [ -f "$GLM53REAP/.strix_remote.json" ]; then
+        systemctl --user stop strix-shard-http 2>/dev/null || true
+        systemd-run --user --unit=strix-shard-http --collect \
+          /usr/bin/python3 -m http.server 18999 --bind 192.168.68.68 -d /home/caf/models/GLM-5.3-REAP25-MLX-4bit-part2 >/dev/null
+        ssh amd-halo 'systemctl --user stop strix-shard-http 2>/dev/null || true; systemd-run --user --unit=strix-shard-http --collect /usr/bin/python3 -m http.server 18999 --bind 192.168.68.67 -d /home/caf/models/GLM-5.3-REAP25-MLX-4bit-part1 >/dev/null'
+      fi
+      ARGS="--served-model-name $NAME --dtype bfloat16 --kv-cache-dtype ${GLM53REAP_KV_DTYPE:-bfloat16} \
+--max-model-len ${GLM53REAP_MAXLEN:-65536} --max-num-seqs ${GLM53REAP_MAXSEQS:-2} --max-num-batched-tokens ${GLM53REAP_MNBT:-4096} \
+--kv-cache-memory-bytes ${GLM53REAP_KV_BYTES:-7851737088} \
+--attention-backend ROCM_AITER_MLA_SPARSE --safetensors-load-strategy ${GLM53REAP_LOAD_STRAT:-lazy} --trust-remote-code \
+--enable-auto-tool-choice --tool-call-parser glm47 --reasoning-parser glm47 --distributed-timeout-seconds 7200"
+      GLM53REAP_SPEC_K=${GLM53REAP_SPEC_K:-8}
+      GLM53REAP_DSPARK_ADAPTIVE=${GLM53REAP_DSPARK_ADAPTIVE:-true}
+      [ "$GLM53REAP_SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"dspark\",\"model\":\"$GLM53REAP_DSPARK\",\"num_speculative_tokens\":$GLM53REAP_SPEC_K,\"enable_adaptive_verification\":$GLM53REAP_DSPARK_ADAPTIVE}'"
+      [ -n "${GLM53REAP_EXTRA_ARGS:-}" ] && ARGS="$ARGS $GLM53REAP_EXTRA_ARGS"
     elif [ "$variant" = qwen38 ]; then
       mount_ro "$QWEN38" || { log "sshfs mount (qwen38) failed"; exit 1; }
       NAME=qwen3.8-flash-next-strix
@@ -136,8 +166,8 @@ case "${1:-}" in
       export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=${ERNIE55_INDEXER_LOGITS_MB:-256}
       export PYTORCH_HIP_ALLOC_CONF=${ERNIE55_HIP_ALLOC_CONF:-expandable_segments:True}
       MODEL=$ERNIE55
-      # Start transient read-only HTTP shard servers on both nodes for split-NVMe loading (zero sshfs overhead).
-      if [ -f "$ERNIE55/.strix_remote.json" ]; then
+      # Split-NVMe shards stream directly over dual USB4 (tbstream0..3); only start HTTP fallback if VLLM_STRIX_USB4_LOAD=0.
+      if [ "${VLLM_STRIX_USB4_LOAD:-1}" = 0 ] && [ -f "$ERNIE55/.strix_remote.json" ]; then
         systemctl --user stop strix-shard-http 2>/dev/null || true
         systemd-run --user --unit=strix-shard-http --collect \
           /usr/bin/python3 -m http.server 18999 --bind 192.168.68.68 -d /home/caf/models/ERNIE-5.5-Flash-Preview-part2 >/dev/null
@@ -151,6 +181,50 @@ case "${1:-}" in
       ERNIE55_SPEC_K=${ERNIE55_SPEC_K:-7}
       [ "$ERNIE55_SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"dspark\",\"num_speculative_tokens\":$ERNIE55_SPEC_K}'"
       [ -n "${ERNIE55_EXTRA_ARGS:-}" ] && ARGS="$ARGS $ERNIE55_EXTRA_ARGS"
+    elif [ "$variant" = ling31 ]; then
+      NAME=lingsante-3.1-flash-strix
+      export VPY=/home/caf/vllm-main-venv/bin/python
+      # Per-row INT8 lm_head halves head bandwidth across 3x MTP draft + 1x target calls (-6 ms/step)
+      # and saves ~640 MiB/rank; set LING31_LMHEAD_W8=0 for native BF16 lm_head.
+      export VLLM_STRIX_LMHEAD_W8=${LING31_LMHEAD_W8:-1}
+      export VLLM_STRIX_W8_PAD=${LING31_W8_PAD:-1}
+      # BM=64 WMMA tile (cfg 0) is +8.6% faster at 4K / +31.7% at 2K than cfg 3 on LingSante's 512E/top-8.
+      export VLLM_STRIX_MOE_WMMA_CFG=${LING31_MOE_CFG:-0}
+      # Optional asymmetric MoE row split (default symmetric 640/640 balances both 188 GiB nodes at ~16.5 GiB free).
+      [ -n "${LING31_ROWS0:-}" ] && export VLLM_STRIX_DS41_ROWS0=$LING31_ROWS0
+      [ -n "${LING31_EAGLE3_DUMP_DIR:-}" ] && export VLLM_STRIX_EAGLE3_DUMP_DIR=$LING31_EAGLE3_DUMP_DIR
+      export PYTORCH_HIP_ALLOC_CONF=${LING31_HIP_ALLOC_CONF:-expandable_segments:True}
+      MODEL=$LING31
+      # Split-NVMe shards stream directly over dual USB4 (tbstream0..3); only start HTTP fallback if VLLM_STRIX_USB4_LOAD=0.
+      if [ "${VLLM_STRIX_USB4_LOAD:-1}" = 0 ] && [ -f "$LING31/.strix_remote.json" ]; then
+        systemctl --user stop strix-shard-http 2>/dev/null || true
+        systemd-run --user --unit=strix-shard-http --collect \
+          /usr/bin/python3 -m http.server 18999 --bind 192.168.68.68 -d /home/caf/models/LingSante-3.1-flash-MXFP4-part2 >/dev/null
+        ssh amd-halo 'systemctl --user stop strix-shard-http 2>/dev/null || true; systemd-run --user --unit=strix-shard-http --collect /usr/bin/python3 -m http.server 18999 --bind 192.168.68.67 -d /home/caf/models/LingSante-3.1-flash-MXFP4-part1 >/dev/null'
+      fi
+      ARGS="--served-model-name $NAME --dtype bfloat16 --kv-cache-dtype ${LING31_KV_DTYPE:-bfloat16} \
+--max-model-len ${LING31_MAXLEN:-131072} --max-num-seqs ${LING31_MAXSEQS:-2} --max-num-batched-tokens ${LING31_MNBT:-8192} \
+--kv-cache-memory-bytes ${LING31_KV_BYTES:-8589934592} \
+--safetensors-load-strategy ${LING31_LOAD_STRAT:-eager} --trust-remote-code \
+--default-chat-template-kwargs '{\"enable_thinking\":false}' \
+--enable-auto-tool-choice --tool-call-parser ling3 --reasoning-parser ling3 --distributed-timeout-seconds 7200"
+      if [ -n "${LING31_DSPARK:-}" ] && [ "${LING31_DSPARK:-}" != 0 ]; then
+        DSPARK_DIR=$LING31_DSPARK
+        [ "$DSPARK_DIR" = 1 ] && DSPARK_DIR=/home/caf/models/LingSante-3.1-flash-MXFP4-DSpark
+        LING31_SPEC_K=${LING31_SPEC_K:-5}
+        DSPARK_ADAPTIVE=${LING31_DSPARK_ADAPTIVE:-true}
+        ARGS="$ARGS --speculative-config '{\"method\":\"dspark\",\"model\":\"$DSPARK_DIR\",\"num_speculative_tokens\":$LING31_SPEC_K,\"enable_adaptive_verification\":$DSPARK_ADAPTIVE}'"
+      elif [ -n "${LING31_EAGLE3:-}" ] && [ "${LING31_EAGLE3:-}" != 0 ]; then
+        EAGLE3_DIR=$LING31_EAGLE3
+        [ "$EAGLE3_DIR" = 1 ] && EAGLE3_DIR=/home/caf/models/LingSante-3.1-flash-EAGLE3
+        LING31_SPEC_K=${LING31_SPEC_K:-5}
+        ARGS="$ARGS --speculative-config '{\"method\":\"eagle3\",\"model\":\"$EAGLE3_DIR\",\"num_speculative_tokens\":$LING31_SPEC_K}'"
+      else
+        # MTP k=3 is the measured decode sweet spot on 512E/top-8 (pos[3-4] accept <7% while k=5 adds +32 ms/step).
+        LING31_SPEC_K=${LING31_SPEC_K:-3}
+        [ "$LING31_SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"mtp\",\"num_speculative_tokens\":$LING31_SPEC_K}'"
+      fi
+      [ -n "${LING31_EXTRA_ARGS:-}" ] && ARGS="$ARGS $LING31_EXTRA_ARGS"
     else
       mount_ro "$AWQ" || { log "sshfs mount failed"; exit 1; }
       export VLLM_STRIX_MOE_SPLIT=1
@@ -166,7 +240,9 @@ case "${1:-}" in
     log "starting $variant ($NAME) on :8080"
     scripts/strix_pair.sh up $MODEL $ARGS
     # memory watchdog while loading (a load once grew GPU memory until the OOM killer hit Firefox)
-    min_mem=30; [ "$variant" = ds41 ] || [ "$variant" = hy4 ] && min_mem=12
+    min_mem=30
+    [ "$variant" = ds41 ] || [ "$variant" = hy4 ] || [ "$variant" = ling31 ] && min_mem=${LING31_MIN_MEM:-12}
+    [ "$variant" = glm53reap ] && min_mem=${GLM53REAP_MIN_MEM:-4}
     for i in $(seq 3600); do
       if curl -sf localhost:8080/health >/dev/null; then
         systemctl --user stop strix-shard-http 2>/dev/null || true

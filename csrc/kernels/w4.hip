@@ -8,6 +8,7 @@
 //   zeros    zmode 0: none, zero point 8 (symmetric GPTQ / compressed-tensors)
 //            zmode 1: uint8 [E][N/2][K/G], nibble-packed along N (MoeWNA16 / AWQ MoE)
 //            zmode 2: uint8 [E][N][K/G], one byte per zero (our dense AWQ/GPTQ repack)
+//            zmode 3: T     [E][N][K/G], per-group affine bias (MLX 4-bit: w = q * scale + bias)
 //
 // Decode is a pure weight stream, so the kernels are built around 16-byte weight loads:
 // 8 lanes cover one 256-element (128-byte) stretch of a row, a wave works on 4 rows at once and
@@ -96,14 +97,37 @@ __device__ inline void unpack8(std::uint32_t w, std::uint32_t magic, std::uint32
 
 __device__ inline int zero_of(const std::uint8_t* zeros, int zmode, std::int64_t z_e, int n, int groups, int g) {
   if (zmode == 0) return 8;
+  if (zmode == 3) return 0;
   if (zmode == 1) return (zeros[z_e + static_cast<std::int64_t>(n >> 1) * groups + g] >> ((n & 1) * 4)) & 0xF;
   return zeros[z_e + static_cast<std::int64_t>(n) * groups + g];
+}
+
+template <bool BF>
+__device__ inline float bias_of(const std::uint8_t* zeros, std::int64_t z_e, int n, int groups, int g) {
+  return Fmt<BF>::to_f(reinterpret_cast<const std::uint16_t*>(zeros)[z_e + static_cast<std::int64_t>(n) * groups + g]);
+}
+
+template <bool BF, bool X_F16 = false>
+__device__ inline float sum32(const std::uint16_t* x) {
+  // Fmt<BF>::dot always takes fp16 in operand `a` (1.0 in f16 = 0x3C00).
+  constexpr std::uint32_t one2 = 0x3C003C00u;
+  const uint4* xp = reinterpret_cast<const uint4*>(x);
+  float s = 0.f;
+#pragma unroll
+  for (int v = 0; v < 4; ++v) {
+    const uint4 xv = xp[v];
+    s = Fmt<BF>::template dot<X_F16>(one2, xv.x, s);
+    s = Fmt<BF>::template dot<X_F16>(one2, xv.y, s);
+    s = Fmt<BF>::template dot<X_F16>(one2, xv.z, s);
+    s = Fmt<BF>::template dot<X_F16>(one2, xv.w, s);
+  }
+  return s;
 }
 
 // Partial dot of one 32-element stretch of a weight row with MT activation rows.
 template <bool BF, int MT, bool X_F16 = false>
 __device__ inline void dot32(const uint4 wv, std::uint32_t zz, float scale, const std::uint16_t* const* xrow,
-                             int k0, int mcount, float* acc) {
+                             int k0, int mcount, float* acc, float gbias = 0.f) {
   std::uint32_t wq[16];
   const std::uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
 #pragma unroll
@@ -127,6 +151,7 @@ __device__ inline void dot32(const uint4 wv, std::uint32_t zz, float scale, cons
         part = Fmt<BF>::template dot<X_F16>(wq[v * 4 + 3], xv.w, part);
       }
       acc[m] += part * scale;
+      if (gbias != 0.f) acc[m] += sum32<BF, X_F16>(xrow[m] + k0) * gbias;
     }
   } else {
 #pragma unroll
@@ -143,6 +168,7 @@ __device__ inline void dot32(const uint4 wv, std::uint32_t zz, float scale, cons
         part = Fmt<BF>::template dot<X_F16>(wq[v * 4 + 3], xv.w, part);
       }
       acc[m] += part * scale;
+      if (gbias != 0.f) acc[m] += sum32<BF, X_F16>(xrow[m] + k0) * gbias;
     }
   }
 }
@@ -177,6 +203,7 @@ __device__ inline void rows_dot(const std::uint8_t* const* w_row, const std::uin
   for (int kb = lane * kKPerLane; kb < K; kb += kstep * kInflight) {
     uint4 wv[NR][kInflight];
     float sc[NR][kInflight];
+    float bi[NR][kInflight];
     std::uint32_t zz[NR][kInflight];
 #pragma unroll
     for (int u = 0; u < kInflight; ++u) {
@@ -194,6 +221,7 @@ __device__ inline void rows_dot(const std::uint8_t* const* w_row, const std::uin
 #pragma unroll
         for (int r = 0; r < NR; ++r) {
           sc[r][u] = Fmt<BF>::to_f(s_row[r][g]);
+          bi[r][u] = (zmode == 3) ? bias_of<BF>(zeros, z_e, n[r], groups, g) : 0.f;
           const std::uint32_t zb = Fmt<BF>::base + static_cast<std::uint32_t>(zero_of(zeros, zmode, z_e, n[r], groups, g));
           zz[r][u] = zb | (zb << 16);
         }
@@ -205,7 +233,7 @@ __device__ inline void rows_dot(const std::uint8_t* const* w_row, const std::uin
       if (k0 < K) {
 #pragma unroll
         for (int r = 0; r < NR; ++r)
-          dot32<BF, MT, X_F16>(wv[r][u], zz[r][u], sc[r][u], xrow, k0, mcount, acc + r * MT);
+          dot32<BF, MT, X_F16>(wv[r][u], zz[r][u], sc[r][u], xrow, k0, mcount, acc + r * MT, bi[r][u]);
       }
     }
   }
@@ -238,9 +266,10 @@ __device__ inline void rows_dot_x(const std::uint8_t* const* w_row, const std::u
 #pragma unroll
         for (int r = 0; r < NR; ++r) {
           const float sc = Fmt<BF>::to_f(s_row[r][g]);
+          const float bi = (zmode == 3) ? bias_of<BF>(zeros, z_e[r], n[r], groups, g) : 0.f;
           const std::uint32_t zb = Fmt<BF>::base + static_cast<std::uint32_t>(zero_of(zeros, zmode, z_e[r], n[r], groups, g));
           const std::uint16_t* xr[1] = {x[r]};
-          dot32<BF, 1>(wv[r][u], zb | (zb << 16), sc, xr, k0, 1, acc + r);
+          dot32<BF, 1>(wv[r][u], zb | (zb << 16), sc, xr, k0, 1, acc + r, bi);
         }
       }
     }
@@ -376,11 +405,13 @@ __global__ __launch_bounds__(kThreads) void w4_gemv_rr_kernel(
     const int g = k0 / G;
     std::uint32_t wq[kRR][16];
     float sc[kRR];
+    float bi[kRR];
 #pragma unroll
     for (int r = 0; r < kRR; ++r) {
       const int n = grp * N + min(row0 + r, N - 1);  // clamp: rows past N compute garbage that is not stored
       const uint4 wv = load_stream(w + static_cast<std::int64_t>(n) * ldw + (k0 >> 1));
       sc[r] = Fmt<BF>::to_f(scales[static_cast<std::int64_t>(n) * groups + g]);
+      bi[r] = (zmode == 3) ? bias_of<BF>(zeros, 0, n, groups, g) : 0.f;
       const std::uint32_t zb = Fmt<BF>::base + static_cast<std::uint32_t>(zero_of(zeros, zmode, 0, n, groups, g));
       const std::uint32_t zz = zb | (zb << 16);
       const std::uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
@@ -399,12 +430,18 @@ __global__ __launch_bounds__(kThreads) void w4_gemv_rr_kernel(
       const uint4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
       const std::uint32_t xv[16] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w,
                                     x2.x, x2.y, x2.z, x2.w, x3.x, x3.y, x3.z, x3.w};
+      float sx = 0.f;
+      if (zmode == 3) {
+        constexpr std::uint32_t one2 = 0x3C003C00u;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) sx = Fmt<BF>::template dot<X_F16>(one2, xv[j], sx);
+      }
 #pragma unroll
       for (int r = 0; r < kRR; ++r) {
         float part = 0.f;
 #pragma unroll
         for (int j = 0; j < 16; ++j) part = Fmt<BF>::template dot<X_F16>(wq[r][j], xv[j], part);
-        acc[r][m] += part * sc[r];
+        acc[r][m] += part * sc[r] + sx * bi[r];
       }
     }
   }
@@ -672,6 +709,308 @@ __global__ __launch_bounds__(kThreads) void moe_w4_down_spw_kernel(
 }
 
 // ---------------------------------------------------------------------------------------------
+// Deduplicated W4A16 MoE kernels for small batches (2 <= T <= 12, T*top_k <= 96, e.g. DSpark verify):
+// 0 LDS, 0 block barriers. Wave32 ballot finds duplicate expert assignments across all pairs so
+// each unique expert's weights are streamed from DRAM and unpacked ONCE per batch instead of once
+// per token slot. Activations are converted once to f16 in down_part (freeing v_dot2_f32_f16 from
+// per-element bf16->f16 conversion inside the inner loop).
+__device__ inline void decode32_w4(const uint4 wv, std::uint32_t zz, std::uint32_t wq[16]) {
+  const std::uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    std::uint32_t p[4];
+    unpack8(words[i], Fmt<false>::magic, p);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) wq[i * 4 + j] = Fmt<false>::sub(p[j], zz);
+  }
+}
+
+__device__ inline float dot32_w4_f16(const std::uint32_t wq[16], const std::uint16_t* x) {
+  const uint4* xp = reinterpret_cast<const uint4*>(x);
+  float part = 0.f;
+#pragma unroll
+  for (int v = 0; v < 4; ++v) {
+    const uint4 xv = xp[v];
+    part = Fmt<false>::dot(wq[v * 4 + 0], xv.x, part);
+    part = Fmt<false>::dot(wq[v * 4 + 1], xv.y, part);
+    part = Fmt<false>::dot(wq[v * 4 + 2], xv.z, part);
+    part = Fmt<false>::dot(wq[v * 4 + 3], xv.w, part);
+  }
+  return part;
+}
+
+__global__ __launch_bounds__(kThreads) void w4_x_to_f16_kernel(
+    const std::uint16_t* __restrict__ x, std::int64_t x_stride, std::uint16_t* __restrict__ dst, int T, int H) {
+  const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * kThreads + threadIdx.x;
+  if (idx >= static_cast<std::int64_t>(T) * H) return;
+  const int t = static_cast<int>(idx / H);
+  const int h = static_cast<int>(idx % H);
+  dst[idx] = Fmt<false>::from_f(Fmt<true>::to_f(x[static_cast<std::int64_t>(t) * x_stride + h]));
+}
+
+template <bool BF, int LPR, bool HI = false>
+__global__ __launch_bounds__(kThreads) void moe_w4_gate_up_dedup_kernel(
+    const std::uint16_t* __restrict__ xf16, std::int64_t x_stride, const std::int32_t* __restrict__ topk_ids,
+    const std::int32_t* __restrict__ expert_map, int top_k, int pairs, const std::uint8_t* __restrict__ w13,
+    const std::uint16_t* __restrict__ s13, const std::uint8_t* __restrict__ z13, int zmode,
+    std::uint16_t* __restrict__ inter, int I, int H, int G, int act) {
+  const int pair = blockIdx.y;
+  const int lane32 = threadIdx.x & 31;
+  int e0 = -2, e1 = -2, e2 = -2;
+  if (lane32 < pairs) {
+    const int t = topk_ids[lane32];
+    e0 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
+  }
+  if (pairs > 32 && lane32 + 32 < pairs) {
+    const int t = topk_ids[lane32 + 32];
+    e1 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
+  }
+  if constexpr (HI) {
+    if (pairs > 64 && lane32 + 64 < pairs) {
+      const int t = topk_ids[lane32 + 64];
+      e2 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
+    }
+  }
+  int e;
+  if constexpr (HI) {
+    e = (pair < 32) ? __shfl(e0, pair, 32) : ((pair < 64) ? __shfl(e1, pair - 32, 32) : __shfl(e2, pair - 64, 32));
+  } else {
+    e = (pair < 32) ? __shfl(e0, pair, 32) : __shfl(e1, pair - 32, 32);
+  }
+  constexpr int rows_per_block = (kThreads / 32) * (32 / LPR);
+  const int lane = threadIdx.x % LPR;
+  const int i = blockIdx.x * rows_per_block + threadIdx.x / LPR;
+  if (e < 0) {
+    if (i < I && lane == 0) inter[static_cast<std::int64_t>(pair) * I + i] = 0;
+    return;
+  }
+  std::uint64_t mask = static_cast<std::uint64_t>(__ballot(e0 == e)) & 0xFFFFFFFFull;
+  if (pairs > 32) mask |= (static_cast<std::uint64_t>(__ballot(e1 == e)) & 0xFFFFFFFFull) << 32;
+  std::uint32_t mask2 = 0u;
+  if constexpr (HI) {
+    if (pairs > 64) mask2 = static_cast<std::uint32_t>(__ballot(e2 == e));
+    const bool earlier =
+        (pair < 64) ? ((mask & ((1ull << pair) - 1ull)) != 0ull)
+                    : (mask != 0ull || (mask2 & ((1u << (pair - 64)) - 1u)) != 0u);
+    if (earlier || i >= I) return;
+  } else {
+    if ((mask & ((1ull << pair) - 1ull)) != 0ull || i >= I) return;
+  }
+
+  const std::int64_t rows = 2LL * I;
+  const int groups = H / G;
+  const std::uint8_t* we = w13 + static_cast<std::int64_t>(e) * rows * (H / 2);
+  const std::uint16_t* se = s13 + static_cast<std::int64_t>(e) * rows * groups;
+  const std::int64_t ze = zmode == 1 ? static_cast<std::int64_t>(e) * (rows / 2) * groups
+                                     : static_cast<std::int64_t>(e) * rows * groups;
+  const std::uint8_t* wg = we + static_cast<std::int64_t>(i) * (H / 2);
+  const std::uint8_t* wu = we + static_cast<std::int64_t>(i + I) * (H / 2);
+  const std::uint16_t* sg = se + static_cast<std::int64_t>(i) * groups;
+  const std::uint16_t* su = se + static_cast<std::int64_t>(i + I) * groups;
+  constexpr int kstep = LPR * kKPerLane;
+
+  constexpr int kDedupChunk = 6;
+  while (mask || (HI && mask2)) {
+    int occ[kDedupChunk];
+    int chunk = 0;
+    while (mask && chunk < kDedupChunk) {
+      const int p = __ffsll(static_cast<long long>(mask)) - 1;
+      occ[chunk++] = p;
+      mask &= mask - 1ull;
+    }
+    if constexpr (HI) {
+      while (mask2 && chunk < kDedupChunk) {
+        const int p = 64 + (__ffs(static_cast<int>(mask2)) - 1);
+        occ[chunk++] = p;
+        mask2 &= mask2 - 1u;
+      }
+    }
+    const std::uint16_t* xp[kDedupChunk];
+    for (int c = 0; c < chunk; ++c) xp[c] = xf16 + static_cast<std::int64_t>(occ[c] / top_k) * x_stride;
+    float ag[kDedupChunk] = {0.f};
+    float au[kDedupChunk] = {0.f};
+    for (int kb = lane * kKPerLane; kb < H; kb += kstep * kInflight) {
+      uint4 wvg[kInflight], wvu[kInflight];
+#pragma unroll
+      for (int u = 0; u < kInflight; ++u) {
+        const int k0 = kb + u * kstep;
+        if (k0 < H) {
+          wvg[u] = load_stream(wg + (k0 >> 1));
+          wvu[u] = load_stream(wu + (k0 >> 1));
+        }
+      }
+#pragma unroll
+      for (int u = 0; u < kInflight; ++u) {
+        const int k0 = kb + u * kstep;
+        if (k0 < H) {
+          const int g = k0 / G;
+          const float scg = Fmt<BF>::to_f(sg[g]);
+          const float scu = Fmt<BF>::to_f(su[g]);
+          const float big = (zmode == 3) ? bias_of<BF>(z13, ze, i, groups, g) : 0.f;
+          const float biu = (zmode == 3) ? bias_of<BF>(z13, ze, i + I, groups, g) : 0.f;
+          const std::uint32_t zbg = Fmt<false>::base + static_cast<std::uint32_t>(zero_of(z13, zmode, ze, i, groups, g));
+          const std::uint32_t zbu = Fmt<false>::base + static_cast<std::uint32_t>(zero_of(z13, zmode, ze, i + I, groups, g));
+          float xs[kDedupChunk];
+          if (zmode == 3) {
+            for (int c = 0; c < chunk; ++c) xs[c] = sum32<false, true>(xp[c] + k0);
+          }
+          std::uint32_t wq[16];
+          decode32_w4(wvg[u], zbg | (zbg << 16), wq);
+          for (int c = 0; c < chunk; ++c) {
+            ag[c] += dot32_w4_f16(wq, xp[c] + k0) * scg;
+            if (zmode == 3) ag[c] += xs[c] * big;
+          }
+          decode32_w4(wvu[u], zbu | (zbu << 16), wq);
+          for (int c = 0; c < chunk; ++c) {
+            au[c] += dot32_w4_f16(wq, xp[c] + k0) * scu;
+            if (zmode == 3) au[c] += xs[c] * biu;
+          }
+        }
+      }
+    }
+    for (int c = 0; c < chunk; ++c) {
+      const float gs = reduce_lanes<LPR>(ag[c]);
+      const float us = reduce_lanes<LPR>(au[c]);
+      if (lane == 0) {
+        const float gv = Fmt<BF>::to_f(Fmt<BF>::from_f(gs));
+        const float uv = Fmt<BF>::to_f(Fmt<BF>::from_f(us));
+        float a;
+        if (act == 0) {
+          a = gv / (1.f + __expf(-gv));
+        } else {
+          const float k = 0.7978845608028654f;
+          a = 0.5f * gv * (1.f + tanhf(k * (gv + 0.044715f * gv * gv * gv)));
+        }
+        const float av = Fmt<BF>::to_f(Fmt<BF>::from_f(a * uv));
+        inter[static_cast<std::int64_t>(occ[c]) * I + i] = Fmt<false>::from_f(av);
+      }
+    }
+  }
+}
+
+template <bool BF, int LPR, bool HI = false>
+__global__ __launch_bounds__(kThreads) void moe_w4_down_dedup_kernel(
+    const std::uint16_t* __restrict__ inter, const std::int32_t* __restrict__ topk_ids,
+    const std::int32_t* __restrict__ expert_map, int pairs, const std::uint8_t* __restrict__ w2,
+    const std::uint16_t* __restrict__ s2, const std::uint8_t* __restrict__ z2, int zmode,
+    float* __restrict__ down_part, int I, int H, int G) {
+  const int pair = blockIdx.y;
+  const int lane32 = threadIdx.x & 31;
+  int e0 = -2, e1 = -2, e2 = -2;
+  if (lane32 < pairs) {
+    const int t = topk_ids[lane32];
+    e0 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
+  }
+  if (pairs > 32 && lane32 + 32 < pairs) {
+    const int t = topk_ids[lane32 + 32];
+    e1 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
+  }
+  if constexpr (HI) {
+    if (pairs > 64 && lane32 + 64 < pairs) {
+      const int t = topk_ids[lane32 + 64];
+      e2 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
+    }
+  }
+  int e;
+  if constexpr (HI) {
+    e = (pair < 32) ? __shfl(e0, pair, 32) : ((pair < 64) ? __shfl(e1, pair - 32, 32) : __shfl(e2, pair - 64, 32));
+  } else {
+    e = (pair < 32) ? __shfl(e0, pair, 32) : __shfl(e1, pair - 32, 32);
+  }
+  constexpr int rows_per_block = (kThreads / 32) * (32 / LPR);
+  const int lane = threadIdx.x % LPR;
+  const int h = blockIdx.x * rows_per_block + threadIdx.x / LPR;
+  if (e < 0) {
+    if (h < H && lane == 0) down_part[static_cast<std::int64_t>(pair) * H + h] = 0.f;
+    return;
+  }
+  std::uint64_t mask = static_cast<std::uint64_t>(__ballot(e0 == e)) & 0xFFFFFFFFull;
+  if (pairs > 32) mask |= (static_cast<std::uint64_t>(__ballot(e1 == e)) & 0xFFFFFFFFull) << 32;
+  std::uint32_t mask2 = 0u;
+  if constexpr (HI) {
+    if (pairs > 64) mask2 = static_cast<std::uint32_t>(__ballot(e2 == e));
+    const bool earlier =
+        (pair < 64) ? ((mask & ((1ull << pair) - 1ull)) != 0ull)
+                    : (mask != 0ull || (mask2 & ((1u << (pair - 64)) - 1u)) != 0u);
+    if (earlier || h >= H) return;
+  } else {
+    if ((mask & ((1ull << pair) - 1ull)) != 0ull || h >= H) return;
+  }
+
+  const int groups = I / G;
+  const std::uint8_t* wr = w2 + static_cast<std::int64_t>(e) * H * (I / 2) + static_cast<std::int64_t>(h) * (I / 2);
+  const std::uint16_t* sr = s2 + static_cast<std::int64_t>(e) * H * groups + static_cast<std::int64_t>(h) * groups;
+  const std::int64_t ze = zmode == 1 ? static_cast<std::int64_t>(e) * (H / 2) * groups
+                                     : static_cast<std::int64_t>(e) * H * groups;
+  constexpr int kstep = LPR * kKPerLane;
+
+  constexpr int kDedupChunk = 6;
+  while (mask || (HI && mask2)) {
+    int occ[kDedupChunk];
+    int chunk = 0;
+    while (mask && chunk < kDedupChunk) {
+      const int p = __ffsll(static_cast<long long>(mask)) - 1;
+      occ[chunk++] = p;
+      mask &= mask - 1ull;
+    }
+    if constexpr (HI) {
+      while (mask2 && chunk < kDedupChunk) {
+        const int p = 64 + (__ffs(static_cast<int>(mask2)) - 1);
+        occ[chunk++] = p;
+        mask2 &= mask2 - 1u;
+      }
+    }
+    const std::uint16_t* ip[kDedupChunk];
+    for (int c = 0; c < chunk; ++c) ip[c] = inter + static_cast<std::int64_t>(occ[c]) * I;
+    float acc[kDedupChunk] = {0.f};
+    for (int kb = lane * kKPerLane; kb < I; kb += kstep * kInflight) {
+      uint4 wv[kInflight];
+#pragma unroll
+      for (int u = 0; u < kInflight; ++u) {
+        const int k0 = kb + u * kstep;
+        if (k0 < I) wv[u] = load_stream(wr + (k0 >> 1));
+      }
+#pragma unroll
+      for (int u = 0; u < kInflight; ++u) {
+        const int k0 = kb + u * kstep;
+        if (k0 < I) {
+          const int g = k0 / G;
+          const float sc = Fmt<BF>::to_f(sr[g]);
+          const float bi = (zmode == 3) ? bias_of<BF>(z2, ze, h, groups, g) : 0.f;
+          const std::uint32_t zb = Fmt<false>::base + static_cast<std::uint32_t>(zero_of(z2, zmode, ze, h, groups, g));
+          std::uint32_t wq[16];
+          decode32_w4(wv[u], zb | (zb << 16), wq);
+          for (int c = 0; c < chunk; ++c) {
+            acc[c] += dot32_w4_f16(wq, ip[c] + k0) * sc;
+            if (zmode == 3) acc[c] += sum32<false, true>(ip[c] + k0) * bi;
+          }
+        }
+      }
+    }
+    for (int c = 0; c < chunk; ++c) {
+      const float v = reduce_lanes<LPR>(acc[c]);
+      if (lane == 0) down_part[static_cast<std::int64_t>(occ[c]) * H + h] = v;
+    }
+  }
+}
+
+template <bool BF>
+__global__ __launch_bounds__(kThreads) void moe_w4_combine_kernel(
+    const float* __restrict__ down_part, const float* __restrict__ topk_w, int top_k,
+    std::uint16_t* __restrict__ out, std::int64_t out_stride, int H) {
+  const int h = static_cast<int>(blockIdx.x) * kThreads + threadIdx.x;
+  const int t = static_cast<int>(blockIdx.y);
+  if (h >= H) return;
+  float v = 0.f;
+  const int p0 = t * top_k;
+  for (int s = 0; s < top_k; ++s) {
+    const int p = p0 + s;
+    v += down_part[static_cast<std::int64_t>(p) * H + h] * topk_w[p];
+  }
+  out[static_cast<std::int64_t>(t) * out_stride + h] = Fmt<BF>::from_f(v);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Dequantise NK4 weights of one expert to a dense [N][K] 16-bit matrix (prefill path).
 template <bool BF>
 __global__ __launch_bounds__(kThreads) void w4_dequant_kernel(const std::uint8_t* __restrict__ w,
@@ -689,11 +1028,12 @@ __global__ __launch_bounds__(kThreads) void w4_dequant_kernel(const std::uint8_t
   const int g = k0 / G;
   const float s = Fmt<BF>::to_f(scales[n * groups + g]);
   const int z = zero_of(zeros, zmode, 0, static_cast<int>(n), groups, g);
+  const float b = (zmode == 3) ? bias_of<BF>(zeros, 0, static_cast<int>(n), groups, g) : 0.f;
   std::uint16_t vals[8];
 #pragma unroll
   for (int j = 0; j < 8; ++j) {
     const int q = (wv >> (4 * j)) & 0xF;
-    vals[j] = Fmt<BF>::from_f(static_cast<float>(q - z) * s);
+    vals[j] = Fmt<BF>::from_f(static_cast<float>(q - z) * s + b);
   }
   *reinterpret_cast<uint4*>(out + n * K + k0) = *reinterpret_cast<const uint4*>(vals);
 }
@@ -835,12 +1175,39 @@ void launch_down_spw(const MoeW4& a, hipStream_t s) {
                      a.expert_map, a.top_k, a.w2, a.s2, a.z2, a.zmode, a.out, a.out_stride, a.I, a.H, a.G);
 }
 
+template <bool BF, int LPR>
+void launch_gate_up_dedup(const MoeW4& a, const std::uint16_t* xf16, std::int64_t x_stride, int pairs, hipStream_t s) {
+  const dim3 g((a.I + rows_per_block<LPR>() - 1) / rows_per_block<LPR>(), pairs);
+  if (pairs <= 64) {
+    hipLaunchKernelGGL((moe_w4_gate_up_dedup_kernel<BF, LPR, false>), g, dim3(kThreads), 0, s, xf16, x_stride,
+                       a.topk_ids, a.expert_map, a.top_k, pairs, a.w13, a.s13, a.z13, a.zmode, a.inter, a.I, a.H, a.G,
+                       a.act);
+  } else {
+    hipLaunchKernelGGL((moe_w4_gate_up_dedup_kernel<BF, LPR, true>), g, dim3(kThreads), 0, s, xf16, x_stride,
+                       a.topk_ids, a.expert_map, a.top_k, pairs, a.w13, a.s13, a.z13, a.zmode, a.inter, a.I, a.H, a.G,
+                       a.act);
+  }
+}
+
+template <bool BF, int LPR>
+void launch_down_dedup(const MoeW4& a, int pairs, hipStream_t s) {
+  const dim3 g((a.H + rows_per_block<LPR>() - 1) / rows_per_block<LPR>(), pairs);
+  if (pairs <= 64) {
+    hipLaunchKernelGGL((moe_w4_down_dedup_kernel<BF, LPR, false>), g, dim3(kThreads), 0, s, a.inter, a.topk_ids,
+                       a.expert_map, pairs, a.w2, a.s2, a.z2, a.zmode, a.down_part, a.I, a.H, a.G);
+  } else {
+    hipLaunchKernelGGL((moe_w4_down_dedup_kernel<BF, LPR, true>), g, dim3(kThreads), 0, s, a.inter, a.topk_ids,
+                       a.expert_map, pairs, a.w2, a.s2, a.z2, a.zmode, a.down_part, a.I, a.H, a.G);
+  }
+}
+
 int env_int(const char* name, int dflt) {
   const char* v = std::getenv(name);
   return (v && *v) ? std::atoi(v) : dflt;
 }
 
 // Tuning knobs (read at launch, i.e. once per graph capture):
+//   VLLM_STRIX_W4_DEDUP    1 (default) = deduplicate unique experts for 2 <= T <= 12 (pairs <= 96)
 //   VLLM_STRIX_MOE_GU_LPR  gate_up lanes per row (0 = by K)
 //   VLLM_STRIX_MOE_DN      down variant: 0 = default, 4/8/16/32 = serial-slot kernel with that LPR,
 //                          104/108/116/132 = slot-parallel kernel with LPR = value - 100
@@ -853,6 +1220,41 @@ void launch_moe(const MoeW4& a_in, hipStream_t s) {
     a.topk_w = a.w_out;
   }
   const int phase = env_int("VLLM_STRIX_MOE_PHASE", 0);
+  const int pairs = a.T * a.top_k;
+  const bool use_dedup =
+      (phase == 0) && !a.logits && a.down_part != nullptr && a.T >= 2 && a.T <= 12 && pairs <= 96 &&
+      env_int("VLLM_STRIX_W4_DEDUP", 1) != 0;
+  if (use_dedup) {
+    const std::uint16_t* xf16 = a.x;
+    std::int64_t x_stride = a.x_stride;
+    if constexpr (BF) {
+      auto* dst = reinterpret_cast<std::uint16_t*>(a.down_part);
+      hipLaunchKernelGGL(w4_x_to_f16_kernel, dim3((a.T * a.H + kThreads - 1) / kThreads), dim3(kThreads), 0, s, a.x,
+                         a.x_stride, dst, a.T, a.H);
+      xf16 = dst;
+      x_stride = a.H;
+    }
+    int gl = env_int("VLLM_STRIX_MOE_GU_LPR", 0);
+    if (gl == 0) gl = pick_lpr(a.H);
+    switch (gl) {
+      case 32: launch_gate_up_dedup<BF, 32>(a, xf16, x_stride, pairs, s); break;
+      case 16: launch_gate_up_dedup<BF, 16>(a, xf16, x_stride, pairs, s); break;
+      case 4: launch_gate_up_dedup<BF, 4>(a, xf16, x_stride, pairs, s); break;
+      default: launch_gate_up_dedup<BF, 8>(a, xf16, x_stride, pairs, s); break;
+    }
+    int dn = env_int("VLLM_STRIX_MOE_DN", 0);
+    if (dn == 0) dn = pick_lpr(a.I);
+    if (dn >= 100) dn -= 100;
+    switch (dn) {
+      case 32: launch_down_dedup<BF, 32>(a, pairs, s); break;
+      case 16: launch_down_dedup<BF, 16>(a, pairs, s); break;
+      case 4: launch_down_dedup<BF, 4>(a, pairs, s); break;
+      default: launch_down_dedup<BF, 8>(a, pairs, s); break;
+    }
+    hipLaunchKernelGGL(moe_w4_combine_kernel<BF>, dim3((a.H + kThreads - 1) / kThreads, a.T), dim3(kThreads), 0, s,
+                       a.down_part, a.topk_w, a.top_k, a.out, a.out_stride, a.H);
+    return;
+  }
   if (phase != 2) {
     int gl = env_int("VLLM_STRIX_MOE_GU_LPR", 0);
     if (gl == 0) gl = pick_lpr(a.H);
@@ -960,6 +1362,8 @@ void w4_gemv(const W4Gemv& a, hipStream_t s) {
       STRIX_GEMV(4)
     } else if (a.M == 5 || a.M == 10) {
       STRIX_GEMV(5)
+    } else if (a.M == 9) {
+      STRIX_GEMV(9)
     } else {
       STRIX_GEMV(8)
     }
@@ -967,8 +1371,10 @@ void w4_gemv(const W4Gemv& a, hipStream_t s) {
     STRIX_GEMV_RR(4)
   } else if (a.M == 5 || a.M == 10) {
     STRIX_GEMV_RR(5)
+  } else if (a.M == 9) {
+    STRIX_GEMV_RR(9)
   } else {
-    STRIX_GEMV_RR(8)  // MT=16 spills to scratch; more than 8 tokens run several passes
+    STRIX_GEMV_RR(8)  // MT=16 spills to scratch; more than 9 tokens run several passes
   }
 #undef STRIX_GEMV
 #undef STRIX_GEMV_RR

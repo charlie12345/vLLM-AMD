@@ -135,12 +135,19 @@ def _moe_w4(
     if expert_map is not None:
         emap = expert_map if expert_map.dtype == torch.int32 else expert_map.to(torch.int32)
     inter = torch.empty((T * top_k, I), dtype=x.dtype, device=x.device)
+    pairs = T * top_k
+    down_part = (
+        torch.empty((pairs, H), dtype=torch.float32, device=x.device)
+        if (2 <= T <= 12 and pairs <= 96)
+        else None
+    )
     out = torch.empty((T, H), dtype=x.dtype, device=x.device)
     if T == 0:
         return out
     _C.moe_w4(x.data_ptr(), x.stride(0), ids.data_ptr(), tw.data_ptr(), _ptr(emap), T, top_k, w13.data_ptr(),
               s13.data_ptr(), _ptr(z13), w2.data_ptr(), s2.data_ptr(), _ptr(z2), zmode, inter.data_ptr(),
-              out.data_ptr(), H, I, H, group, act, x.dtype == torch.bfloat16, _stream())
+              out.data_ptr(), H, I, H, group, act, x.dtype == torch.bfloat16, _stream(),
+              down_part=_ptr(down_part))
     return out
 
 
@@ -392,12 +399,12 @@ def _moe_wmma(
     I = N13 // 2
     if bfmt in (3, 4):  # w2 low plane [E][H][I/4]
         assert w13_hi is not None and w2_hi is not None
-    if bfmt == 4:
+    if bfmt in (4, 7):
         assert w13_bias is not None and w2_bias is not None
     x = x.contiguous()
     bf16 = x.dtype == torch.bfloat16
     num_align = E if expert_map is None else global_num_experts
-    kgran = group if bfmt in (0, 3, 4) else (bk if bfmt == 1 else 64)
+    kgran = group if bfmt in (0, 3, 4, 7) else (bk if bfmt == 1 else 64)
     if H % 64 or I % 64:
         kgran = 32
     nv = T * top_k

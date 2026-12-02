@@ -410,7 +410,7 @@ def _patch_fp8_mxfp4_moe() -> None:
     @wraps(orig_get_qm)
     def _get_quant_method_strix(self, layer, prefix):
         if (
-            type(self) is Fp8Config
+            isinstance(self, Fp8Config)
             and isinstance(layer, RoutedExperts)
             and getattr(self, "store_dtype", None) == "mxfp4"
             and not is_layer_skipped(
@@ -730,12 +730,12 @@ def register() -> None:
     global _REGISTERED
     if _REGISTERED or os.environ.get("VLLM_STRIX_ERNIE55", "1") == "0":
         return
+    # Register MXFP4 routed experts hook for Fp8Config(store_dtype="mxfp4") (ERNIE-5.5 & LingSante-3.1-flash).
+    _patch_fp8_mxfp4_moe()
     try:
         import vllm_ernie.models.ernie5_5 as ernie5_5_pkg
     except ImportError:
         return
-
-    _patch_fp8_mxfp4_moe()
 
     # Point ERNIE-5.5 architectures at `vllm_strix.ernie55` so both main process and
     # ModelRegistry.inspect_model_cls subprocesses bypass the NVIDIA-only package guard

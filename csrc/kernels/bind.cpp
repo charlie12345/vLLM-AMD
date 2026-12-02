@@ -49,7 +49,7 @@ void bind(py::module_& m) {
          std::uintptr_t expert_map, int T, int top_k, std::uintptr_t w13, std::uintptr_t s13, std::uintptr_t z13,
          std::uintptr_t w2, std::uintptr_t s2, std::uintptr_t z2, int zmode, std::uintptr_t inter, std::uintptr_t out,
          std::int64_t out_stride, int I, int H, int G, int act, bool bf16, std::uintptr_t stream, std::uintptr_t logits,
-         int logits_f32, int E, int renorm, std::uintptr_t ids_out, std::uintptr_t w_out) {
+         int logits_f32, int E, int renorm, std::uintptr_t ids_out, std::uintptr_t w_out, std::uintptr_t down_part) {
         MoeW4 a;
         a.x = P<const std::uint16_t>(x);
         a.x_stride = x_stride;
@@ -66,6 +66,7 @@ void bind(py::module_& m) {
         a.z2 = P<const std::uint8_t>(z2);
         a.zmode = zmode;
         a.inter = P<std::uint16_t>(inter);
+        a.down_part = P<float>(down_part);
         a.out = P<std::uint16_t>(out);
         a.out_stride = out_stride;
         a.I = I;
@@ -88,7 +89,8 @@ void bind(py::module_& m) {
       pybind11::arg("zmode"), pybind11::arg("inter"), pybind11::arg("out"), pybind11::arg("out_stride"),
       pybind11::arg("I"), pybind11::arg("H"), pybind11::arg("G"), pybind11::arg("act"), pybind11::arg("bf16"),
       pybind11::arg("stream"), pybind11::arg("logits") = 0, pybind11::arg("logits_f32") = 0, pybind11::arg("E") = 0,
-      pybind11::arg("renorm") = 0, pybind11::arg("ids_out") = 0, pybind11::arg("w_out") = 0);
+      pybind11::arg("renorm") = 0, pybind11::arg("ids_out") = 0, pybind11::arg("w_out") = 0,
+      pybind11::arg("down_part") = 0);
   m.def(
       "w4_dequant",
       [](std::uintptr_t w, std::uintptr_t scales, std::uintptr_t zeros, int zmode, std::uintptr_t out, int N, int K,
