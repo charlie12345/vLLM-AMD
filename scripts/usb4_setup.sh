@@ -4,17 +4,17 @@
 # Run on BOTH Strix/Gorgon Halo machines connected by 1 or 2 USB4 / Thunderbolt 4 cables.
 #
 # Usage:
-#   sudo ./scripts/usb4_setup.sh                                   # bring up /dev/tbstream* now
-#   sudo ./scripts/usb4_setup.sh --user "$USER"                    # also chown devices to $USER
-#   sudo ./scripts/usb4_setup.sh --install-service                 # persist across reboots & kernel updates
-#   sudo ./scripts/usb4_setup.sh --install-service --open-firewall # also open LAN TCP 29500-29501 (Fedora/Ubuntu)
+#   sudo ./scripts/usb4_setup.sh                      # bring up /dev/tbstream* & auto-configure firewall if active
+#   sudo ./scripts/usb4_setup.sh --user "$USER"       # also chown devices to $USER
+#   sudo ./scripts/usb4_setup.sh --install-service    # persist across reboots & kernel updates
+#   sudo ./scripts/usb4_setup.sh --no-firewall        # skip automatic firewalld/ufw port opening (TCP 29500-29501)
 set -euo pipefail
 
 STREAMS_PER_CABLE=2
 OWNER_USER="${SUDO_USER:-}"
 OWNER_GROUP="render"
 INSTALL_SERVICE=0
-OPEN_FIREWALL=0
+OPEN_FIREWALL=1
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -23,6 +23,7 @@ while [ $# -gt 0 ]; do
     --streams-per-cable) STREAMS_PER_CABLE="$2"; shift 2 ;;
     --install-service) INSTALL_SERVICE=1; shift ;;
     --open-firewall) OPEN_FIREWALL=1; shift ;;
+    --no-firewall) OPEN_FIREWALL=0; shift ;;
     -h|--help)
       sed -n '3,10p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
@@ -115,7 +116,7 @@ Wants=systemd-udev-settle.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/local/sbin/strix-usb4-setup.sh --group ${OWNER_GROUP} --streams-per-cable ${STREAMS_PER_CABLE} ${USER_FLAG}
+ExecStart=/usr/local/sbin/strix-usb4-setup.sh --no-firewall --group ${OWNER_GROUP} --streams-per-cable ${STREAMS_PER_CABLE} ${USER_FLAG}
 
 [Install]
 WantedBy=multi-user.target
@@ -126,16 +127,28 @@ EOF
   echo "Installed persistent udev rule (/etc/udev/rules.d/99-tbstream.rules) and systemd service (strix-usb4-streams.service)."
 fi
 
-# 5. Optional: open LAN rendezvous & zero-SSH sync ports (TCP 29500-29501) on firewalld / ufw
+# 5. Auto-detect active host firewall and open LAN rendezvous/sync ports (TCP 29500-29501)
 if [ "$OPEN_FIREWALL" -eq 1 ]; then
-  if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active -q firewalld; then
-    firewall-cmd --add-port=29500-29501/tcp --permanent
-    firewall-cmd --reload
-    echo "Opened TCP 29500-29501 in firewalld (Fedora/RHEL/openSUSE)."
+  if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active -q firewalld 2>/dev/null; then
+    if firewall-cmd --query-port=29500-29501/tcp >/dev/null 2>&1; then
+      echo "firewalld detected: TCP 29500-29501 already open."
+    else
+      firewall-cmd --add-port=29500-29501/tcp --permanent
+      firewall-cmd --reload
+      echo "firewalld detected: opened TCP 29500-29501 (persistent)."
+    fi
   elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-    ufw allow 29500:29501/tcp
-    echo "Opened TCP 29500-29501 in ufw (Ubuntu/Debian)."
+    if ufw status 2>/dev/null | grep -qE "29500:29501/tcp.*ALLOW"; then
+      echo "ufw detected: TCP 29500-29501 already open."
+    else
+      ufw allow 29500:29501/tcp >/dev/null
+      echo "ufw detected: opened TCP 29500-29501."
+    fi
+  elif command -v nft >/dev/null 2>&1 && nft list ruleset 2>/dev/null | grep -qE "hook input.*policy drop"; then
+    echo "NOTE: Custom nftables drop policy detected — make sure LAN TCP ports 29500-29501 are allowed between nodes."
+  elif command -v iptables >/dev/null 2>&1 && iptables -S INPUT 2>/dev/null | grep -qE "^-P INPUT (DROP|REJECT)"; then
+    echo "NOTE: Custom iptables INPUT DROP/REJECT policy detected — make sure LAN TCP ports 29500-29501 are allowed between nodes."
   else
-    echo "No active firewalld/ufw detected; skipping firewall rule."
+    echo "No active host firewall detected (TCP 29500-29501 unobstructed)."
   fi
 fi
