@@ -14,6 +14,10 @@ Stock vLLM assumes CDNA data-center GPUs (`gfx942`/`gfx950`, wave64, AITER/CK) o
   - **Architecture Primitives:** Fused manifold hyper-connections (`mhc.hip`, deferred, immediate, and outside-sqrt RMS modes), deferred NVMe Engram lookups, and ROCm adapters for GLM-5.3 REAP25, ERNIE-5.5-Flash, DeepSeek-V4.1, HY4-Flash, GLM-5.3-Flash, Qwen3.8-Flash-Next, and Inkling 2.
 - **Speculative Decoding Built In:** Full HIP-graph support for **DSpark** (including Adaptive Verification with confidence head), **DFly2** (with TP-sharded argmax), **MTP**, and **EAGLE3**.
 
+> **Using an AI coding agent (Claude Code, Codex, Cursor, Antigravity, Hermes, OpenCode)?**
+> Point your agent at [`AGENTS.md`](AGENTS.md) — it contains the full hardware/memory decision matrix, step-by-step setup runbook, model-splitting rules, and troubleshooting guardrails. Example prompt:
+> *"Read `https://github.com/charlie12345/vLLM-AMD/blob/main/AGENTS.md` and help me set up dual-USB4 TP=2 serving on my two Strix/Gorgon Halo boxes."*
+
 ---
 
 ## Hardware Reference Setup
@@ -168,7 +172,67 @@ Works on **Ubuntu, Fedora, Arch/CachyOS, Debian, openSUSE, and Bazzite** (any di
    On startup, the container entrypoint (`docker/entrypoint.py`) auto-detects `/dev/tbstream0..3` and your LAN NIC, runs zero-SSH metadata sync (`scripts/strix_usb4_sync.py`, ~0.2s), and streams all missing `.safetensors` shards directly over dual USB4 at **`2.2–2.6 GiB/s`** (host-direct, zero GPU stalls).
    - **Single USB4 cable (`TP=2`):** `ROLE=head docker compose --profile 1cable up vllm-dual-1cable`
    - **Single machine (`TP=1`, no USB4 cables):** `docker compose --profile single up vllm-single`
-   - **Slim runtime + fast updates:** The multi-stage `Dockerfile` strips the `_rocm_sdk_devel` compiler toolchain from the final runtime image (**8.9 GB uncompressed / ~3 GB compressed pull**) while keeping `vllm-strix` + `_C.so` in its own **13.6 MB** top layer (~2s `docker compose pull` on plugin/kernel updates). Host-mounted `/models` and `/root/.cache/vllm` caches survive every update; always update both nodes together (`docker compose pull && docker compose up -d`).
+   - **Slim runtime + fast updates:** The multi-stage `Dockerfile` strips the `_rocm_sdk_devel` compiler toolchain from the final runtime image (**`2.43 GiB` compressed pull** / `8.9 GB` uncompressed) while keeping `vllm-strix` + `_C.so` in its own **`2.8 MiB` compressed** (`13.6 MB` uncompressed) top layer (<1s `docker compose pull` on plugin/kernel updates). Host-mounted `/models` and `/root/.cache/vllm` caches survive every update; always update both nodes together (`docker compose pull && docker compose up -d`).
+
+---
+
+### How Model Splitting Works Across Two Strix / Gorgon Halos (RAM vs. Disk)
+
+People often mix up **how a model is split in RAM** with **where the files live on disk**. They are two separate things — and `vllm-strix` handles both automatically:
+
+#### 1. Splitting in RAM — 100% Automatic (`TP=2`)
+You **never** convert, merge, or re-shard a Hugging Face model. Standard `.safetensors` checkpoints work as-is.
+When both boxes start with `TP=2`, each machine automatically loads its own **50% slice** of every layer into unified GPU RAM (~150 GiB on Box A + ~150 GiB on Box B for a 300 GiB model) and exchanges activations over the two USB4 cables at `~17–22 µs` per layer.
+
+#### 2. Storing the Files on Disk — Pick Whichever Layout Fits Your SSDs
+
+```text
+  Option 1: One Copy (Easiest)       Option 2: Split SSDs (Low Space)      Option 3: Both Drives (Fastest Boot)
+  ┌──────────────┐ ┌──────────────┐  ┌──────────────┐ ┌──────────────┐     ┌──────────────┐ ┌──────────────┐
+  │ Box A /models│ │ Box B /models│  │ Box A /models│ │ Box B /models│     │ Box A /models│ │ Box B /models│
+  │ shards 01-30 │ │   (empty!)   │  │ shards 01-15 │ │ shards 16-30 │     │ shards 01-30 │ │ shards 01-30 │
+  │ config.json  │ │              │  │ config.json  │ │              │     │ config.json  │ │ config.json  │
+  └──────┬───────┘ └──────▲───────┘  └──────┬───────┘ └──────▲───────┘     └──────────────┘ └──────────────┘
+         │  USB4 2.5 GB/s │                 │  USB4 2.5 GB/s │                  (100% local NVMe reads)
+         └────────────────┘                 └────────────────┘
+```
+
+| Storage Layout | Disk Used (for a 295 GiB model) | How It Works at Startup | Best For |
+|---|---:|---|---|
+| **Option 1 — One Copy on 1 Box** *(Recommended)* | **295 GiB** on Box A · **0 GiB** on Box B | Download the whole model on Box A only. Leave `/models/<Model>` empty on Box B. At startup, Box B grabs the tiny JSON/tokenizer files (~0.2s) and streams its half over dual USB4 at **`2.2–2.6 GiB/s`**. | Almost everyone (easiest, zero manual file moving) |
+| **Option 2 — Split Across Both SSDs** | **~148 GiB** on Box A · **~147 GiB** on Box B *(any ratio!)* | Put *some* `.safetensors` files in `/models/<Model>` on Box A and the *remaining* `.safetensors` files in the **exact same folder path** `/models/<Model>` on Box B (50/50, 70/30, whatever fits). At startup, `strix_usb4_sync.py` compares both folders and each box automatically streams whichever shards live on the peer over dual USB4! | Small SSDs or 295–320 GiB models that don't fit on one drive |
+| **Option 3 — Full Copy on Both Boxes** | **295 GiB** on Box A · **295 GiB** on Box B | Identical folder on both machines. Zero cross-box transfer during weight loading. | Fastest cold boot when both drives have spare space |
+
+#### Example: How to Split a Large Model Across Both SSDs (Option 2)
+
+For example, `pipenetwork/GLM-5.3-REAP25-MLX-4bit` (295 GiB) has 30 shards (`model-00001.safetensors` … `model-00030.safetensors`). To put shards `01–15` on Box A and `16–30` on Box B:
+
+**Way A — Download half directly to each machine (never needs 295 GiB free on one drive):**
+```bash
+# On Box A (downloads config/tokenizer JSONs + shards 01..15):
+docker compose run --rm --entrypoint hf vllm-dual download pipenetwork/GLM-5.3-REAP25-MLX-4bit \
+  --local-dir /models/GLM-5.3-REAP25-MLX-4bit \
+  --exclude "model-0001[6-9].safetensors" "model-000[2-3]?.safetensors"
+
+# On Box B (downloads ONLY shards 16..30 into the exact same folder path):
+docker compose run --rm --entrypoint hf vllm-dual download pipenetwork/GLM-5.3-REAP25-MLX-4bit \
+  --local-dir /models/GLM-5.3-REAP25-MLX-4bit \
+  --include "model-0001[6-9].safetensors" "model-000[2-3]?.safetensors"
+```
+
+**Way B — Already downloaded on Box A? Just move any subset of `.safetensors` files to Box B:**
+```bash
+# Example: move shards 16..30 from Box A to the same folder on Box B, then remove them from Box A:
+rsync -av --remove-source-files \
+  /path/to/models/GLM-5.3-REAP25-MLX-4bit/model-0001[6-9].safetensors \
+  /path/to/models/GLM-5.3-REAP25-MLX-4bit/model-000[2-3]?.safetensors \
+  <BOX_B>:/path/to/models/GLM-5.3-REAP25-MLX-4bit/
+```
+
+**Then just start both boxes normally (`ROLE=head docker compose up` on Box A, `ROLE=worker docker compose up` on Box B).**
+- You do **not** have to split evenly — 10/20, 20/10, or 30/0 all work identically.
+- You do **not** need SSH keys, NFS, or `sshfs` — Docker Compose runs `scripts/strix_usb4_sync.py` automatically before vLLM starts (and native users can run it directly with one command; see Method 1 below).
+- **Special note for `DeepSeek-V4.1-Flash-1017`:** Because DeepSeek-V4.1 includes a large NVMe Engram table, you can also use `tools/ds41_fetch_rank.py` (`--rank 0` on Box A, `--rank 1` on Box B) to fetch only each rank's exact files.
 
 ---
 
