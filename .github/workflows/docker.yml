@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Builds and publishes the slim multi-stage gfx1151 Docker image to GHCR.
-#
-# Kept manual-only (workflow_dispatch) while the repository is private so it never
-# incurs unexpected private Actions minutes or GHCR storage charges.
-# Once the repository and GHCR package are set to Public (100% free), uncomment the
-# `push:` block below to auto-publish on every commit to main.
+# Public repository + Public GHCR package: 100% free GitHub Actions & GHCR hosting.
 
 name: Build & Publish gfx1151 Docker Image
 
@@ -19,17 +15,16 @@ on:
         description: "Image tag to publish"
         required: false
         default: "gfx1151"
-  # Uncomment once repository + GHCR package are Public:
-  # push:
-  #   branches: ["main"]
-  #   paths:
-  #     - "Dockerfile"
-  #     - "csrc/**"
-  #     - "vllm_strix/**"
-  #     - "docker/**"
-  #     - "scripts/strix_usb4_sync.py"
-  #     - "CMakeLists.txt"
-  #     - "pyproject.toml"
+  push:
+    branches: ["main"]
+    paths:
+      - "Dockerfile"
+      - "csrc/**"
+      - "vllm_strix/**"
+      - "docker/**"
+      - "scripts/strix_usb4_sync.py"
+      - "CMakeLists.txt"
+      - "pyproject.toml"
 
 permissions:
   contents: read

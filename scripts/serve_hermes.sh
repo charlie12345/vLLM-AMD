@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Serve real Qwen3-235B-A22B-Instruct-2507 on the Strix pair for Hermes / agents:
 # OpenAI API on 127.0.0.1:8080 (the port hermes-model-tunnel forwards to amd-halo:18090), 262K context,
 # prefix caching, Qwen3 tool calls, EAGLE3 k=1. Production Inkling must be down (held by the

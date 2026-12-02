@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Start or stop a vLLM tensor-parallel pair over USB4: rank 0 on caf-desktop2 (API server),
 # rank 1 headless on amd-halo. Both run as transient user units so they stop with SIGTERM,
 # which lets vLLM tear down its process groups and the USB4 channel close with its goodbye.

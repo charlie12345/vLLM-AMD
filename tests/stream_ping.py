@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Per-stream USB4 ping: both nodes run it at once with the same device; each writes N bytes and reads N bytes with a
 select timeout, verifies the pattern, closes cleanly. Usage: stream_ping.py /dev/tbstreamK RANK [bytes] [timeout_s]"""
 import os, select, sys, threading, time

@@ -336,7 +336,7 @@ def main() -> int:
         )
 
         # Zero-SSH automatic metadata sync & USB4 shard staging before vLLM launches
-        if os.environ.get("USB4_SYNC", "1") != "0":
+        if os.environ.get("USB4_SYNC", "1") != "0" and os.path.isabs(model_path):
             sync_cmd = [
                 sys.executable, "/opt/vllm-strix/scripts/strix_usb4_sync.py",
                 "--node-rank", str(node_rank),
@@ -344,7 +344,7 @@ def main() -> int:
                 "--sync-port", str(master_port + 1),
                 "--dir", model_path,
             ]
-            if draft_path:
+            if draft_path and os.path.isabs(draft_path):
                 sync_cmd += ["--dir", draft_path]
             subprocess.run(sync_cmd, check=True)
 

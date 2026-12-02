@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Sample the GPU DPM levels (sclk / mclk / fclk current state) every 50 ms for $1 seconds.
 D=$(ls -d /sys/class/drm/card*/device | while read d; do [ -f $d/pp_dpm_mclk ] && echo $d; done | head -1)
 end=$(( $(date +%s) + ${1:-10} ))

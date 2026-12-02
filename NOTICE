@@ -1,17 +1,69 @@
 vllm-strix
 Copyright 2026 charlie12345
 
-This product includes software developed by third parties under the Apache License 2.0:
+This product includes software developed by third parties:
 
-radiance (https://github.com/hcharbonnier/radiance-rdna3, imported at commit
-f3e4893f71e6892e693501080afada9afe3769aa)
-  Copyright 2026 Deadcode and the radiance contributors.
-  Files under csrc/third_party/radiance/ are copied or derived from radiance's libhalo
-  (the Strix Halo gfx1151 kernel library). Each file keeps its original header and states
-  any change made here. See csrc/third_party/radiance/NOTICE for the upstream NOTICE and its
-  contributor list.
+-------------------------------------------------------------------------------
+1. radiance / libhalo (Apache License 2.0)
+   https://github.com/hcharbonnier/radiance-rdna3
+   Imported at commit f3e4893f71e6892e693501080afada9afe3769aa
+   Copyright 2026 Deadcode and the radiance contributors.
 
-GORGON Engine 2 / strix-halo-engine-lab (https://github.com/hyukudan/strix-halo-engine-lab,
-consulted at commit f621ac403ed97de615ef619dd7b582671b062367)
-  The USB4 tbstream wire contract used by csrc/usb4/ was learned from its usb4_host transport.
-  Files that copy code from it say so in their header.
+   Files under csrc/third_party/radiance/ are copied or derived from radiance's
+   libhalo (the Strix Halo gfx1151 kernel library). Each file retains its
+   original header and notes any modification made here. See
+   csrc/third_party/radiance/NOTICE and csrc/third_party/radiance/LICENSE for
+   the upstream NOTICE, contributor list, and license text.
+
+-------------------------------------------------------------------------------
+2. GORGON Engine 2 / strix-halo-engine-lab (Apache License 2.0)
+   https://github.com/hyukudan/strix-halo-engine-lab
+   Consulted at commit f621ac403ed97de615ef619dd7b582671b062367
+
+   The USB4 tbstream wire contract used by csrc/usb4/ was learned from its
+   usb4_host transport. Files derived from or referencing it note so in their
+   headers.
+
+-------------------------------------------------------------------------------
+3. ggml / llama.cpp (MIT License)
+   https://github.com/ggml-org/llama.cpp
+   File: csrc/kernels/iq_grids.h (i-quant codebooks by Iwan Kawrakow)
+
+   Copyright (c) 2023-2026 The ggml authors
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+-------------------------------------------------------------------------------
+4. vLLM (Apache License 2.0)
+   https://github.com/vllm-project/vllm
+   Copyright contributors to the vLLM project.
+
+   vllm-strix is an out-of-tree plugin targeting vLLM's platform and general
+   plugin interfaces.
+
+-------------------------------------------------------------------------------
+5. Baidu vLLM-ERNIE (Apache License 2.0)
+   https://github.com/baidu/vLLM-ERNIE
+
+   vllm_strix/ernie55.py provides a runtime ROCm/gfx1151 bridge for the
+   upstream vLLM-ERNIE plugin when installed alongside vllm-strix.
+
+-------------------------------------------------------------------------------
+6. AngelSpec / Tencent (Apache License 2.0 / MIT)
+   Consulted as reference for DFly2 speculative decoding compatibility.

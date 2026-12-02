@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Model-test window for vllm-strix: stop the Inkling pair, run the kernel, loopback, USB4 pair
 # and vLLM tests, restore the Inkling pair whatever happens. Run with run_in_background.
 #   window.sh [stages...]   stages: kernels loopback pair vllm  (default: all)

@@ -155,8 +155,8 @@ Works on **Ubuntu, Fedora, Arch/CachyOS, Debian, openSUSE, and Bazzite** (any di
    # Edit .env on both machines: set MODELS_DIR, MASTER_ADDR (Node 0 IP), PROFILE, MODEL_PATH
    # (KV_CACHE_GB=auto automatically trims >=16 GiB profiles to 8 GiB on 128 GiB Strix Halo)
 
-   # Build locally (or `docker compose pull` once published to GHCR):
-   docker compose build
+   # Pull the prebuilt gfx1151 image (~3 GB compressed pull; or `docker compose build` to build locally):
+   docker compose pull
 
    # Terminal on Node 0 (API server on :8080):
    ROLE=head docker compose up
@@ -164,11 +164,11 @@ Works on **Ubuntu, Fedora, Arch/CachyOS, Debian, openSUSE, and Bazzite** (any di
    # Terminal on Node 1 (headless peer):
    ROLE=worker docker compose up
    ```
-   *(Using **Podman** on Fedora instead of Docker? Swap `docker compose` for `podman compose`, or with rootless `podman run` add `--security-opt label=disable --group-add=keep-groups`.)*
+   *(Using rootless **Podman** on Fedora/Bazzite instead of Docker? Set `group_add: [keep-groups]` in `docker-compose.yml` or pass `--security-opt label=disable --group-add=keep-groups` with `podman run`.)*
    On startup, the container entrypoint (`docker/entrypoint.py`) auto-detects `/dev/tbstream0..3` and your LAN NIC, runs zero-SSH metadata sync (`scripts/strix_usb4_sync.py`, ~0.2s), and streams all missing `.safetensors` shards directly over dual USB4 at **`2.2–2.6 GiB/s`** (host-direct, zero GPU stalls).
    - **Single USB4 cable (`TP=2`):** `ROLE=head docker compose --profile 1cable up vllm-dual-1cable`
    - **Single machine (`TP=1`, no USB4 cables):** `docker compose --profile single up vllm-single`
-   - **Slim runtime + fast updates:** The multi-stage `Dockerfile` strips the 5.4 GB `_rocm_sdk_devel` compiler toolchain from the final runtime image (**~2.5–3 GB compressed pull**) while keeping `vllm-strix` + `_C.so` in its own **~15 MB** top layer (~2s `docker compose pull` on plugin/kernel updates). Host-mounted `/models` and `/root/.cache/vllm` caches survive every update; always update both nodes together (`docker compose pull && docker compose up -d`).
+   - **Slim runtime + fast updates:** The multi-stage `Dockerfile` strips the `_rocm_sdk_devel` compiler toolchain from the final runtime image (**8.9 GB uncompressed / ~3 GB compressed pull**) while keeping `vllm-strix` + `_C.so` in its own **13.6 MB** top layer (~2s `docker compose pull` on plugin/kernel updates). Host-mounted `/models` and `/root/.cache/vllm` caches survive every update; always update both nodes together (`docker compose pull && docker compose up -d`).
 
 ---
 

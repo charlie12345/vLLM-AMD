@@ -22,6 +22,7 @@ x-vllm-common: &vllm-common
   security_opt:
     - seccomp=unconfined
     - label=disable  # allows Fedora/RHEL/Bazzite SELinux hosts to access /models & /dev/tbstream*
+  # Docker uses host video/render groups; for rootless Podman (Fedora/Bazzite), use `keep-groups`
   group_add:
     - video
     - render
@@ -90,4 +91,5 @@ services:
       SERVED_NAME: ${SERVED_NAME:-}
       PORT: ${PORT:-8080}
       API_HOST: ${API_HOST:-0.0.0.0}
+      KV_CACHE_GB: ${KV_CACHE_GB:-auto}
       EXTRA_ARGS: ${EXTRA_ARGS:-}
