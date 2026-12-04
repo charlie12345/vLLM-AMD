@@ -742,6 +742,31 @@ def _patch_qwen4_dense_w8() -> None:
         _wrap_init(cls, is_dflash=is_df)
 
 
+def _patch_qwen4_compile_cache_key() -> None:
+    """Include Qwen4 strix env knobs in vLLM's AOT compile cache key so toggling
+    `VLLM_STRIX_QWEN4_DENSE_W8` or `VLLM_STRIX_QWEN4_AUX_MODE` never replays a stale graph.
+    """
+    try:
+        from vllm.compilation import caching as vcache
+    except ImportError:
+        return
+    orig = getattr(vcache, "aot_compile_hash_factors", None)
+    if orig is None or getattr(orig, "_strix_qwen4_key", False):
+        return
+
+    @wraps(orig)
+    def _aot_factors_with_strix(vllm_config):
+        factors = list(orig(vllm_config))
+        aux = os.environ.get("VLLM_STRIX_QWEN4_AUX_MODE", "norm_mean")
+        w8 = os.environ.get("VLLM_STRIX_QWEN4_DENSE_W8", "0")
+        factors.append(f"strix_qwen4_aux={aux}")
+        factors.append(f"strix_qwen4_dense_w8={w8}")
+        return factors
+
+    _aot_factors_with_strix._strix_qwen4_key = True
+    vcache.aot_compile_hash_factors = _aot_factors_with_strix
+
+
 def register() -> None:
     if os.environ.get("VLLM_STRIX_QWEN38", "1") == "0":
         return
@@ -752,3 +777,4 @@ def register() -> None:
     _patch_lm_head()
     _patch_qsa_ring_capacity()
     _patch_qwen4_dense_w8()
+    _patch_qwen4_compile_cache_key()
