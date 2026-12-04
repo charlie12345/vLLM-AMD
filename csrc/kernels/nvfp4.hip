@@ -31,7 +31,7 @@ typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
 
 constexpr int kThreads = 256;
 constexpr int kKPerLane = 32;   // 16 bytes = 32 E2M1 nibbles = 2 FP8 scale blocks of 16
-constexpr int kDedupChunk = 6;  // covers DSpark (T=5) and DFly2 (T=6) in one pass
+constexpr int kDedupChunk = 8;  // covers DSpark (T=5), DFly2 (T=6), and DFlash2 (T=8) in one pass
 
 __device__ __forceinline__ uint4 load_stream(const std::uint8_t* p) {
   const u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(p));
@@ -488,9 +488,17 @@ void moe_nvfp4(const MoeNvfp4& a, hipStream_t s) {
                        a.gs13, reinterpret_cast<_Float16*>(a.inter), a.I, a.H, a.gate_cap, a.up_cap, a.swiglu_limit,
                        a.interleaved_gu ? 1 : 0, a.model_bf16 ? 1 : 0);
     check("moe_nvfp4_gate_up_dedup");
-    hipLaunchKernelGGL((moe_nvfp4_down_dedup_kernel<LPR, INF>), dim3((a.H + rpb - 1) / rpb, pairs),
-                       dim3(kThreads), 0, s, reinterpret_cast<const _Float16*>(a.inter), a.topk_ids, a.expert_map,
-                       pairs, a.w2, a.s2, a.gs2, a.down_part, a.I, a.H);
+    if (a.I <= 256) {
+      constexpr int LPR_D = 8, INF_D = 1;
+      constexpr int rpb_d = (kThreads / 32) * (32 / LPR_D);
+      hipLaunchKernelGGL((moe_nvfp4_down_dedup_kernel<LPR_D, INF_D>), dim3((a.H + rpb_d - 1) / rpb_d, pairs),
+                         dim3(kThreads), 0, s, reinterpret_cast<const _Float16*>(a.inter), a.topk_ids, a.expert_map,
+                         pairs, a.w2, a.s2, a.gs2, a.down_part, a.I, a.H);
+    } else {
+      hipLaunchKernelGGL((moe_nvfp4_down_dedup_kernel<LPR, INF>), dim3((a.H + rpb - 1) / rpb, pairs),
+                         dim3(kThreads), 0, s, reinterpret_cast<const _Float16*>(a.inter), a.topk_ids, a.expert_map,
+                         pairs, a.w2, a.s2, a.gs2, a.down_part, a.I, a.H);
+    }
     check("moe_nvfp4_down_dedup");
     hipLaunchKernelGGL(moe_nvfp4_combine_kernel, dim3((a.H + kThreads - 1) / kThreads, a.T), dim3(kThreads), 0, s,
                        a.down_part, a.top_k, a.out, a.out_stride, a.out_fmt, a.H);
@@ -501,9 +509,17 @@ void moe_nvfp4(const MoeNvfp4& a, hipStream_t s) {
                        reinterpret_cast<_Float16*>(a.inter), a.I, a.H, a.gate_cap, a.up_cap, a.swiglu_limit,
                        a.interleaved_gu ? 1 : 0, a.model_bf16 ? 1 : 0);
     check("moe_nvfp4_gate_up");
-    hipLaunchKernelGGL((moe_nvfp4_down_kernel<LPR, INF>), dim3((a.H + rpb - 1) / rpb, a.T), dim3(kThreads), 0, s,
-                       reinterpret_cast<const _Float16*>(a.inter), a.topk_ids, a.expert_map, a.top_k, a.w2, a.s2,
-                       a.gs2, a.out, a.out_stride, a.out_fmt, a.I, a.H);
+    if (a.I <= 256) {
+      constexpr int LPR_D = 8, INF_D = 1;
+      constexpr int rpb_d = (kThreads / 32) * (32 / LPR_D);
+      hipLaunchKernelGGL((moe_nvfp4_down_kernel<LPR_D, INF_D>), dim3((a.H + rpb_d - 1) / rpb_d, a.T), dim3(kThreads),
+                         0, s, reinterpret_cast<const _Float16*>(a.inter), a.topk_ids, a.expert_map, a.top_k, a.w2,
+                         a.s2, a.gs2, a.out, a.out_stride, a.out_fmt, a.I, a.H);
+    } else {
+      hipLaunchKernelGGL((moe_nvfp4_down_kernel<LPR, INF>), dim3((a.H + rpb - 1) / rpb, a.T), dim3(kThreads), 0, s,
+                         reinterpret_cast<const _Float16*>(a.inter), a.topk_ids, a.expert_map, a.top_k, a.w2, a.s2,
+                         a.gs2, a.out, a.out_stride, a.out_fmt, a.I, a.H);
+    }
     check("moe_nvfp4_down");
   }
 }

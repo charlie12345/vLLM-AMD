@@ -76,12 +76,24 @@ ${VLLM_STRIX_W4_DEDUP:+--setenv=VLLM_STRIX_W4_DEDUP=$VLLM_STRIX_W4_DEDUP} \
 ${VLLM_STRIX_MOE_GU_LPR:+--setenv=VLLM_STRIX_MOE_GU_LPR=$VLLM_STRIX_MOE_GU_LPR} \
 ${VLLM_STRIX_MOE_DN:+--setenv=VLLM_STRIX_MOE_DN=$VLLM_STRIX_MOE_DN} \
 ${VLLM_STRIX_W4_PAD:+--setenv=VLLM_STRIX_W4_PAD=$VLLM_STRIX_W4_PAD} \
-${VLLM_STRIX_USB4_LOAD:+--setenv=VLLM_STRIX_USB4_LOAD=$VLLM_STRIX_USB4_LOAD}"
+${VLLM_STRIX_USB4_LOAD:+--setenv=VLLM_STRIX_USB4_LOAD=$VLLM_STRIX_USB4_LOAD} \
+${VLLM_STRIX_QWEN4_AUX_MODE:+--setenv=VLLM_STRIX_QWEN4_AUX_MODE=$VLLM_STRIX_QWEN4_AUX_MODE} \
+${VLLM_STRIX_QWEN4_DENSE_W8:+--setenv=VLLM_STRIX_QWEN4_DENSE_W8=$VLLM_STRIX_QWEN4_DENSE_W8}"
 }
 
 case "${1:-}" in
   up)
     model=$2; shift 2
+    if [ "${VLLM_STRIX_USB4:-1}" != "0" ]; then
+      if [ ! -c /dev/tbstream0 ] || ! ssh -o ConnectTimeout=5 amd-halo 'test -c /dev/tbstream0'; then
+        echo "ERROR: /dev/tbstream0 missing on local or amd-halo! Check USB4 XDomain link." >&2
+        for p in /sys/class/typec/port0 /sys/class/typec/port1; do
+          [ -d "$p" ] && echo "  $p: data=$(cat $p/data_role 2>/dev/null) power=$(cat $p/power_role 2>/dev/null) partner=$(ls -d $p/*-partner 2>/dev/null || echo none)" >&2
+        done
+        echo "  Tip: If both boxes booted simultaneously, unplug/replug one end of both USB4 cables for 3s." >&2
+        exit 1
+      fi
+    fi
     mkdir -p "$LOGDIR"; ssh amd-halo "mkdir -p $LOGDIR"
     common="serve $model --distributed-executor-backend mp --nnodes 2 --master-addr $MASTER --master-port 29500 \
 --tensor-parallel-size 2 $*"
@@ -95,7 +107,7 @@ case "${1:-}" in
       [ "${STRIX_SEG_AUTOTUNE:-1}" = 1 ] && common="$common --kernel-config '{\"enable_rocm_segmented_attn_autotune\":true}'" ;;
     esac
     ssh amd-halo "systemd-run --user --unit=vllm-strix-r1 --collect -p KillMode=mixed -p TimeoutStopSec=90 \
-$(envs 192.168.68.67) -p StandardOutput=file:$LOGDIR/$TAG-r1.log -p StandardError=file:$LOGDIR/$TAG-r1.log \
+$(envs 192.168.68.67) --setenv=VLLM_STRIX_MEM_GUARD_MIN_GIB=${R1_MEM_GUARD_MIN_GIB:-5.0} -p StandardOutput=file:$LOGDIR/$TAG-r1.log -p StandardError=file:$LOGDIR/$TAG-r1.log \
 $VPY -m vllm.entrypoints.cli.main $common --node-rank 1 --headless"
     # R0_MEMMAX (e.g. 40G): cap the rank-0 unit's memory so an OOM during loading kills vLLM, not the
     # desktop session (2026-11-25: loading over sshfs OOM-killed a Firefox tab).
@@ -103,7 +115,7 @@ $VPY -m vllm.entrypoints.cli.main $common --node-rank 1 --headless"
     memcap="-p OOMScoreAdjust=500 -p IOSchedulingClass=best-effort -p IOSchedulingPriority=6"
     [ -n "${R0_MEMMAX:-}" ] && memcap="$memcap -p MemoryMax=$R0_MEMMAX -p MemorySwapMax=0"
     eval systemd-run --user --unit=vllm-strix-r0 --collect -p KillMode=mixed -p TimeoutStopSec=90 $memcap \
-      $(envs "$MASTER") -p StandardOutput=file:$LOGDIR/$TAG-r0.log -p StandardError=file:$LOGDIR/$TAG-r0.log \
+      $(envs "$MASTER") --setenv=VLLM_STRIX_MEM_GUARD_MIN_GIB=${R0_MEM_GUARD_MIN_GIB:-8.0} -p StandardOutput=file:$LOGDIR/$TAG-r0.log -p StandardError=file:$LOGDIR/$TAG-r0.log \
       $VPY -m vllm.entrypoints.cli.main $common --node-rank 0 --host 127.0.0.1 --port $PORT
     ;;
   down)

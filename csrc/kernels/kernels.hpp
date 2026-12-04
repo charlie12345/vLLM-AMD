@@ -156,6 +156,43 @@ struct W8Gemv {
   int groups = 1;        // batched independent groups (e.g. DSv4.1 wo_a): x [M][groups][K], w [groups*N][K], out [M][groups*N]
 };
 
+struct W8AffineGemv {
+  const std::uint16_t* x = nullptr;       // [M][K] bf16/f16 activations
+  std::int64_t x_stride = 0;
+  const std::uint8_t* w = nullptr;        // [N][ldw] uint8 codes 0..255
+  const std::uint16_t* scales = nullptr;  // [N][K/G] bf16/f16 per-group scales
+  const std::uint16_t* qbiases = nullptr; // [N][K/G] bf16/f16 per-group affine biases (w = q * scale + qbias)
+  const std::uint16_t* bias = nullptr;    // optional linear bias [N]
+  std::uint16_t* out = nullptr;           // [M][N] bf16/f16 output
+  std::int64_t out_stride = 0;
+  int M = 0, N = 0, K = 0, G = 64;
+  bool bf16 = true;
+  std::int64_t ldw = 0;  // weight row stride in bytes (0 = K)
+};
+
+void w8_affine_gemv(const W8AffineGemv& a, hipStream_t stream);
+void w8_affine_dequant(const std::uint8_t* w, const std::uint16_t* scales, const std::uint16_t* qbiases,
+                       std::uint16_t* out, int N, int K, int G, bool bf16, hipStream_t stream, std::int64_t ldw = 0);
+
+struct W6AffineGemv {
+  const std::uint16_t* x = nullptr;       // [M][K] bf16/f16 activations
+  std::int64_t x_stride = 0;
+  const std::uint8_t* w = nullptr;        // [N][ldw] MLX 6-bit packed bitstream (12 B per 16 weights)
+  const std::uint16_t* scales = nullptr;  // [N][K/G] bf16/f16 per-group scales
+  const std::uint16_t* qbiases = nullptr; // [N][K/G] bf16/f16 per-group affine biases (w = q * scale + qbias)
+  const std::uint16_t* bias = nullptr;    // optional linear bias [N]
+  std::uint16_t* out = nullptr;           // [M][N] bf16/f16 output
+  std::int64_t out_stride = 0;
+  int M = 0, N = 0, K = 0, G = 64;
+  bool bf16 = true;
+  std::int64_t ldw = 0;  // weight row stride in bytes (0 = K * 3 / 4)
+  float* x_gsum = nullptr;  // optional [M][K/G] f32 scratch for precomputed group sums (M >= 2)
+};
+
+void w6_affine_gemv(const W6AffineGemv& a, hipStream_t stream);
+void w6_affine_dequant(const std::uint8_t* w, const std::uint16_t* scales, const std::uint16_t* qbiases,
+                       std::uint16_t* out, int N, int K, int G, bool bf16, hipStream_t stream, std::int64_t ldw = 0);
+
 struct MoeW8 {
   const std::uint16_t* x = nullptr;  // [T][H]
   std::int64_t x_stride = 0;

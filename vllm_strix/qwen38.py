@@ -113,24 +113,23 @@ def _patch_qsa_ring_capacity() -> None:
 
     For MTP k=5 with compress_ratio=4, span=9 rounds to 12, which does not divide the
     64-aligned attention block size (1664). Rounding capacity up to the smallest multiple
-    of compress_ratio that divides block_size (16) satisfies both CircularBufferManager
+    of compress_ratio that divides block_size (16) satisfies both CircularBufferSpec
     and every kernel reading state_cache.shape[1].
     """
     try:
         from vllm.models.qwen4_exp.common import qsa_indexer as qi
         from vllm.utils.math_utils import round_up
-        from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
-        from vllm.v1.kv_cache_interface import AttentionSpec
+        from vllm.v1.kv_cache_interface import CircularBufferSpec
     except ImportError:
         return
 
     cls = qi.QSARawKeyCache
-    if getattr(cls, "_strix_ring_cap", False):
+    if getattr(cls, "_strix_ring_cap", False) or not hasattr(cls, "get_kv_cache_spec"):
         return
-    orig = cls.get_kv_cache_config
+    orig = cls.get_kv_cache_spec
 
     @wraps(orig)
-    def get_kv_cache_config(self, vllm_config):
+    def get_kv_cache_spec(self, vllm_config):
         span = self.compress_ratio + vllm_config.num_speculative_tokens
         capacity = round_up(span, self.compress_ratio)
         bs = self.cache_config.block_size
@@ -146,22 +145,610 @@ def _patch_qsa_ring_capacity() -> None:
             "vllm-strix: widened QSA ring capacity %d -> %d to divide attention block_size %d",
             capacity, cap, bs,
         )
-        spec = AttentionSpec(
+        return CircularBufferSpec(
             block_size=cap,
             num_kv_heads=1,
             head_size=self.head_size,
             head_size_v=0,
             dtype=self.dtype,
         )
-        return CircularBufferManager.layer_config(spec)
 
-    cls.get_kv_cache_config = get_kv_cache_config
+    cls.get_kv_cache_spec = get_kv_cache_spec
     cls._strix_ring_cap = True
+
+
+def _patch_qwen4_moe_alias() -> None:
+    """Alias official Qwen4 (`qwen4_moe` / `Qwen4Moe*`) onto vLLM's `qwen4_exp` AMD backend."""
+    try:
+        from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+        from transformers.models.qwen4_exp.configuration_qwen4_exp import (
+            Qwen4ExpConfig,
+            Qwen4ExpTextConfig,
+            Qwen4ExpVisionConfig,
+        )
+    except ImportError:
+        return
+
+    def _normalize_qwen4_cfg(cfg):
+        mt = getattr(cfg, "model_type", None)
+        archs = list(getattr(cfg, "architectures", None) or [])
+        if mt in ("qwen4_moe", "qwen4_moe_text") or any(
+            isinstance(a, str) and a.startswith("Qwen4Moe") for a in archs
+        ):
+            if mt == "qwen4_moe":
+                cfg.model_type = "qwen4_exp"
+            elif mt == "qwen4_moe_text":
+                cfg.model_type = "qwen4_exp_text"
+            if archs:
+                cfg.architectures = [
+                    a.replace("Qwen4Moe", "Qwen4Exp") if isinstance(a, str) else a
+                    for a in archs
+                ]
+            tc = getattr(cfg, "text_config", None)
+            if tc is not None and getattr(tc, "model_type", None) == "qwen4_moe_text":
+                tc.model_type = "qwen4_exp_text"
+            vc = getattr(cfg, "vision_config", None)
+            if vc is not None and getattr(vc, "model_type", None) == "qwen4_moe_vision":
+                vc.model_type = "qwen4_exp_vision"
+        return cfg
+
+    class _Qwen4MoeVisionConfig(Qwen4ExpVisionConfig):
+        def __init__(self, *args, **kwargs):
+            kwargs["model_type"] = "qwen4_exp_vision"
+            super().__init__(*args, **kwargs)
+            self.model_type = "qwen4_exp_vision"
+
+    class _Qwen4MoeTextConfig(Qwen4ExpTextConfig):
+        def __init__(self, *args, **kwargs):
+            kwargs["model_type"] = "qwen4_exp_text"
+            super().__init__(*args, **kwargs)
+            self.model_type = "qwen4_exp_text"
+
+    class _Qwen4MoeConfig(Qwen4ExpConfig):
+        def __init__(self, *args, **kwargs):
+            kwargs["model_type"] = "qwen4_exp"
+            if isinstance(kwargs.get("text_config"), dict):
+                tc = dict(kwargs["text_config"])
+                if tc.get("model_type") == "qwen4_moe_text":
+                    tc["model_type"] = "qwen4_exp_text"
+                kwargs["text_config"] = tc
+            if isinstance(kwargs.get("vision_config"), dict):
+                vc = dict(kwargs["vision_config"])
+                if vc.get("model_type") == "qwen4_moe_vision":
+                    vc["model_type"] = "qwen4_exp_vision"
+                kwargs["vision_config"] = vc
+            if isinstance(kwargs.get("architectures"), list):
+                kwargs["architectures"] = [
+                    a.replace("Qwen4Moe", "Qwen4Exp") if isinstance(a, str) else a
+                    for a in kwargs["architectures"]
+                ]
+            super().__init__(*args, **kwargs)
+            _normalize_qwen4_cfg(self)
+
+    for alias, cls in (
+        ("qwen4_moe", _Qwen4MoeConfig),
+        ("qwen4_moe_text", _Qwen4MoeTextConfig),
+        ("qwen4_moe_vision", _Qwen4MoeVisionConfig),
+    ):
+        try:
+            CONFIG_MAPPING.register(alias, cls, exist_ok=True)
+        except Exception:
+            pass
+
+    try:
+        import vllm.transformers_utils.config as vcfg
+    except ImportError:
+        return
+
+    if not getattr(vcfg.get_config, "_strix_qwen4_alias", False):
+        orig_get_config = vcfg.get_config
+
+        @wraps(orig_get_config)
+        def _get_config_with_qwen4(*args, **kwargs):
+            # Ensure qwen4_moe -> qwen4_exp normalization runs BEFORE any hf_config_override
+            # (e.g. SpeculativeConfig MTP conversion).
+            override = kwargs.get("hf_config_override")
+            if override is not None:
+                def _wrapped_override(cfg):
+                    return override(_normalize_qwen4_cfg(cfg))
+                kwargs = dict(kwargs)
+                kwargs["hf_config_override"] = _wrapped_override
+            cfg = orig_get_config(*args, **kwargs)
+            return _normalize_qwen4_cfg(cfg)
+
+        _get_config_with_qwen4._strix_qwen4_alias = True
+        vcfg.get_config = _get_config_with_qwen4
+        for mod_name in ("vllm.config.model", "vllm.tokenizers.registry"):
+            try:
+                import sys
+
+                mod = sys.modules.get(mod_name)
+                if mod is not None and getattr(mod, "get_config", None) is orig_get_config:
+                    mod.get_config = _get_config_with_qwen4
+            except Exception:
+                pass
+        logger.info("vllm-strix: registered qwen4_moe -> qwen4_exp config/model alias")
+
+    try:
+        from vllm.model_executor.models.registry import ModelRegistry
+
+        for alias, target in (
+            ("Qwen4MoeForConditionalGeneration", "Qwen4ExpForConditionalGeneration"),
+            ("Qwen4MoeForCausalLM", "Qwen4ExpForCausalLM"),
+            ("Qwen4MoeMTP", "Qwen4ExpMTP"),
+        ):
+            if alias not in ModelRegistry.get_supported_archs():
+                ModelRegistry.register_model(alias, f"vllm.models.qwen4_exp:{target}")
+    except Exception:
+        pass
+
+
+def _patch_modelopt_nvfp4_moe() -> None:
+    """Wire ModelOptNvFp4FusedMoE (e.g. RadixArk/Qwen4-35B-A3B-NVFP4) to strix::moe_nvfp4 on gfx1151."""
+    try:
+        from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase
+        from vllm.model_executor.layers.fused_moe.config import (
+            FUSED_MOE_UNQUANTIZED_CONFIG,
+        )
+        from vllm.model_executor.layers.quantization import modelopt as mo
+        from vllm.model_executor.utils import retire_parameter
+    except ImportError as exc:
+        logger.warning("vllm-strix: _patch_modelopt_nvfp4_moe import failed: %s", exc)
+        return
+
+    cls = getattr(mo, "ModelOptNvFp4FusedMoE", None)
+    if cls is None or getattr(cls, "_strix_nvfp4", False):
+        return
+
+    import vllm_strix.ops  # noqa: F401
+
+    def _safe_direct_scale(gs: torch.Tensor, name: str) -> torch.Tensor:
+        gs_f = gs.float()
+        bad = (~torch.isfinite(gs_f)) | (gs_f.abs() <= 1e-12)
+        if bool(bad.any()):
+            logger.warning_once(
+                "strix modelopt nvfp4: %s has non-finite/zero scales; clamping to 1.0",
+                name,
+            )
+            gs_f = torch.where(bad, torch.ones_like(gs_f), gs_f)
+        return gs_f.contiguous()
+
+    def _nvfp4_init(self, quant_config, moe_config, scale_encoding=None):
+        FusedMoEMethodBase.__init__(self, moe_config)
+        self.quant_config = quant_config
+        self.use_a16 = True
+        self.uses_input_scales = False
+        self.per_token_activation = False
+        self.nvfp4_backend = None
+        self.use_global_sf = False
+        self.csf_scales = False
+        self.moe_kernel = None
+
+    def _nvfp4_process_weights(self, layer) -> None:
+        s13 = layer.w13_weight_scale.data
+        gs13_raw = layer.w13_weight_scale_2.data
+        if self.moe.is_act_and_mul and gs13_raw.ndim >= 2 and gs13_raw.shape[-1] == 2:
+            gs1 = gs13_raw[:, 0].float()
+            gs3 = gs13_raw[:, 1].float()
+            valid = (
+                torch.isfinite(gs1)
+                & torch.isfinite(gs3)
+                & (gs1.abs() > 1e-12)
+                & (gs3.abs() > 1e-12)
+            )
+            if bool(valid.all()) and not torch.allclose(gs1, gs3):
+                # ModelOpt weight_scale_2 is direct multiplicative (w = q * s * gs).
+                # Normalize to max(|gs1|, |gs3|) so |gs_i / gs_common| <= 1.0 (zero FP8 overflow).
+                I = s13.shape[1] // 2
+                gs_common = torch.maximum(gs1.abs(), gs3.abs()).clamp_min(1e-12)
+                r1 = (gs1 / gs_common).unsqueeze(-1).unsqueeze(-1)
+                r3 = (gs3 / gs_common).unsqueeze(-1).unsqueeze(-1)
+                s13_f = s13.float()
+                s13_f[:, :I, :] *= r1
+                s13_f[:, I:, :] *= r3
+                s13 = s13_f.to(torch.float8_e4m3fn)
+                gs13_use = gs_common
+                logger.info_once(
+                    "strix modelopt nvfp4: rescaled distinct gate/up weight_scale_2 into w13_weight_scale"
+                )
+            else:
+                gs13_use = gs1
+        else:
+            gs13_use = gs13_raw.reshape(-1).float()
+
+        layer.strix_w13 = layer.w13_weight.data.contiguous()
+        layer.strix_s13 = s13.view(torch.uint8).contiguous()
+        layer.strix_gs13 = _safe_direct_scale(gs13_use, "w13_weight_scale_2")
+        layer.strix_w2 = layer.w2_weight.data.contiguous()
+        layer.strix_s2 = layer.w2_weight_scale.data.view(torch.uint8).contiguous()
+        layer.strix_gs2 = _safe_direct_scale(
+            layer.w2_weight_scale_2.data.reshape(-1), "w2_weight_scale_2"
+        )
+        for unused in ("w13_input_scale", "w2_input_scale"):
+            if hasattr(layer, unused):
+                retire_parameter(layer, unused)
+        self.moe_quant_config = FUSED_MOE_UNQUANTIZED_CONFIG
+
+    def _nvfp4_get_quant_config(self, layer):
+        return FUSED_MOE_UNQUANTIZED_CONFIG
+
+    def _nvfp4_apply(
+        self,
+        layer,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts,
+        shared_experts_input: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if getattr(layer, "apply_router_weight_on_input", False):
+            raise NotImplementedError(
+                "strix modelopt nvfp4: apply_router_weight_on_input is not supported"
+            )
+        limit = float(
+            getattr(layer, "swiglu_limit", None)
+            or getattr(self.moe, "swiglu_limit", 0.0)
+            or 0.0
+        )
+        return torch.ops.strix.moe_nvfp4(
+            x,
+            topk_weights,
+            topk_ids,
+            layer.strix_w13,
+            layer.strix_s13,
+            layer.strix_gs13,
+            layer.strix_w2,
+            layer.strix_s2,
+            layer.strix_gs2,
+            layer.expert_map,
+            0.0,
+            0.0,
+            False,
+            limit,
+        )
+
+    cls.__init__ = _nvfp4_init
+    cls.process_weights_after_loading = _nvfp4_process_weights
+    cls.get_fused_moe_quant_config = _nvfp4_get_quant_config
+    cls.apply = _nvfp4_apply
+    cls._strix_nvfp4 = True
+    logger.info("vllm-strix: wired ModelOptNvFp4FusedMoE -> strix::moe_nvfp4")
+
+
+def _patch_qwen4_dflash2_aux() -> None:
+    """Enable DFlash / DFlash2 speculative decoding on Qwen4Exp (Qwen4-35B-A3B).
+
+    1. Allow `dflash` speculative method in `Qwen4ExpForConditionalGenerationConfig`.
+    2. Implement `SupportsEagle3` auxiliary hidden-state extraction on `Qwen4ExpModel` /
+       `Qwen4ExpForCausalLM` / `Qwen4ExpForConditionalGeneration`, collapsing the 4-stream
+       hyper-connection state `[T, hc_count * H]` -> `[T, H]` (default: mean across streams,
+       configurable via `VLLM_STRIX_QWEN4_AUX_MODE=mean|sum|s0|mix`).
+    """
+    try:
+        from itertools import islice
+
+        from vllm.distributed import get_pp_group
+        from vllm.model_executor.models import config as model_cfg_mod
+        from vllm.models.common.ops.sequence_parallel import sp_all_gather
+        from vllm.models.qwen4_exp.amd import model as q4_model
+        from vllm.models.qwen4_exp.amd.ops.hc import grouped_gemma_rmsnorm
+        from vllm.models.qwen4_exp.amd.ops.sequence_parallel import sp_shard
+        from vllm.sequence import IntermediateTensors
+    except ImportError:
+        return
+
+    cfg_cls = getattr(model_cfg_mod, "Qwen4ExpForConditionalGenerationConfig", None)
+    if cfg_cls is not None and not getattr(cfg_cls, "_strix_dflash", False):
+        orig_verify = cfg_cls.verify_and_update_config
+
+        @staticmethod
+        def _verify_with_dflash(vllm_config):
+            spec = vllm_config.speculative_config
+            if spec is not None and getattr(spec, "method", None) in ("dflash", "dflash2"):
+                vllm_config.speculative_config = None
+                try:
+                    return orig_verify(vllm_config)
+                finally:
+                    vllm_config.speculative_config = spec
+            return orig_verify(vllm_config)
+
+        cfg_cls.verify_and_update_config = _verify_with_dflash
+        cfg_cls._strix_dflash = True
+
+    m_cls = getattr(q4_model, "Qwen4ExpModel", None)
+    lm_cls = getattr(q4_model, "Qwen4ExpForCausalLM", None)
+    cg_cls = getattr(q4_model, "Qwen4ExpForConditionalGeneration", None)
+    if m_cls is None or getattr(m_cls, "_strix_aux_hidden", False):
+        return
+
+    orig_m_init = m_cls.__init__
+
+    @wraps(orig_m_init)
+    def _m_init(self, *args, **kwargs):
+        orig_m_init(self, *args, **kwargs)
+        self.aux_hidden_state_layers = ()
+
+    def _m_forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        query_start_loc: torch.Tensor | None = None,
+        ngram_context: torch.Tensor | None = None,
+        deepstack_input_embeds: IntermediateTensors | None = None,
+    ):
+        if get_pp_group().is_first_rank:
+            if inputs_embeds is not None:
+                hidden_states = inputs_embeds
+            else:
+                if input_ids is None:
+                    raise ValueError("input_ids or inputs_embeds is required")
+                hidden_states = self.embed_input_ids(input_ids)
+            if self.use_hc_sequence_parallel:
+                hidden_states = sp_shard(hidden_states)
+            hidden_states = hidden_states.repeat(1, self.config.hc_count)
+        else:
+            if intermediate_tensors is None:
+                raise ValueError("pipeline stage requires intermediate tensors")
+            hidden_states = intermediate_tensors["hidden_states"]
+
+        full_num_tokens = positions.shape[-1]
+        aux_layers = getattr(self, "aux_hidden_state_layers", ())
+        aux_mode = os.environ.get("VLLM_STRIX_QWEN4_AUX_MODE", "norm_mean")
+        if aux_mode.startswith("file:"):
+            try:
+                with open(aux_mode[5:]) as _f:
+                    aux_mode = _f.read().strip() or "mean"
+            except OSError:
+                aux_mode = "mean"
+        aux_hidden_states: list[torch.Tensor] = []
+
+        block_output = None
+        injection = None
+        last_layer = None
+        for layer_idx, layer in islice(
+            enumerate(self.layers), self.start_layer, self.end_layer
+        ):
+            want_aux = False
+            if aux_layers:
+                if aux_mode.startswith("pre_"):
+                    want_aux = (layer_idx + 1) in aux_layers
+                else:
+                    want_aux = layer_idx in aux_layers
+            if want_aux:
+                mode_key = aux_mode[4:] if aux_mode.startswith("pre_") else aux_mode
+                if mode_key == "mlp_out" and block_output is not None:
+                    aux_h = block_output
+                    if self.use_hc_sequence_parallel:
+                        aux_h = sp_all_gather(aux_h)[:full_num_tokens]
+                else:
+                    if block_output is not None and injection is not None:
+                        hidden_states = layer.attn_hyper_connection.combine(
+                            hidden_states, block_output, injection
+                        )
+                        block_output = None
+                        injection = None
+                    if mode_key == "mix":
+                        _, aux_h, _ = layer.attn_hyper_connection.mix(hidden_states)
+                        if self.use_hc_sequence_parallel:
+                            aux_h = sp_all_gather(aux_h)[:full_num_tokens]
+                    elif mode_key == "final_mix" and self.hyper_connection_mixer is not None:
+                        _, aux_h, _ = self.hyper_connection_mixer.mix(hidden_states)
+                        if self.use_hc_sequence_parallel:
+                            aux_h = sp_all_gather(aux_h)[:full_num_tokens]
+                    elif mode_key == "norm_mean":
+                        xn = grouped_gemma_rmsnorm(
+                            hidden_states,
+                            layer.attn_hyper_connection.hc_norm.weight,
+                            self.config.rms_norm_eps,
+                            self.config.hc_count,
+                        )
+                        if self.use_hc_sequence_parallel:
+                            xn = sp_all_gather(xn)[:full_num_tokens]
+                        aux_h = xn.unflatten(
+                            -1, (self.config.hc_count, self.config.hidden_size)
+                        ).mean(dim=-2)
+                    else:
+                        h_aux = hidden_states
+                        if self.use_hc_sequence_parallel:
+                            h_aux = sp_all_gather(h_aux)[:full_num_tokens]
+                        if mode_key == "sum":
+                            aux_h = h_aux.unflatten(
+                                -1, (self.config.hc_count, self.config.hidden_size)
+                            ).sum(dim=-2)
+                        elif mode_key in ("s0", "s1", "s2", "s3"):
+                            si = int(mode_key[1])
+                            H = self.config.hidden_size
+                            aux_h = h_aux[:, si * H : (si + 1) * H].contiguous()
+                        else:
+                            aux_h = h_aux.unflatten(
+                                -1, (self.config.hc_count, self.config.hidden_size)
+                            ).mean(dim=-2)
+                aux_hidden_states.append(aux_h)
+
+            last_layer = layer
+            hidden_states, block_output, injection = layer(
+                hidden_states=hidden_states,
+                prev_block_output=block_output,
+                prev_injection=injection,
+                positions=positions,
+                input_ids=input_ids,
+                query_start_loc=query_start_loc,
+                ngram_context=ngram_context,
+            )
+            if deepstack_input_embeds is not None and layer_idx < len(
+                deepstack_input_embeds
+            ):
+                deepstack_embed = deepstack_input_embeds[
+                    f"deepstack_input_embeds_{layer_idx}"
+                ]
+                if self.use_hc_sequence_parallel:
+                    deepstack_embed = sp_shard(deepstack_embed)
+                deepstack_embed = (
+                    deepstack_embed.unsqueeze(-2)
+                    .expand(
+                        *deepstack_embed.shape[:-1],
+                        self.config.hc_count,
+                        self.config.hidden_size,
+                    )
+                    .flatten(-2)
+                )
+                hidden_states = layer.mlp_hyper_connection.combine(
+                    hidden_states, block_output, injection
+                )
+                block_output = None
+                injection = None
+                hidden_states = hidden_states + deepstack_embed
+
+        if not get_pp_group().is_last_rank:
+            if last_layer is not None and block_output is not None:
+                hidden_states = last_layer.mlp_hyper_connection.combine(
+                    hidden_states, block_output, injection
+                )
+            return IntermediateTensors({"hidden_states": hidden_states})
+
+        final_mixer = self.hyper_connection_mixer
+        assert final_mixer is not None
+        multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(
+            hidden_states, block_output, injection
+        )
+        if self.use_hc_sequence_parallel:
+            if self._mtp_hidden_buffer is not None:
+                hidden_size = self.config.hidden_size
+                packed_hidden_states = torch.cat(
+                    [sample_hidden_states, multi_hidden], dim=-1
+                )
+                packed_hidden_states = sp_all_gather(packed_hidden_states)[
+                    :full_num_tokens
+                ]
+                sample_hidden_states, multi_hidden = packed_hidden_states.split(
+                    [hidden_size, self.config.hc_count * hidden_size], dim=-1
+                )
+                sample_hidden_states = sample_hidden_states.contiguous()
+            else:
+                sample_hidden_states = sp_all_gather(sample_hidden_states)[
+                    :full_num_tokens
+                ]
+        if self._mtp_hidden_buffer is not None:
+            num_tokens = multi_hidden.shape[0]
+            self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+        if aux_hidden_states:
+            return sample_hidden_states, aux_hidden_states
+        return sample_hidden_states
+
+    m_cls.__init__ = _m_init
+    m_cls.forward = _m_forward
+    m_cls._strix_aux_hidden = True
+
+    if lm_cls is not None:
+        lm_cls.supports_eagle3 = True
+        lm_cls.has_own_lm_head = False
+        lm_cls.has_own_embed_tokens = False
+        lm_cls.set_aux_hidden_state_layers = lambda self, layers: setattr(
+            self.model, "aux_hidden_state_layers", tuple(layers)
+        )
+        lm_cls.get_eagle3_default_aux_hidden_state_layers = lambda self: (
+            2,
+            len(self.model.layers) // 2,
+            len(self.model.layers) - 3,
+        )
+
+    if cg_cls is not None:
+        cg_cls.supports_eagle3 = True
+        cg_cls.has_own_lm_head = False
+        cg_cls.has_own_embed_tokens = False
+        cg_cls.set_aux_hidden_state_layers = lambda self, layers: setattr(
+            self.language_model.model, "aux_hidden_state_layers", tuple(layers)
+        )
+        cg_cls.get_eagle3_default_aux_hidden_state_layers = lambda self: (
+            2,
+            len(self.language_model.model.layers) // 2,
+            len(self.language_model.model.layers) - 3,
+        )
+
+    logger.info("vllm-strix: enabled DFlash2 / SupportsEagle3 aux hidden states on Qwen4Exp")
+
+
+def _patch_qwen4_dense_w8() -> None:
+    """Optionally online-quantize large BF16 dense linears in Qwen4 + DFlash2 to INT8.
+
+    Controlled by `VLLM_STRIX_QWEN4_DENSE_W8=1` (default 0 = exact BF16 dense linears).
+    Halves decode weight-stream bandwidth on GDN/QSA/HC/DFlash2 projections while keeping
+    vision, MoE routers, and small layers in BF16.
+    """
+    if os.environ.get("VLLM_STRIX_QWEN4_DENSE_W8", "0") != "1":
+        return
+    try:
+        from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+        from vllm.model_executor.models import qwen3_dflash2 as q3_df2
+        from vllm.models.qwen4_exp.amd import model as q4_model
+        from vllm_strix.quant.w8 import StrixOnlineInt8LinearMethod
+    except ImportError as exc:
+        logger.warning("vllm-strix: _patch_qwen4_dense_w8 import failed: %s", exc)
+        return
+
+    min_elems = int(os.environ.get("VLLM_STRIX_QWEN4_DENSE_W8_MIN_ELEMS", "2000000"))
+    skip_hc = os.environ.get("VLLM_STRIX_QWEN4_DENSE_W8_SKIP_HC", "0") == "1"
+
+    def _convert_linears(root, *, is_dflash: bool = False) -> int:
+        n_conv = 0
+        for name, mod in root.named_modules():
+            if not isinstance(mod, LinearBase):
+                continue
+            if type(getattr(mod, "quant_method", None)) is not UnquantizedLinearMethod:
+                continue
+            low = name.lower()
+            if any(k in low for k in ("visual", "vision", "merger", "indexer", "ple", "conv")):
+                continue
+            if is_dflash and "qkv_proj" in low:
+                # DFlash2 stacks k/v slices directly from layer.self_attn.qkv_proj.weight.
+                continue
+            if low.endswith(".gate") or ".mlp.gate" in low or "shared_expert_gate" in low:
+                continue
+            if skip_hc and "hyper_connection" in low:
+                continue
+            w = getattr(mod, "weight", None)
+            if w is None or w.ndim != 2 or w.shape[1] % 16 != 0 or w.numel() < min_elems:
+                continue
+            mod.quant_method = StrixOnlineInt8LinearMethod()
+            n_conv += 1
+        return n_conv
+
+    def _wrap_init(cls, *, is_dflash: bool = False):
+        if cls is None or getattr(cls, "_strix_dense_w8", False):
+            return
+        orig_init = cls.__init__
+
+        @wraps(orig_init)
+        def init(self, *args, **kwargs):
+            orig_init(self, *args, **kwargs)
+            n = _convert_linears(self, is_dflash=is_dflash)
+            if n:
+                logger.info(
+                    "vllm-strix: enabled StrixOnlineInt8LinearMethod on %d dense linears in %s",
+                    n,
+                    cls.__name__,
+                )
+
+        cls.__init__ = init
+        cls._strix_dense_w8 = True
+
+    for cls, is_df in (
+        (getattr(q4_model, "Qwen4ExpForConditionalGeneration", None), False),
+        (getattr(q4_model, "Qwen4ExpForCausalLM", None), False),
+        (getattr(q3_df2, "DFlash2Qwen3ForCausalLM", None), True),
+    ):
+        _wrap_init(cls, is_dflash=is_df)
 
 
 def register() -> None:
     if os.environ.get("VLLM_STRIX_QWEN38", "1") == "0":
         return
+    _patch_qwen4_moe_alias()
+    _patch_modelopt_nvfp4_moe()
+    _patch_qwen4_dflash2_aux()
     _patch_qsa_attention()
     _patch_lm_head()
     _patch_qsa_ring_capacity()
+    _patch_qwen4_dense_w8()

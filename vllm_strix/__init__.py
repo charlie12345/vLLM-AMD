@@ -35,9 +35,13 @@ def register_general() -> None:
 
     if not _has_gfx1151():
         return
+    from vllm_strix import mem_guard
+
+    mem_guard.start()
     import vllm_strix.quant.w4  # noqa: F401  (registers strix_awq / strix_gptq)
     import vllm_strix.quant.humming  # noqa: F401  (registers strix_humming W4A16 MoE)
     import vllm_strix.quant.mlx4  # noqa: F401  (registers strix_mlx4 affine W4A16)
+    import vllm_strix.quant.mlx_mxfp4  # noqa: F401  (registers strix_mlx_mxfp4 MXFP4 + affine W8/W4)
     from vllm_strix.quant import w8
 
     w8.register()
@@ -65,6 +69,9 @@ def register_general() -> None:
     from vllm_strix import glm53_reap
 
     glm53_reap.register()
+    from vllm_strix import kimi_k31
+
+    kimi_k31.register()
     from vllm_strix import qwen38
 
     qwen38.register()
@@ -415,10 +422,15 @@ def _patch_weight_clone() -> None:
                 continue
             yield name, (t.clone() if (clone_small and t.device.type == "cpu" and t.nbytes < (256 << 20)) else t)
             if i % 256 == 255:
-                a, r = torch.cuda.memory_allocated() / 2**30, torch.cuda.memory_reserved() / 2**30
-                torch.cuda.empty_cache()
-                log.info("strix load: %d tensors, allocated %.1f GiB, reserved %.1f -> %.1f GiB (%s)", i + 1, a, r,
-                         torch.cuda.memory_reserved() / 2**30, name)
+                alloc_b = torch.cuda.memory_allocated()
+                res_b = torch.cuda.memory_reserved()
+                if res_b - alloc_b > (2 << 30):
+                    torch.cuda.empty_cache()
+                    log.info("strix load: %d tensors, allocated %.1f GiB, reserved %.1f -> %.1f GiB (%s)", i + 1,
+                             alloc_b / 2**30, res_b / 2**30, torch.cuda.memory_reserved() / 2**30, name)
+                elif i % 4096 == 4095:
+                    log.info("strix load: %d tensors, allocated %.1f GiB, reserved %.1f GiB (%s)", i + 1,
+                             alloc_b / 2**30, res_b / 2**30, name)
 
     dl.safetensors_weights_iterator = safetensors_weights_iterator
 

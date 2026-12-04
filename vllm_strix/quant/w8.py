@@ -258,7 +258,43 @@ class StrixInt8LMHeadMethod(UnquantizedEmbeddingMethod):
             return super().apply(layer, x, bias)
         if bias is not None and bias.dtype != x.dtype:
             bias = bias.to(x.dtype)
+        # Pre-cast small decode batches (2 <= M <= W8_GEMV_MAX_M) from BF16 -> FP16 once
+        # instead of converting activations per output row inside w8_gemv (~1.2x faster lm_head).
+        if x.dtype == torch.bfloat16 and 2 <= x.shape[0] <= vllm_strix.ops.W8_GEMV_MAX_M:
+            b16 = None if bias is None else bias.to(torch.float16)
+            return torch.ops.strix.w8_linear(
+                x.to(torch.float16), layer.strix_w.view(torch.uint8), 1, layer.strix_s, 1, 1, 1, b16
+            ).to(torch.bfloat16)
         return torch.ops.strix.w8_linear(x, layer.strix_w.view(torch.uint8), 1, layer.strix_s, 1, 1, 1, bias)
+
+
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod  # noqa: E402
+
+
+class StrixOnlineInt8LinearMethod(UnquantizedLinearMethod):
+    """Per-channel symmetric INT8 online quantization for large BF16 decode-bound linear layers."""
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+        w = layer.weight.data
+        if w.ndim != 2 or w.shape[1] % 16 != 0:
+            return
+        s = w.float().abs().amax(dim=1).clamp(min=1e-12) / 127.0
+        q = torch.round(w.float() / s[:, None]).clamp(-127, 127).to(torch.int8)
+        layer.strix_w = q.contiguous()
+        layer.strix_s = s.contiguous()
+        layer.weight = torch.nn.Parameter(
+            torch.empty((0,), dtype=w.dtype, device=w.device), requires_grad=False
+        )
+
+    def apply(self, layer, x, bias=None):
+        if not hasattr(layer, "strix_w"):
+            return super().apply(layer, x, bias)
+        if bias is not None and bias.dtype != x.dtype:
+            bias = bias.to(x.dtype)
+        return torch.ops.strix.w8_linear(
+            x, layer.strix_w.view(torch.uint8), 1, layer.strix_s, 1, 1, 1, bias
+        )
 
 
 def maybe_lm_head(layer, method):

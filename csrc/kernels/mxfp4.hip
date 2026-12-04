@@ -234,9 +234,9 @@ __global__ __launch_bounds__(kThreads) void x_to_f16_kernel(
 // Uses 0 LDS and 0 block-wide barriers: every wave finds duplicates in ~6 cycles via wave32
 // __ballot, x_f16 [T][H] (~60 KiB) stays hot in L1/L2 cache, and each unique expert's E2M1
 // weights are decoded once and reused across all matching (token, slot) pairs.
-// HI=false keeps the exact 2-word (<=64 pairs) register footprint untouched for DS4.1/k<=5;
-// HI=true adds a 3rd ballot word (65..96 pairs, e.g. ERNIE-5.5 DSpark k=7: 8x10=80 pairs).
-template <int LPR, int INF, bool HI = false>
+// W64=1 keeps the exact 2-word (<=64 pairs) register footprint untouched for DS4.1/k<=5;
+// W64=2 uses 4 ballot words (65..128 pairs, e.g. ERNIE-5.5 8x10=80 and Kimi-K3.1 8x16=128).
+template <int LPR, int INF, int W64 = 1>
 __global__ __launch_bounds__(kThreads) void moe_mx_gate_up_dedup_kernel(
     const _Float16* __restrict__ xf16, const std::int32_t* __restrict__ topk_ids,
     const float* __restrict__ topk_w, const std::int32_t* __restrict__ expert_map, int top_k, int pairs,
@@ -244,7 +244,7 @@ __global__ __launch_bounds__(kThreads) void moe_mx_gate_up_dedup_kernel(
     int H, float limit, float situ_beta, float situ_linear_beta, bool model_bf16) {
   const int pair = blockIdx.y;
   const int lane32 = threadIdx.x & 31;
-  int e0 = -2, e1 = -2, e2 = -2;
+  int e0 = -2, e1 = -2, e2 = -2, e3 = -2;
   if (lane32 < pairs) {
     int t = topk_ids[lane32];
     e0 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
@@ -253,15 +253,22 @@ __global__ __launch_bounds__(kThreads) void moe_mx_gate_up_dedup_kernel(
     int t = topk_ids[lane32 + 32];
     e1 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
   }
-  if constexpr (HI) {
+  if constexpr (W64 == 2) {
     if (pairs > 64 && lane32 + 64 < pairs) {
       int t = topk_ids[lane32 + 64];
       e2 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
     }
+    if (pairs > 96 && lane32 + 96 < pairs) {
+      int t = topk_ids[lane32 + 96];
+      e3 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
+    }
   }
   int e;
-  if constexpr (HI) {
-    e = (pair < 32) ? __shfl(e0, pair, 32) : ((pair < 64) ? __shfl(e1, pair - 32, 32) : __shfl(e2, pair - 64, 32));
+  if constexpr (W64 == 2) {
+    e = (pair < 32)   ? __shfl(e0, pair, 32)
+        : (pair < 64) ? __shfl(e1, pair - 32, 32)
+        : (pair < 96) ? __shfl(e2, pair - 64, 32)
+                      : __shfl(e3, pair - 96, 32);
   } else {
     e = (pair < 32) ? __shfl(e0, pair, 32) : __shfl(e1, pair - 32, 32);
   }
@@ -274,12 +281,13 @@ __global__ __launch_bounds__(kThreads) void moe_mx_gate_up_dedup_kernel(
   }
   std::uint64_t mask = static_cast<std::uint64_t>(__ballot(e0 == e)) & 0xFFFFFFFFull;
   if (pairs > 32) mask |= (static_cast<std::uint64_t>(__ballot(e1 == e)) & 0xFFFFFFFFull) << 32;
-  std::uint32_t mask2 = 0u;
-  if constexpr (HI) {
-    if (pairs > 64) mask2 = static_cast<std::uint32_t>(__ballot(e2 == e));
+  std::uint64_t mask1 = 0ull;
+  if constexpr (W64 == 2) {
+    if (pairs > 64) mask1 = static_cast<std::uint64_t>(__ballot(e2 == e)) & 0xFFFFFFFFull;
+    if (pairs > 96) mask1 |= (static_cast<std::uint64_t>(__ballot(e3 == e)) & 0xFFFFFFFFull) << 32;
     const bool earlier =
         (pair < 64) ? ((mask & ((1ull << pair) - 1ull)) != 0ull)
-                    : (mask != 0ull || (mask2 & ((1u << (pair - 64)) - 1u)) != 0u);
+                    : (mask != 0ull || (mask1 & ((1ull << (pair - 64)) - 1ull)) != 0ull);
     if (earlier || i >= I) return;
   } else {
     if ((mask & ((1ull << pair) - 1ull)) != 0ull || i >= I) return;
@@ -294,8 +302,8 @@ __global__ __launch_bounds__(kThreads) void moe_mx_gate_up_dedup_kernel(
   const std::uint8_t* su = se + static_cast<std::int64_t>(i + I) * sb;
   constexpr int kstep = LPR * kKPerLane;
 
-  constexpr int kDedupChunk = 6;
-  while (mask || (HI && mask2)) {
+  constexpr int kDedupChunk = 8;
+  while (mask || (W64 == 2 && mask1)) {
     int occ[kDedupChunk];
     int chunk = 0;
     while (mask && chunk < kDedupChunk) {
@@ -303,11 +311,11 @@ __global__ __launch_bounds__(kThreads) void moe_mx_gate_up_dedup_kernel(
       occ[chunk++] = p;
       mask &= mask - 1ull;
     }
-    if constexpr (HI) {
-      while (mask2 && chunk < kDedupChunk) {
-        const int p = 64 + (__ffs(static_cast<int>(mask2)) - 1);
+    if constexpr (W64 == 2) {
+      while (mask1 && chunk < kDedupChunk) {
+        const int p = 64 + (__ffsll(static_cast<long long>(mask1)) - 1);
         occ[chunk++] = p;
-        mask2 &= mask2 - 1u;
+        mask1 &= mask1 - 1ull;
       }
     }
     const _Float16* xp[kDedupChunk];
@@ -359,14 +367,14 @@ __global__ __launch_bounds__(kThreads) void moe_mx_gate_up_dedup_kernel(
 
 // Deduplicated down projection for small batches (2 <= T <= 8): 0 LDS, 0 block barriers, reads
 // inter [pairs][I] hot from L1/L2 cache, decodes each unique expert's w2 once; combine_kernel sums slots.
-template <int LPR, int INF, bool HI = false>
+template <int LPR, int INF, int W64 = 1>
 __global__ __launch_bounds__(kThreads) void moe_mx_down_dedup_kernel(
     const _Float16* __restrict__ inter, const std::int32_t* __restrict__ topk_ids,
     const std::int32_t* __restrict__ expert_map, int pairs, const std::uint8_t* __restrict__ w2,
     const std::uint8_t* __restrict__ s2, float* __restrict__ down_part, int I, int H) {
   const int pair = blockIdx.y;
   const int lane32 = threadIdx.x & 31;
-  int e0 = -2, e1 = -2, e2 = -2;
+  int e0 = -2, e1 = -2, e2 = -2, e3 = -2;
   if (lane32 < pairs) {
     int t = topk_ids[lane32];
     e0 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
@@ -375,15 +383,22 @@ __global__ __launch_bounds__(kThreads) void moe_mx_down_dedup_kernel(
     int t = topk_ids[lane32 + 32];
     e1 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
   }
-  if constexpr (HI) {
+  if constexpr (W64 == 2) {
     if (pairs > 64 && lane32 + 64 < pairs) {
       int t = topk_ids[lane32 + 64];
       e2 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
     }
+    if (pairs > 96 && lane32 + 96 < pairs) {
+      int t = topk_ids[lane32 + 96];
+      e3 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
+    }
   }
   int e;
-  if constexpr (HI) {
-    e = (pair < 32) ? __shfl(e0, pair, 32) : ((pair < 64) ? __shfl(e1, pair - 32, 32) : __shfl(e2, pair - 64, 32));
+  if constexpr (W64 == 2) {
+    e = (pair < 32)   ? __shfl(e0, pair, 32)
+        : (pair < 64) ? __shfl(e1, pair - 32, 32)
+        : (pair < 96) ? __shfl(e2, pair - 64, 32)
+                      : __shfl(e3, pair - 96, 32);
   } else {
     e = (pair < 32) ? __shfl(e0, pair, 32) : __shfl(e1, pair - 32, 32);
   }
@@ -396,12 +411,13 @@ __global__ __launch_bounds__(kThreads) void moe_mx_down_dedup_kernel(
   }
   std::uint64_t mask = static_cast<std::uint64_t>(__ballot(e0 == e)) & 0xFFFFFFFFull;
   if (pairs > 32) mask |= (static_cast<std::uint64_t>(__ballot(e1 == e)) & 0xFFFFFFFFull) << 32;
-  std::uint32_t mask2 = 0u;
-  if constexpr (HI) {
-    if (pairs > 64) mask2 = static_cast<std::uint32_t>(__ballot(e2 == e));
+  std::uint64_t mask1 = 0ull;
+  if constexpr (W64 == 2) {
+    if (pairs > 64) mask1 = static_cast<std::uint64_t>(__ballot(e2 == e)) & 0xFFFFFFFFull;
+    if (pairs > 96) mask1 |= (static_cast<std::uint64_t>(__ballot(e3 == e)) & 0xFFFFFFFFull) << 32;
     const bool earlier =
         (pair < 64) ? ((mask & ((1ull << pair) - 1ull)) != 0ull)
-                    : (mask != 0ull || (mask2 & ((1u << (pair - 64)) - 1u)) != 0u);
+                    : (mask != 0ull || (mask1 & ((1ull << (pair - 64)) - 1ull)) != 0ull);
     if (earlier || h >= H) return;
   } else {
     if ((mask & ((1ull << pair) - 1ull)) != 0ull || h >= H) return;
@@ -412,8 +428,8 @@ __global__ __launch_bounds__(kThreads) void moe_mx_down_dedup_kernel(
   const std::uint8_t* sr = s2 + (static_cast<std::int64_t>(e) * H + h) * sb;
   constexpr int kstep = LPR * kKPerLane;
 
-  constexpr int kDedupChunk = 6;
-  while (mask || (HI && mask2)) {
+  constexpr int kDedupChunk = 8;
+  while (mask || (W64 == 2 && mask1)) {
     int occ[kDedupChunk];
     int chunk = 0;
     while (mask && chunk < kDedupChunk) {
@@ -421,11 +437,11 @@ __global__ __launch_bounds__(kThreads) void moe_mx_down_dedup_kernel(
       occ[chunk++] = p;
       mask &= mask - 1ull;
     }
-    if constexpr (HI) {
-      while (mask2 && chunk < kDedupChunk) {
-        const int p = 64 + (__ffs(static_cast<int>(mask2)) - 1);
+    if constexpr (W64 == 2) {
+      while (mask1 && chunk < kDedupChunk) {
+        const int p = 64 + (__ffsll(static_cast<long long>(mask1)) - 1);
         occ[chunk++] = p;
-        mask2 &= mask2 - 1u;
+        mask1 &= mask1 - 1ull;
       }
     }
     const _Float16* ip[kDedupChunk];
@@ -607,12 +623,12 @@ template <int LPR, int INF>
 void launch_gu_dedup(const MoeMx& a, int pairs, hipStream_t s) {
   constexpr int rpb = (kThreads / 32) * (32 / LPR);
   if (pairs <= 64) {
-    hipLaunchKernelGGL((moe_mx_gate_up_dedup_kernel<LPR, INF, false>), dim3((a.I + rpb - 1) / rpb, pairs),
+    hipLaunchKernelGGL((moe_mx_gate_up_dedup_kernel<LPR, INF, 1>), dim3((a.I + rpb - 1) / rpb, pairs),
                        dim3(kThreads), 0, s, reinterpret_cast<const _Float16*>(a.down_part), a.topk_ids, a.topk_w,
                        a.expert_map, a.top_k, pairs, a.w13, a.s13, reinterpret_cast<_Float16*>(a.inter), a.I, a.H,
                        a.limit, a.situ_beta, a.situ_linear_beta, a.model_bf16);
   } else {
-    hipLaunchKernelGGL((moe_mx_gate_up_dedup_kernel<LPR, INF, true>), dim3((a.I + rpb - 1) / rpb, pairs),
+    hipLaunchKernelGGL((moe_mx_gate_up_dedup_kernel<LPR, INF, 2>), dim3((a.I + rpb - 1) / rpb, pairs),
                        dim3(kThreads), 0, s, reinterpret_cast<const _Float16*>(a.down_part), a.topk_ids, a.topk_w,
                        a.expert_map, a.top_k, pairs, a.w13, a.s13, reinterpret_cast<_Float16*>(a.inter), a.I, a.H,
                        a.limit, a.situ_beta, a.situ_linear_beta, a.model_bf16);
@@ -623,11 +639,11 @@ template <int LPR, int INF>
 void launch_dn_dedup(const MoeMx& a, int pairs, hipStream_t s) {
   constexpr int rpb = (kThreads / 32) * (32 / LPR);
   if (pairs <= 64) {
-    hipLaunchKernelGGL((moe_mx_down_dedup_kernel<LPR, INF, false>), dim3((a.H + rpb - 1) / rpb, pairs),
+    hipLaunchKernelGGL((moe_mx_down_dedup_kernel<LPR, INF, 1>), dim3((a.H + rpb - 1) / rpb, pairs),
                        dim3(kThreads), 0, s, reinterpret_cast<const _Float16*>(a.inter), a.topk_ids, a.expert_map,
                        pairs, a.w2, a.s2, a.down_part, a.I, a.H);
   } else {
-    hipLaunchKernelGGL((moe_mx_down_dedup_kernel<LPR, INF, true>), dim3((a.H + rpb - 1) / rpb, pairs),
+    hipLaunchKernelGGL((moe_mx_down_dedup_kernel<LPR, INF, 2>), dim3((a.H + rpb - 1) / rpb, pairs),
                        dim3(kThreads), 0, s, reinterpret_cast<const _Float16*>(a.inter), a.topk_ids, a.expert_map,
                        pairs, a.w2, a.s2, a.down_part, a.I, a.H);
   }
@@ -654,7 +670,7 @@ void moe_mxfp4(const MoeMx& a, hipStream_t s) {
   const int pairs = a.T * a.top_k;
   if (pairs == 0) return;
   const MxConfig& c = g_cfg;
-  if (a.T >= 2 && a.T <= 8 && pairs <= 96 && a.down_part != nullptr) {
+  if (a.T >= 2 && a.T <= 8 && pairs <= 128 && a.down_part != nullptr) {
     hipLaunchKernelGGL(x_to_f16_kernel, dim3((a.T * a.H + kThreads - 1) / kThreads), dim3(kThreads), 0, s, a.x,
                        a.x_stride, a.x_bf16, reinterpret_cast<_Float16*>(a.down_part), a.T, a.H);
     check("x_to_f16");

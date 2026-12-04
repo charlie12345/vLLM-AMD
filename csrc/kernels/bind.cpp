@@ -133,6 +133,80 @@ void bind(py::module_& m) {
       pybind11::arg("K"), pybind11::arg("bf16"), pybind11::arg("stream"), pybind11::arg("ldw") = 0,
       pybind11::arg("groups") = 1);
   m.def(
+      "w8_affine_gemv",
+      [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t w, std::uintptr_t scales, std::uintptr_t qbiases,
+         std::uintptr_t bias, std::uintptr_t out, std::int64_t out_stride, int M, int N, int K, int G, bool bf16,
+         std::uintptr_t stream, std::int64_t ldw) {
+        W8AffineGemv a;
+        a.x = P<const std::uint16_t>(x);
+        a.x_stride = x_stride;
+        a.w = P<const std::uint8_t>(w);
+        a.scales = P<const std::uint16_t>(scales);
+        a.qbiases = P<const std::uint16_t>(qbiases);
+        a.bias = P<const std::uint16_t>(bias);
+        a.out = P<std::uint16_t>(out);
+        a.out_stride = out_stride;
+        a.M = M;
+        a.N = N;
+        a.K = K;
+        a.G = G;
+        a.bf16 = bf16;
+        a.ldw = ldw;
+        w8_affine_gemv(a, S(stream));
+      },
+      "MLX 8-bit affine (q * scale + bias) GEMV for small M (decode).", pybind11::arg("x"), pybind11::arg("x_stride"),
+      pybind11::arg("w"), pybind11::arg("scales"), pybind11::arg("qbiases"), pybind11::arg("bias"),
+      pybind11::arg("out"), pybind11::arg("out_stride"), pybind11::arg("M"), pybind11::arg("N"), pybind11::arg("K"),
+      pybind11::arg("G"), pybind11::arg("bf16"), pybind11::arg("stream"), pybind11::arg("ldw") = 0);
+  m.def(
+      "w8_affine_dequant",
+      [](std::uintptr_t w, std::uintptr_t scales, std::uintptr_t qbiases, std::uintptr_t out, int N, int K, int G,
+         bool bf16, std::uintptr_t stream, std::int64_t ldw) {
+        w8_affine_dequant(P<const std::uint8_t>(w), P<const std::uint16_t>(scales), P<const std::uint16_t>(qbiases),
+                          P<std::uint16_t>(out), N, K, G, bf16, S(stream), ldw);
+      },
+      "Dequantise MLX 8-bit affine weights to dense [N][K].", pybind11::arg("w"), pybind11::arg("scales"),
+      pybind11::arg("qbiases"), pybind11::arg("out"), pybind11::arg("N"), pybind11::arg("K"), pybind11::arg("G"),
+      pybind11::arg("bf16"), pybind11::arg("stream"), pybind11::arg("ldw") = 0);
+  m.def(
+      "w6_affine_gemv",
+      [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t w, std::uintptr_t scales, std::uintptr_t qbiases,
+         std::uintptr_t bias, std::uintptr_t out, std::int64_t out_stride, int M, int N, int K, int G, bool bf16,
+         std::uintptr_t stream, std::int64_t ldw, std::uintptr_t x_gsum) {
+        W6AffineGemv a;
+        a.x = P<const std::uint16_t>(x);
+        a.x_stride = x_stride;
+        a.w = P<const std::uint8_t>(w);
+        a.scales = P<const std::uint16_t>(scales);
+        a.qbiases = P<const std::uint16_t>(qbiases);
+        a.bias = P<const std::uint16_t>(bias);
+        a.out = P<std::uint16_t>(out);
+        a.out_stride = out_stride;
+        a.M = M;
+        a.N = N;
+        a.K = K;
+        a.G = G;
+        a.bf16 = bf16;
+        a.ldw = ldw;
+        a.x_gsum = P<float>(x_gsum);
+        w6_affine_gemv(a, S(stream));
+      },
+      "MLX 6-bit affine (q * scale + bias) GEMV for small M (decode).", pybind11::arg("x"), pybind11::arg("x_stride"),
+      pybind11::arg("w"), pybind11::arg("scales"), pybind11::arg("qbiases"), pybind11::arg("bias"),
+      pybind11::arg("out"), pybind11::arg("out_stride"), pybind11::arg("M"), pybind11::arg("N"), pybind11::arg("K"),
+      pybind11::arg("G"), pybind11::arg("bf16"), pybind11::arg("stream"), pybind11::arg("ldw") = 0,
+      pybind11::arg("x_gsum") = 0);
+  m.def(
+      "w6_affine_dequant",
+      [](std::uintptr_t w, std::uintptr_t scales, std::uintptr_t qbiases, std::uintptr_t out, int N, int K, int G,
+         bool bf16, std::uintptr_t stream, std::int64_t ldw) {
+        w6_affine_dequant(P<const std::uint8_t>(w), P<const std::uint16_t>(scales), P<const std::uint16_t>(qbiases),
+                          P<std::uint16_t>(out), N, K, G, bf16, S(stream), ldw);
+      },
+      "Dequantise MLX 6-bit affine weights to dense [N][K].", pybind11::arg("w"), pybind11::arg("scales"),
+      pybind11::arg("qbiases"), pybind11::arg("out"), pybind11::arg("N"), pybind11::arg("K"), pybind11::arg("G"),
+      pybind11::arg("bf16"), pybind11::arg("stream"), pybind11::arg("ldw") = 0);
+  m.def(
       "moe_nvfp4",
       [](std::uintptr_t x, std::int64_t x_stride, bool x_bf16, std::uintptr_t xf16_buf, std::uintptr_t topk_ids,
          std::uintptr_t topk_w, std::uintptr_t expert_map, int T, int top_k, std::uintptr_t w13, std::uintptr_t s13,

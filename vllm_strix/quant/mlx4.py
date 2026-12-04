@@ -482,6 +482,9 @@ class StrixMlx4Config(QuantizationConfig):
         if not _has_gfx1151():
             return None
         qm = str(hf_quant_cfg.get("quant_method", "")).lower()
+        mode = str(hf_quant_cfg.get("mode", "")).lower()
+        if mode == "mxfp4":
+            return None
         if qm in ("strix_mlx4", "mlx", "mlx4"):
             return "strix_mlx4"
         if (

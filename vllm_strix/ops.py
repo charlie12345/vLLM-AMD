@@ -301,6 +301,124 @@ def _w8_grouped_linear_fake(x, w, fmt, scale, smode, bn, bk):
 direct_register_custom_op("w8_grouped_linear", _w8_grouped_linear, fake_impl=_w8_grouped_linear_fake, target_lib=strix_lib)
 
 
+def _w8_affine_linear(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    scales: torch.Tensor,
+    qbiases: torch.Tensor,
+    group: int,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    """MLX 8-bit affine linear (w_u8 * scale + qbias, group=64) for decode GEMV + hipBLASLt prefill."""
+    orig_shape = x.shape[:-1]
+    K = x.shape[-1]
+    M = x.numel() // K
+    N = w.shape[0]
+    x2d = x.reshape(M, K).contiguous()
+    bf16 = x.dtype == torch.bfloat16
+    ldw = w.stride(0)
+    if M <= W8_GEMV_MAX_M:
+        out = torch.empty((M, N), dtype=x.dtype, device=x.device)
+        if M > 0:
+            _C.w8_affine_gemv(
+                x2d.data_ptr(), K, w.data_ptr(), scales.data_ptr(), qbiases.data_ptr(),
+                _ptr(bias), out.data_ptr(), N, M, N, K, int(group), bf16, _stream(), ldw,
+            )
+        return out.reshape(*orig_shape, N)
+    wd = _get_w8_scratch(N, K, x.dtype, x.device)
+    _C.w8_affine_dequant(
+        w.data_ptr(), scales.data_ptr(), qbiases.data_ptr(),
+        wd.data_ptr(), N, K, int(group), bf16, _stream(), ldw,
+    )
+    out = torch.nn.functional.linear(x2d, wd, bias)
+    return out.reshape(*orig_shape, N)
+
+
+def _w8_affine_linear_fake(x, w, scales, qbiases, group, bias):
+    return torch.empty((*x.shape[:-1], w.shape[0]), dtype=x.dtype, device=x.device)
+
+
+direct_register_custom_op("w8_affine_linear", _w8_affine_linear, fake_impl=_w8_affine_linear_fake, target_lib=strix_lib)
+
+
+def _w6_affine_linear(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    scales: torch.Tensor,
+    qbiases: torch.Tensor,
+    group: int,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    """MLX 6-bit affine linear (q * scale + qbias, group=64) for decode GEMV + hipBLASLt prefill."""
+    orig_shape = x.shape[:-1]
+    K = x.shape[-1]
+    M = x.numel() // K
+    N = w.shape[0]
+    x2d = x.reshape(M, K).contiguous()
+    bf16 = x.dtype == torch.bfloat16
+    ldw = w.stride(0) * w.element_size()
+    if M <= W8_GEMV_MAX_M:
+        out = torch.empty((M, N), dtype=x.dtype, device=x.device)
+        if M > 0:
+            g = int(group)
+            x_gsum = torch.empty((M, K // g), dtype=torch.float32, device=x.device) if M >= 2 else None
+            _C.w6_affine_gemv(
+                x2d.data_ptr(), K, w.data_ptr(), scales.data_ptr(), qbiases.data_ptr(),
+                _ptr(bias), out.data_ptr(), N, M, N, K, g, bf16, _stream(), ldw, _ptr(x_gsum),
+            )
+        return out.reshape(*orig_shape, N)
+    wd = _get_w8_scratch(N, K, x.dtype, x.device)
+    _C.w6_affine_dequant(
+        w.data_ptr(), scales.data_ptr(), qbiases.data_ptr(),
+        wd.data_ptr(), N, K, int(group), bf16, _stream(), ldw,
+    )
+    out = torch.nn.functional.linear(x2d, wd, bias)
+    return out.reshape(*orig_shape, N)
+
+
+def _w6_affine_linear_fake(x, w, scales, qbiases, group, bias):
+    return torch.empty((*x.shape[:-1], w.shape[0]), dtype=x.dtype, device=x.device)
+
+
+direct_register_custom_op("w6_affine_linear", _w6_affine_linear, fake_impl=_w6_affine_linear_fake, target_lib=strix_lib)
+
+
+def _w6_affine_embedding(
+    input_ids: torch.Tensor,
+    w: torch.Tensor,
+    scales: torch.Tensor,
+    qbiases: torch.Tensor,
+    group: int,
+    K: int,
+) -> torch.Tensor:
+    """Gather rows from packed MLX 6-bit affine embedding table and dequantize on GPU."""
+    orig_shape = input_ids.shape
+    flat = input_ids.reshape(-1)
+    M = flat.numel()
+    if M == 0:
+        return torch.empty((*orig_shape, K), dtype=scales.dtype, device=w.device)
+    w_sel = torch.nn.functional.embedding(flat, w).contiguous()
+    s_sel = torch.nn.functional.embedding(flat, scales).contiguous()
+    b_sel = torch.nn.functional.embedding(flat, qbiases).contiguous()
+    out = torch.empty((M, K), dtype=scales.dtype, device=w.device)
+    bf16 = scales.dtype == torch.bfloat16
+    ldw = w_sel.stride(0) * w_sel.element_size()
+    _C.w6_affine_dequant(
+        w_sel.data_ptr(), s_sel.data_ptr(), b_sel.data_ptr(),
+        out.data_ptr(), M, int(K), int(group), bf16, _stream(), ldw,
+    )
+    return out.reshape(*orig_shape, K)
+
+
+def _w6_affine_embedding_fake(input_ids, w, scales, qbiases, group, K):
+    return torch.empty((*input_ids.shape, int(K)), dtype=scales.dtype, device=w.device)
+
+
+direct_register_custom_op(
+    "w6_affine_embedding", _w6_affine_embedding, fake_impl=_w6_affine_embedding_fake, target_lib=strix_lib
+)
+
+
 # ------------------------------------------------------------------------------------------
 def _moe_fp8(
     x: torch.Tensor,
@@ -562,7 +680,7 @@ def _moe_mxfp4(
             return out
         inter = torch.empty((T * top_k, I), dtype=torch.float16, device=x.device)
         dp = (torch.empty((T * top_k, H), dtype=torch.float32, device=x.device)
-              if (MX_DEDUP and 2 <= T <= 8 and T * top_k <= 96) else None)
+              if (MX_DEDUP and 2 <= T <= 8 and T * top_k <= 128) else None)
         _C.moe_mxfp4(x.data_ptr(), x.stride(0), bf, ids.data_ptr(), tw.data_ptr(), _ptr(emap), T, top_k,
                      w13.data_ptr(), s13.data_ptr(), w2.data_ptr(), s2.data_ptr(), inter.data_ptr(), out.data_ptr(),
                      out.stride(0), 1 if bf else 0, I, H, limit, bf, _stream(), _ptr(dp), situ_beta, situ_linear_beta)
