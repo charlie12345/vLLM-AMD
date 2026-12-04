@@ -163,6 +163,7 @@ case "${1:-}" in
       NAME=qwen4-35b-a3b-strix
       export VPY=/home/caf/vllm-main-venv/bin/python
       export VLLM_STRIX_USB4_LOAD=${QWEN4_USB4_LOAD:-1}
+      export VLLM_STRIX_LOAD_CLONE=0
       export VLLM_STRIX_LMHEAD_W8=${QWEN4_LMHEAD_W8:-1}
       export VLLM_STRIX_QWEN4_AUX_MODE=${QWEN4_AUX_MODE:-norm_mean}
       # Exact BF16 dense by default (lossless vs RadixArk NVFP4); set QWEN4_DENSE_W8=1 for online INT8 dense (-12% step latency).
