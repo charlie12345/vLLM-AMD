@@ -4,7 +4,7 @@
 
 Environment variables:
   ROLE           : head | worker | single (default: single)
-  PROFILE        : glm53reap | qwen38 | ernie55 | glm53 | hy4 | ds41 | inkling2 | custom
+  PROFILE        : qwen4bf16 | qwen4 | kimi31reap | glm53reap | ling31 | qwen38 | ernie55 | glm53 | hy4 | ds41 | inkling2 | custom
   MODEL_PATH     : Path inside container (e.g. /models/GLM-5.3-REAP25-MLX-4bit)
   DRAFT_MODEL_PATH : Optional draft/speculator path (e.g. /models/GLM-5.3-DSpark)
   SERVED_NAME    : Optional override for --served-model-name
@@ -30,6 +30,111 @@ import sys
 
 # Pre-tuned gfx1151 profiles matching README.md & scripts/serve_hermes.sh
 PROFILES: dict[str, dict] = {
+    "qwen4bf16": {
+        "name": "qwen4-35b-a3b-strix",
+        "tokenizer_subdir": "tokenizer-compat",
+        "env": {
+            "VLLM_STRIX_LOAD_CLONE": "0",
+            "VLLM_STRIX_MOE_BF16": "1",
+            "VLLM_STRIX_MOE_BF16_PAD": "1",
+            "VLLM_STRIX_LMHEAD_W8": "0",
+            "VLLM_STRIX_QWEN4_AUX_MODE": "norm_mean",
+            "VLLM_STRIX_QWEN4_DENSE_W8": "0",
+        },
+        "args": [
+            "--trust-remote-code",
+            "--dtype", "bfloat16",
+            "--kv-cache-dtype", "bfloat16",
+            "--max-model-len", "262144",
+            "--max-num-seqs", "4",
+            "--max-num-batched-tokens", "4096",
+            "--kv-cache-memory-bytes", "34359738368",
+            "--limit-mm-per-prompt", '{"image":32,"video":0}',
+            "--mm-encoder-tp-mode", "data",
+            "--mm-encoder-attn-backend", "TRITON_ATTN",
+            "--safetensors-load-strategy", "lazy",
+            "--enable-auto-tool-choice",
+            "--tool-call-parser", "qwen3_coder",
+            "--reasoning-parser", "qwen3",
+        ],
+        "spec_template": '{"method":"dflash","model":"{draft}","num_speculative_tokens":7,"attention_backend":"TRITON_ATTN"}',
+    },
+    "qwen4": {
+        "name": "qwen4-35b-a3b-strix",
+        "tokenizer_subdir": "tokenizer-compat",
+        "env": {
+            "VLLM_STRIX_LOAD_CLONE": "0",
+            "VLLM_STRIX_LMHEAD_W8": "1",
+            "VLLM_STRIX_QWEN4_AUX_MODE": "norm_mean",
+            "VLLM_STRIX_QWEN4_DENSE_W8": "attn",
+        },
+        "args": [
+            "--trust-remote-code",
+            "--dtype", "bfloat16",
+            "--kv-cache-dtype", "bfloat16",
+            "--max-model-len", "262144",
+            "--max-num-seqs", "4",
+            "--max-num-batched-tokens", "4096",
+            "--kv-cache-memory-bytes", "34359738368",
+            "--limit-mm-per-prompt", '{"image":32,"video":0}',
+            "--mm-encoder-tp-mode", "data",
+            "--mm-encoder-attn-backend", "TRITON_ATTN",
+            "--safetensors-load-strategy", "lazy",
+            "--enable-auto-tool-choice",
+            "--tool-call-parser", "qwen3_coder",
+            "--reasoning-parser", "qwen3",
+        ],
+        "spec_template": '{"method":"dflash","model":"{draft}","num_speculative_tokens":7,"attention_backend":"TRITON_ATTN"}',
+    },
+    "kimi31reap": {
+        "name": "kimi-k3.1-reap80-strix",
+        "env": {
+            "VLLM_STRIX_W8_PAD": "0",
+            "VLLM_STRIX_LOAD_CLONE": "0",
+            "VLLM_STRIX_DEFAULT_ATTN": "TRITON_ATTN",
+            "STRIX_SEG_AUTOTUNE": "0",
+            "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": "256",
+        },
+        "args": [
+            "--dtype", "bfloat16",
+            "--kv-cache-dtype", "bfloat16",
+            "--max-model-len", "65536",
+            "--max-num-seqs", "2",
+            "--max-num-batched-tokens", "2048",
+            "--kv-cache-memory-bytes", "5368709120",
+            "--limit-mm-per-prompt", '{"image":0,"video":0}',
+            "--attention-backend", "ROCM_AITER_MLA_SPARSE",
+            "--safetensors-load-strategy", "lazy",
+            "--trust-remote-code",
+            "--enable-auto-tool-choice",
+            "--tool-call-parser", "kimi_k3",
+            "--reasoning-parser", "kimi_k3",
+        ],
+        "spec_template": '{"method":"dspark","model":"{draft}","num_speculative_tokens":7,"enable_adaptive_verification":false,"attention_backend":"TRITON_ATTN"}',
+    },
+    "ling31": {
+        "name": "lingsante-3.1-flash-strix",
+        "env": {
+            "VLLM_STRIX_LMHEAD_W8": "1",
+            "VLLM_STRIX_W8_PAD": "1",
+            "VLLM_STRIX_MOE_WMMA_CFG": "0",
+        },
+        "args": [
+            "--dtype", "bfloat16",
+            "--kv-cache-dtype", "bfloat16",
+            "--max-model-len", "131072",
+            "--max-num-seqs", "2",
+            "--max-num-batched-tokens", "8192",
+            "--kv-cache-memory-bytes", "8589934592",
+            "--safetensors-load-strategy", "eager",
+            "--trust-remote-code",
+            "--default-chat-template-kwargs", '{"enable_thinking":false}',
+            "--enable-auto-tool-choice",
+            "--tool-call-parser", "ling3",
+            "--reasoning-parser", "ling3",
+        ],
+        "spec_template": '{"method":"dspark","model":"{draft}","num_speculative_tokens":5,"enable_adaptive_verification":true}',
+    },
     "glm53reap": {
         "name": "glm-5.3-reap25-strix",
         "env": {
@@ -292,7 +397,7 @@ def main() -> int:
     vllm_args += list(prof["args"])
     _apply_kv_cache_sizing(vllm_args, os.environ.get("KV_CACHE_GB", "auto"))
     if draft_path and prof.get("spec_template"):
-        vllm_args += ["--speculative-config", prof["spec_template"].format(draft=draft_path)]
+        vllm_args += ["--speculative-config", prof["spec_template"].replace("{draft}", draft_path)]
 
     if role == "single":
         os.environ.setdefault("VLLM_STRIX_USB4", "0")
@@ -368,6 +473,11 @@ def main() -> int:
             vllm_args += ["--headless"]
 
     extra = os.environ.get("EXTRA_ARGS", "").strip()
+    tok_sub = prof.get("tokenizer_subdir")
+    if tok_sub and "--tokenizer" not in extra:
+        tok_path = os.path.join(model_path, tok_sub)
+        if os.path.isdir(tok_path):
+            vllm_args += ["--tokenizer", tok_path]
     if extra:
         vllm_args += shlex.split(extra)
 

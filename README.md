@@ -29,7 +29,7 @@ Stock vLLM assumes CDNA data-center GPUs (`gfx942`/`gfx950`, wave64, AITER/CK) o
 | **Unified Memory** | 2 × 188 GiB usable (**192 GiB** LPDDR5X-8000 per node = **376 GiB combined**, ~250 GB/s peak bandwidth/node) |
 | **Strix Halo (`395+`) Compat** | Also runs on **AMD Ryzen AI Max+ 395** (`gfx1151`, Radeon 8060S, 128 GiB/node = ~248 GiB dual): fits Qwen4-35B-A3B-NVFP4 (even single-node `TP=1` or dual `TP=2` at ~25 GiB/node), ERNIE-5.5-Flash (82 GiB/node), Qwen3.8-FP8, GLM-5.3-NVFP4, Qwen3-235B AWQ/DWQ, and Inkling 2 Mini; 268–330 GiB models (Kimi-K3.1 REAP80-q6, GLM-5.3 REAP25, DeepSeek-V4.1, HY4-Flash-FP8) require `2 × 192 GiB` Gorgon Halo (`PRO 495+`) or a smaller quant / KV budget on `2 × 128 GiB` `395+` |
 | **Interconnect** | 2 × USB4 / Thunderbolt 4 cables (`4 × /dev/tbstreamN` streams, striped 64 B aligned) |
-| **Software Stack** | ROCm 10.2 / PyTorch + vLLM `0.34+` (`vllm-main` / `vllm-dfly` for newer architectures) |
+| **Software Stack** | ROCm 10.2 / PyTorch + specialized vLLM fork ([`charlie12345/vllm@rocm-dfly2`](https://github.com/charlie12345/vllm/tree/rocm-dfly2), baked into `ghcr.io/charlie12345/vllm-amd:gfx1151`) |
 
 ---
 
@@ -267,7 +267,7 @@ rsync -av --remove-source-files \
   - For **single-node (`TP=1`)**: no USB4 cables or kernel driver needed.
   - For **dual-node (`TP=2`)**: 2 × USB4 / Thunderbolt 4 cables connecting both nodes with the `tbstream` driver exposing `/dev/tbstream0..3`, plus a LAN link for Gloo rendezvous (and passwordless SSH if using the helper scripts).
 - **Software (on every node):**
-  - Linux with ROCm (`10.2` / PyTorch ROCm SDK) and a working **vLLM `0.34+`** virtualenv (`Python 3.12+`).
+  - Linux with ROCm (`10.2+` / PyTorch ROCm SDK) and a virtualenv (`Python 3.12+`) built from our specialized ROCm/gfx1151 vLLM fork **[`charlie12345/vllm`](https://github.com/charlie12345/vllm/tree/rocm-dfly2)** (branch `rocm-dfly2`, which adds ROCm Adaptive Verification for sparse/Triton MLA & indexer, DFly2 ROCm drafter, LingV3 DSpark/EAGLE3, MLA+GQA KV page unification, and 64-bit FP8 offsets; this exact fork is baked into the prebuilt Docker image `ghcr.io/charlie12345/vllm-amd:gfx1151`).
   - Build tools: `cmake >= 3.24`, `ninja` or `make`, `pybind11` (`pip install pybind11`), and `uv` (or `pip`).
 
 ---

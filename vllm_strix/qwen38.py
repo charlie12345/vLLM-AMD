@@ -911,6 +911,48 @@ def _patch_qwen4_compile_cache_key() -> None:
     vcache.aot_compile_hash_factors = _aot_factors_with_strix
 
 
+def _normalize_qwen4_chat_template(tpl: str | None) -> str | None:
+    """Map OpenAI-standard reasoning_effort aliases (medium/minimal/none/max) onto Qwen4's
+    native (xhigh/high/low/off) set so clients like Hermes work out of the box without editing
+    chat_template.jinja on disk.
+    """
+    if not isinstance(tpl, str):
+        return tpl
+    needle = "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}"
+    if needle not in tpl or "reasoning_effort == 'medium'" in tpl:
+        return tpl
+    alias_block = (
+        "{%- if reasoning_effort == 'medium' -%}\n"
+        "    {%- set reasoning_effort = 'high' -%}\n"
+        "{%- elif reasoning_effort == 'minimal' -%}\n"
+        "    {%- set reasoning_effort = 'low' -%}\n"
+        "{%- elif reasoning_effort == 'none' -%}\n"
+        "    {%- set reasoning_effort = 'off' -%}\n"
+        "{%- elif reasoning_effort == 'max' -%}\n"
+        "    {%- set reasoning_effort = 'xhigh' -%}\n"
+        "{%- endif -%}\n"
+    )
+    return tpl.replace(needle, alias_block + needle, 1)
+
+
+def _patch_qwen4_chat_template_efforts() -> None:
+    try:
+        from vllm.renderers import hf as vhf
+    except ImportError:
+        return
+    orig = getattr(vhf, "resolve_chat_template", None)
+    if orig is None or getattr(orig, "_strix_qwen4_efforts", False):
+        return
+
+    @wraps(orig)
+    def _resolve_with_qwen4_efforts(*args, **kwargs):
+        return _normalize_qwen4_chat_template(orig(*args, **kwargs))
+
+    _resolve_with_qwen4_efforts._strix_qwen4_efforts = True
+    vhf.resolve_chat_template = _resolve_with_qwen4_efforts
+    logger.info("vllm-strix: enabled Qwen4 chat_template reasoning_effort alias normalization")
+
+
 def register() -> None:
     if os.environ.get("VLLM_STRIX_QWEN38", "1") == "0":
         return
@@ -923,3 +965,4 @@ def register() -> None:
     _patch_qsa_ring_capacity()
     _patch_qwen4_dense_w8()
     _patch_qwen4_compile_cache_key()
+    _patch_qwen4_chat_template_efforts()

@@ -10,7 +10,8 @@ This file gives AI coding and deployment agents (Antigravity, Claude Code, Codex
 | Surface | Name |
 |---|---|
 | **GitHub Repository** | `https://github.com/charlie12345/vLLM-AMD` |
-| **Prebuilt Container Image (GHCR)** | `ghcr.io/charlie12345/vllm-amd:gfx1151` *(2.43 GiB compressed pull; 2.8 MiB plugin top layer)* |
+| **Specialized vLLM Fork** | `https://github.com/charlie12345/vllm` (branch `rocm-dfly2` — baked into GHCR image by default; adds ROCm Adaptive Verification for sparse/Triton MLA & indexer, DFly2 ROCm drafter, LingV3 DSpark/EAGLE3, and MLA+GQA KV page unification) |
+| **Prebuilt Container Image (GHCR)** | `ghcr.io/charlie12345/vllm-amd:gfx1151` *(slim runtime, `charlie12345/vllm@rocm-dfly2` + `vllm-strix` plugin top layer)* |
 | **Python Package / vLLM Plugin** | `vllm-strix` (module `vllm_strix`, C++/HIP extension `vllm_strix._C`) |
 | **Target Silicon** | AMD `gfx1151` — **Strix Halo** (`Ryzen AI Max+ 395`, Radeon 8060S, up to 128 GiB) & **Gorgon Halo** (`Ryzen AI Max+ PRO 495`, Radeon 8065S, up to 192 GiB) |
 
@@ -47,13 +48,17 @@ Use this table to verify whether a user's requested model fits BEFORE downloadin
 
 | Profile (`PROFILE=`) | Model | Disk Size | Fits `1 × 128 GiB` | Fits `2 × 128 GiB` (Strix Halo) | Fits `2 × 192 GiB` (Gorgon Halo) |
 |---|---|---:|:---:|:---:|:---:|
+| `qwen4` | `RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2` | 44 + 0.7 GiB | **Yes (`ROLE=single`)** | **Yes** *(16–32 GiB KV)* | **Yes** *(32 GiB KV, 109 GiB free/node)* |
+| `qwen4bf16` | `Qwen/Qwen4-35B-A3B` (100% lossless BF16) + `RadixArk/Qwen4-35B-A3B-Dflash2` | 106 + 0.7 GiB | No *(>110 GiB w/ KV)* | **Yes** *(auto-trims KV to 8 GiB)* | **Yes** *(32 GiB KV, 71 GiB free/node)* |
 | `inkling2` | `thinkingmachines/Inkling-2-Mini` | 19 GiB | **Yes (`ROLE=single`)** | Yes | Yes |
 | `ernie55` | `baidu/ERNIE-5.5-Flash-Preview` | 155 GiB | No | **Yes** *(auto-trims KV to 8 GiB)* | **Yes** *(16 GiB KV)* |
 | `qwen38` | `Qwen/Qwen3.8-Flash-Next-FP8` | 173 GiB | No | **Yes** *(auto-trims KV to 8 GiB)* | **Yes** *(16 GiB KV)* |
 | `glm53` | `RedHatAI/GLM-5.3-Flash-NVFP4` | 185 GiB | No | **Yes** *(auto-trims KV to 8 GiB)* | **Yes** *(16 GiB KV)* |
 | `hy4` | `tencent/Hy4-flash-FP8` | 268 GiB | No | No *(>120 GiB/node)* | **Yes** |
 | `glm53reap` | `pipenetwork/GLM-5.3-REAP25-MLX-4bit` + `RedHatAI/GLM-5.3-speculator.dspark` | 295 + 2.3 GiB | No | No *(~165 GiB/node)* | **Yes** *(7.3 GiB KV)* |
+| `ling31` | `LingSante-3.1-flash-MXFP4` + `LingSante-3.1-flash-MXFP4-DSpark` | 293 + 13 GiB | No | No *(~165 GiB/node)* | **Yes** *(8 GiB KV)* |
 | `ds41` | `deepseek-ai/DeepSeek-V4.1-Flash-1017` | ~322 GiB | No | No *(~161 GiB/node)* | **Yes** |
+| `kimi31reap` | `pipenetwork/Kimi-K3.1-Pro-REAP80-code-MLX-mxfp4-q6` + `Inferact/Kimi-K3.1-Pro-DSpark` | 330 + 4.7 GiB | No | No *(~178 GiB/node)* | **Yes** *(5 GiB KV)* |
 
 ---
 
@@ -126,19 +131,23 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
 
 | Path | Responsibility |
 |---|---|
-| `Dockerfile` | 4-stage slim image (`runtime-base` -> `builder` -> `strix-builder` -> `runtime`), ROCm 10.3 (`whl-next`), strips `_rocm_sdk_devel`, adds `amdsmi.pth` & `render` group |
+| `Dockerfile` | 4-stage slim image (`runtime-base` -> `builder` -> `strix-builder` -> `runtime`), ROCm 10.x (`whl-next`), builds `charlie12345/vllm@rocm-dfly2`, strips `_rocm_sdk_devel`, adds `amdsmi.pth` & `render` group |
 | `docker-compose.yml` | Profiles: `vllm-dual` (2 cables), `vllm-dual-1cable` (1 cable), `vllm-single` (TP=1) |
-| `docker/entrypoint.py` | Auto-detects `/dev/tbstream*`, `GLOO_SOCKET_IFNAME`, `KV_CACHE_GB=auto`, runs `strix_usb4_sync.py`, launches `vllm serve` |
+| `docker/entrypoint.py` | Auto-detects `/dev/tbstream*`, `GLOO_SOCKET_IFNAME`, `KV_CACHE_GB=auto`, `tokenizer-compat/`, runs `strix_usb4_sync.py`, launches `vllm serve` |
 | `scripts/usb4_setup.sh` | Mainline Linux 7.2+ `thunderbolt_stream` setup + udev + systemd + firewall auto-config |
 | `scripts/strix_doctor.sh` | Host/cluster preflight validator (kernel, TTM, `/dev/kfd`, `/dev/tbstream*`, Docker/Podman, LAN) |
-| `scripts/strix_usb4_sync.py` | Zero-SSH TCP metadata sync + `.strix_remote.json` shard staging (works for single-copy & split-NVMe) |
+| `scripts/strix_usb4_sync.py` | Zero-SSH TCP metadata sync (incl. subdirs like `tokenizer-compat/`) + `.strix_remote.json` shard staging (works for single-copy & split-NVMe) |
+| `scripts/strix_mem_guard.py` | Standalone CMA-aware memory & PSI watchdog (100 ms poll, kills runaway `vllm` before desktop freeze) |
 | `scripts/usb4_link_model.py` | Alternative one-shot SSH shard staging helper |
 | `CMakeLists.txt` | Builds `vllm_strix/_C*.so` for `gfx1151` (`NO_EXTRAS` disables GCC LTO for clean Clang-HIP linking) |
 | `csrc/usb4/` | `tbstream_set.cpp`, `channel.hip`: HIP-graph-capturable `all_reduce` / `allreduce_add_rmsnorm` + CPU-direct `host_send`/`host_recv` |
-| `csrc/kernels/` | Native RDNA 3.5 (`gfx1151`, wave32) HIP & WMMA kernels (`w4.hip`, `w3.hip`, `w8.hip`, `mxfp4.hip`, `nvfp4.hip`, `iq.hip`, `moe_wmma.hip`, `sparse_mla.hip`, `indexer.hip`, `mhc.hip`) |
+| `csrc/kernels/` | Native RDNA 3.5 (`gfx1151`, wave32) HIP & WMMA kernels (`moe_bf16.hip`, `nvfp4.hip`, `mxfp4.hip`, `w8.hip`, `w4.hip`, `w3.hip`, `iq.hip`, `gemv_skinny.hip`, `moe_wmma.hip`, `qsa_gqa.hip`, `sparse_mla.hip`, `indexer.hip`, `mhc.hip`) |
 | `vllm_strix/__init__.py` | `vllm.general_plugins` entry point, host-direct USB4 shard streaming (`POSIX_FADV_DONTNEED`), plugin registrations |
 | `vllm_strix/platform.py` | `vllm.platform_plugins` (`StrixRocmPlatform`) |
-| `vllm_strix/glm53_reap.py` | GLM-5.3 REAP25 MLX-4bit adapter + runtime Adaptive Verification patch for upstream vLLM |
+| `vllm_strix/qwen38.py` | Qwen3.8 + Qwen4-35B-A3B (BF16 & NVFP4) adapter: `strix::moe_bf16`, `strix::moe_nvfp4`, DFlash2 `norm_mean` 4-stream HC aux collapse, `DENSE_W8` modes, `qsa_gqa` WMMA, and `chat_template` effort alias normalization |
+| `vllm_strix/kimi_k31.py` | Kimi-K3.1-Pro REAP80-q6 adapter (`MXFP4` 128-pair dedup + MLX 6-bit affine + DSpark) |
+| `vllm_strix/glm53_reap.py` | GLM-5.3 REAP25 MLX-4bit adapter + runtime Adaptive Verification patch |
+| `vllm_strix/mem_guard.py` | In-process CMA-aware (`MemAvailable - CmaFree`) memory/PSI watchdog |
 | `vllm_strix/quant/` | Quantization method registrations (`w4.py`, `w3.py`, `w8.py`, `mlx4.py`, `mxfp4.py`, `nvfp4.py`, `iq.py`, `humming.py`) |
 
 ---
@@ -156,4 +165,5 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
   - Keep `amdsmi.pth` (`/opt/rocm-core/share/amd_smi`) in site-packages so `RocmPlatform.get_device_name()` succeeds.
   - Keep `NO_EXTRAS` on `pybind11_add_module` in `CMakeLists.txt` so GCC `-flto` doesn't break linking against AMD `clang++`.
 - **Podman build on tight `/` disk:** Set `TMPDIR=/tmp` if `/var/tmp` is small and `/tmp` is tmpfs.
+- **Linux 7.2+ KHO/CMA desktop freeze guard:** On Linux 7.2+, `kho=on` can reserve multi-GiB CMA regions counted inside `/proc/meminfo`'s `MemAvailable` that TTM/GPU pages cannot use. Add `kho=off` to `GRUB_CMDLINE_LINUX` and run `scripts/strix_mem_guard.py` (or in-process `vllm_strix/mem_guard.py`) so low-headroom 330 GiB loads fail fast instead of freezing the desktop.
 - **Port checklist:** `8080/tcp` (OpenAI API on Node 0), `29500/tcp` (Gloo rendezvous), `29501/tcp` (`strix_usb4_sync.py` metadata sync).

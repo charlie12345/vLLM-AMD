@@ -49,7 +49,7 @@ RUN uv pip install --python "$VENV/bin/python" --prerelease=allow \
       --default-index https://pypi.org/simple \
       torch amd-torch-device-gfx1151 torchvision amd-torchvision-device-gfx1151 torchaudio triton \
     && "$VENV/bin/python" -c "import torch; assert torch.version.hip, f'Expected ROCm torch, got {torch.__version__}'; print('ROCm torch OK:', torch.__version__, 'HIP:', torch.version.hip)" \
-    && uv pip install --python "$VENV/bin/python" huggingface_hub hf_transfer \
+    && uv pip install --python "$VENV/bin/python" huggingface_hub hf_transfer hf_xet \
     && rm -rf /root/.cache/uv /root/.cache/pip
 
 RUN ROCM_CORE="$("$VENV/bin/python" -c 'import _rocm_sdk_core, os; print(os.path.dirname(_rocm_sdk_core.__file__))')" \
@@ -61,8 +61,8 @@ RUN ROCM_CORE="$("$VENV/bin/python" -c 'import _rocm_sdk_core, os; print(os.path
 FROM runtime-base AS builder
 
 ARG ROCM_INDEX_URL=https://nightly.repo.amd.com/rocm/whl-next/
-ARG VLLM_REPO=https://github.com/vllm-project/vllm.git
-ARG VLLM_REF=main
+ARG VLLM_REPO=https://github.com/charlie12345/vllm.git
+ARG VLLM_REF=rocm-dfly2
 ARG MAX_JOBS=4
 
 ENV VLLM_TARGET_DEVICE=rocm
@@ -98,7 +98,7 @@ ENV ROCM_PATH=/opt/rocm-devel \
     CPLUS_INCLUDE_PATH="/opt/rocm-devel/include/hipccl" \
     PATH="/root/.cargo/bin:/opt/rocm-devel/bin:/opt/rocm-devel/lib/llvm/bin:$VENV/bin:/usr/local/bin:/usr/bin:/bin"
 
-# Build upstream vLLM wheel (1-line VLLM_REF bump for mainstream updates)
+# Build specialized ROCm/gfx1151 vLLM wheel (override VLLM_REPO/VLLM_REF for upstream main)
 RUN git clone --depth 1 --branch "$VLLM_REF" "$VLLM_REPO" /opt/vllm \
     && mkdir -p /opt/wheels /opt/vllm-reqs \
     && cp /opt/vllm/requirements/common.txt /opt/vllm-reqs/ \
@@ -128,6 +128,7 @@ RUN rm -rf /opt/vllm-strix/build \
     && rm -rf /opt/vllm-strix/build \
     && chmod +x /opt/vllm-strix/docker/entrypoint.py \
                 /opt/vllm-strix/scripts/strix_usb4_sync.py \
+                /opt/vllm-strix/scripts/strix_mem_guard.py \
                 /opt/vllm-strix/scripts/usb4_link_model.py \
                 /opt/vllm-strix/scripts/usb4_setup.sh \
                 /opt/vllm-strix/scripts/strix_doctor.sh
@@ -170,7 +171,7 @@ RUN uv pip install --python "$VENV/bin/python" --no-build-isolation --no-deps -e
     && "$VENV/bin/python" -c "import torch, amdsmi, vllm, vllm_strix, vllm_strix._C; assert torch.version.hip; print('vllm-strix slim runtime OK:', vllm.__version__, torch.__version__, 'HIP:', torch.version.hip)"
 
 LABEL org.opencontainers.image.title="vLLM-AMD (vllm-strix) gfx1151" \
-      org.opencontainers.image.description="Slim ROCm runtime for AMD Strix Halo / Gorgon Halo (gfx1151) with dual-USB4 TP=2 and W4A16/IQ/FP4 HIP kernels" \
+      org.opencontainers.image.description="Slim ROCm runtime for AMD Strix Halo / Gorgon Halo (gfx1151) with dual-USB4 TP=2, BF16/NVFP4/MXFP4/MLX-6bit/W4A16 HIP kernels, and DFlash2/DSpark spec decode" \
       org.opencontainers.image.source="https://github.com/charlie12345/vLLM-AMD" \
       org.opencontainers.image.licenses="Apache-2.0"
 

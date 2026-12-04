@@ -7,10 +7,14 @@ name: Build & Publish gfx1151 Docker Image
 on:
   workflow_dispatch:
     inputs:
-      vllm_ref:
-        description: "Upstream vLLM git branch or tag to build against"
+      vllm_repo:
+        description: "vLLM git repository to build against"
         required: false
-        default: "main"
+        default: "https://github.com/charlie12345/vllm.git"
+      vllm_ref:
+        description: "vLLM git branch or tag to build against"
+        required: false
+        default: "rocm-dfly2"
       tag:
         description: "Image tag to publish"
         required: false
@@ -62,11 +66,13 @@ jobs:
         run: |
           OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
           TAG="${{ github.event.inputs.tag || 'gfx1151' }}"
-          VLLM_REF="${{ github.event.inputs.vllm_ref || 'main' }}"
+          VLLM_REPO="${{ github.event.inputs.vllm_repo || 'https://github.com/charlie12345/vllm.git' }}"
+          VLLM_REF="${{ github.event.inputs.vllm_ref || 'rocm-dfly2' }}"
           SHORT_SHA=$(git rev-parse --short HEAD)
           echo "image=ghcr.io/${OWNER}/vllm-amd" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "sha_tag=${TAG}-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "vllm_repo=${VLLM_REPO}" >> "$GITHUB_OUTPUT"
           echo "vllm_ref=${VLLM_REF}" >> "$GITHUB_OUTPUT"
 
       - name: Build and push slim gfx1151 runtime image
@@ -77,6 +83,7 @@ jobs:
           target: runtime
           push: true
           build-args: |
+            VLLM_REPO=${{ steps.meta.outputs.vllm_repo }}
             VLLM_REF=${{ steps.meta.outputs.vllm_ref }}
           tags: |
             ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}

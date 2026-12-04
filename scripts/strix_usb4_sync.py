@@ -90,7 +90,7 @@ def _recv_file(sock: socket.socket, dst_path: str) -> int:
 
 
 def _scan_dir(model_dir: str) -> tuple[list[str], list[str]]:
-    """Return (non-empty safetensors shard names, non-shard metadata file names)."""
+    """Return (non-empty safetensors shard names, non-shard metadata relative paths)."""
     os.makedirs(model_dir, exist_ok=True)
     shards: list[str] = []
     meta: list[str] = []
@@ -98,14 +98,23 @@ def _scan_dir(model_dir: str) -> tuple[list[str], list[str]]:
         if entry == ".strix_remote.json" or entry.endswith(".strix_tmp"):
             continue
         full = os.path.join(model_dir, entry)
-        if not os.path.isfile(full):
-            continue
-        sz = os.path.getsize(full)
-        if entry.endswith(".safetensors"):
-            if sz > 0:
-                shards.append(entry)
-        elif sz <= MAX_META_BYTES:
-            meta.append(entry)
+        if os.path.isfile(full):
+            sz = os.path.getsize(full)
+            if entry.endswith(".safetensors"):
+                if sz > 0:
+                    shards.append(entry)
+            elif sz <= MAX_META_BYTES:
+                meta.append(entry)
+        elif os.path.isdir(full) and not entry.startswith("."):
+            # Sync small metadata subdirectories (e.g. Qwen4's tokenizer-compat/).
+            for root, dirs, files in os.walk(full):
+                dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+                for fn in sorted(files):
+                    if fn.endswith(".strix_tmp") or fn.endswith(".safetensors"):
+                        continue
+                    p = os.path.join(root, fn)
+                    if os.path.isfile(p) and os.path.getsize(p) <= MAX_META_BYTES:
+                        meta.append(os.path.relpath(p, model_dir))
     return shards, meta
 
 
