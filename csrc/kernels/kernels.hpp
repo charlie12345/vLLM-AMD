@@ -112,6 +112,28 @@ void moe_nvfp4(const MoeNvfp4& a, hipStream_t s);
 void nvfp4_dequant(const std::uint8_t* w, const std::uint8_t* s, const float* gs, int rows_per_expert, int N, int K,
                    std::uint16_t* out, bool bf16, hipStream_t stream);
 
+struct MoeBf16 {
+  const std::uint16_t* x = nullptr;          // [T][H] bf16 activations
+  std::int64_t x_stride = 0;
+  const std::int32_t* topk_ids = nullptr;    // [T][top_k]
+  const float* topk_w = nullptr;             // [T][top_k]
+  const std::int32_t* expert_map = nullptr;  // optional global->local map
+  int T = 0, top_k = 0;
+  const std::uint16_t* w13 = nullptr;        // [E][2I][H] bf16 (stride w13_ld)
+  std::int64_t w13_ld = 0;                   // row stride in bf16 elements (0 = H)
+  const std::uint16_t* w2 = nullptr;         // [E][H][I] bf16 (stride w2_ld)
+  std::int64_t w2_ld = 0;                    // row stride in bf16 elements (0 = I)
+  std::uint16_t* inter = nullptr;            // workspace bf16 [T*top_k][I]
+  float* down_part = nullptr;                // optional workspace f32 [T*top_k][H] for dedup (pairs <= 128)
+  std::uint16_t* out = nullptr;              // [T][H] bf16 output
+  std::int64_t out_stride = 0;
+  int I = 0, H = 0;
+  float swiglu_limit = 0.f;
+  int gu_lpr = 0;                            // optional tuning override (0 = default 16)
+  int dn_lpr = 0;                            // optional tuning override (0 = default 8 for I<=256 else 16)
+};
+void moe_bf16(const MoeBf16& a, hipStream_t s);
+
 struct MxConfig {  // MXFP4 MoE decode launch shape
   int gu_lpr = 16, gu_inf = 4;  // gate_up lanes per row, 16-byte loads in flight per lane
   int dn_lpr = 16, dn_inf = 4;  // down (sweep 2026-11-25: 16/4 + 8 waves = 252/292 us at I=1056/1248, was 276/322)
@@ -237,6 +259,7 @@ struct MoeWmma {
   int cfg = 0;                          // tile configuration (see moe_wmma.hip)
   const std::uint8_t* W_hi = nullptr;   // bfmt 3/4 (NK3) high bit plane
   const void* bias = nullptr;           // bfmt 4: per-group float bias, [E][N][K/G] (activation dtype)
+  std::int64_t w_stride = 0;            // bfmt 8 (raw bf16/f16): row stride in 16-bit elements (0 = K)
 };
 void moe_wmma(const MoeWmma& m, hipStream_t s);
 int moe_wmma_bm(int cfg);

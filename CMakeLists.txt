@@ -39,6 +39,7 @@ pybind11_add_module(_C MODULE NO_EXTRAS
   csrc/kernels/moe_wmma.hip
   csrc/kernels/mxfp4.hip
   csrc/kernels/nvfp4.hip
+  csrc/kernels/moe_bf16.hip
   csrc/kernels/iq.hip
   csrc/kernels/gemv_skinny.hip
   csrc/kernels/mhc.hip

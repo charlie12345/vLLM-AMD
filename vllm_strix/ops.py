@@ -893,6 +893,134 @@ direct_register_custom_op("moe_nvfp4", _moe_nvfp4, fake_impl=_moe_nvfp4_fake, ta
 
 
 # ---------------------------------------------------------------------------------------------
+# Native lossless BF16 routed experts (Qwen4-35B-A3B BF16, etc.):
+# Decode / DFlash2 verify (T <= BF16_MOE_MAX_T) uses 64/128-pair dedup v_dot2_f32_bf16;
+# Prefill (T > BF16_MOE_MAX_T) uses moe_wmma bfmt=8 (direct 16-byte BF16 -> LDS -> WMMA).
+BF16_MOE_MAX_T = int(os.environ.get("VLLM_STRIX_MOE_BF16_MAX_T", "16"))
+BF16_MOE_DEDUP = os.environ.get("VLLM_STRIX_MOE_BF16_DEDUP", "1") == "1"
+BF16_MOE_WMMA = os.environ.get("VLLM_STRIX_MOE_BF16_WMMA", "1") == "1"
+BF16_MOE_GU_LPR = int(os.environ.get("VLLM_STRIX_MOE_BF16_GU_LPR", "0"))
+BF16_MOE_DN_LPR = int(os.environ.get("VLLM_STRIX_MOE_BF16_DN_LPR", "0"))
+BF16_MOE_WMMA_CFG = int(os.environ.get("VLLM_STRIX_MOE_BF16_WMMA_CFG", "-1"))
+
+
+def _moe_bf16(
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    expert_map: torch.Tensor | None,
+    swiglu_limit: float = 0.0,
+) -> torch.Tensor:
+    T, H = x.shape
+    top_k = topk_ids.shape[1]
+    I = w2.shape[2]
+    if T == 0:
+        return torch.empty((0, H), dtype=x.dtype, device=x.device)
+    x = x.contiguous()
+    ids = (topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)).contiguous()
+    tw = (topk_weights if topk_weights.dtype == torch.float32 else topk_weights.float()).contiguous()
+    emap = None if expert_map is None else (expert_map if expert_map.dtype == torch.int32 else expert_map.to(torch.int32))
+    if w13.stride(2) == 1 and w13.stride(0) == w13.shape[1] * w13.stride(1) and (w13.stride(1) & 7) == 0:
+        w13_ld = int(w13.stride(1))
+    else:
+        w13 = w13.contiguous()
+        w13_ld = H
+    if w2.stride(2) == 1 and w2.stride(0) == w2.shape[1] * w2.stride(1) and (w2.stride(1) & 7) == 0:
+        w2_ld = int(w2.stride(1))
+    else:
+        w2 = w2.contiguous()
+        w2_ld = I
+
+    if T <= BF16_MOE_MAX_T:
+        out = torch.empty((T, H), dtype=x.dtype, device=x.device)
+        inter = torch.empty((T * top_k, I), dtype=x.dtype, device=x.device)
+        dp = (torch.empty((T * top_k, H), dtype=torch.float32, device=x.device)
+              if (BF16_MOE_DEDUP and 2 <= T <= 16 and T * top_k <= 128) else None)
+        _C.moe_bf16(
+            x.data_ptr(), x.stride(0), ids.data_ptr(), tw.data_ptr(), _ptr(emap), T, top_k,
+            w13.data_ptr(), w13_ld, w2.data_ptr(), w2_ld, inter.data_ptr(), _ptr(dp),
+            out.data_ptr(), out.stride(0), I, H, _stream(), float(swiglu_limit),
+            BF16_MOE_GU_LPR, BF16_MOE_DN_LPR,
+        )
+        return out
+    if BF16_MOE_WMMA:
+        from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_block_size
+
+        E = w13.shape[0]
+        N13 = w13.shape[1]
+        num_align = E if emap is None else emap.numel()
+        kgran = 64 if (H % 64 == 0 and I % 64 == 0) else 32
+        if BF16_MOE_WMMA_CFG >= 0:
+            cfg = BF16_MOE_WMMA_CFG
+        elif T * top_k >= 8192:
+            cfg = 2  # BM=128, BN=128, BK=32, WM=4: measured 297 ms/40L @ T=4096 (1.34x vs Triton)
+        else:
+            cfg = moe_wmma_cfg(T, top_k, num_align, kgran)
+        bm = _C.moe_wmma_bm(cfg)
+        sorted_ids, expert_ids, ntp = moe_align_block_size(ids, bm, num_align, emap)
+        sorted_ids = sorted_ids.to(torch.int32) if sorted_ids.dtype != torch.int32 else sorted_ids
+        expert_ids = expert_ids.to(torch.int32) if expert_ids.dtype != torch.int32 else expert_ids
+        ntp = ntp.to(torch.int32) if ntp.dtype != torch.int32 else ntp
+        nv = T * top_k
+        blocks = sorted_ids.numel() // bm
+        s = _stream()
+        c1 = torch.empty((nv, N13), dtype=x.dtype, device=x.device)
+        _C.moe_wmma(
+            x.data_ptr(), x.stride(0), sorted_ids.data_ptr(), expert_ids.data_ptr(), ntp.data_ptr(), blocks,
+            nv, top_k, w13.data_ptr(), 0, 0, 8, 0, 0, 0, 0, 0, c1.data_ptr(), c1.stride(0),
+            N13, H, True, cfg, s, 0, 0, w13_ld,
+        )
+        inter = torch.empty((nv, I), dtype=x.dtype, device=x.device)
+        if swiglu_limit > 0.0:
+            _C.swiglu_clamp(c1.data_ptr(), inter.data_ptr(), nv, I, float(swiglu_limit), s)
+        else:
+            torch.ops._C.silu_and_mul(inter, c1)
+        c3 = torch.empty((nv, H), dtype=x.dtype, device=x.device)
+        _C.moe_wmma(
+            inter.data_ptr(), inter.stride(0), sorted_ids.data_ptr(), expert_ids.data_ptr(), ntp.data_ptr(),
+            blocks, nv, 1, w2.data_ptr(), 0, 0, 8, 0, 0, 0, 0, tw.data_ptr(), c3.data_ptr(),
+            c3.stride(0), H, I, True, cfg, s, 0, 0, w2_ld,
+        )
+        if H % 8 == 0:
+            out = torch.empty((T, H), dtype=x.dtype, device=x.device)
+            _C.moe_combine_bf16(c3.data_ptr(), out.data_ptr(), T, top_k, H, s)
+            return out
+        return c3.view(T, top_k, H).sum(dim=1, dtype=torch.float32).to(x.dtype)
+    # Reference fallback
+    out = torch.zeros((T, H), dtype=torch.float32, device=x.device)
+    flat = ids.view(-1).long()
+    if emap is not None:
+        flat = torch.where(flat >= 0, emap.long()[flat.clamp_min(0)], flat)
+    order = torch.argsort(flat, stable=True)
+    counts = torch.bincount(flat.clamp_min(0)[flat >= 0], minlength=w13.shape[0]).tolist()
+    start = int((flat < 0).sum())
+    for e, n in enumerate(counts):
+        if n == 0:
+            continue
+        sel = order[start:start + n]
+        start += n
+        tok = sel // top_k
+        gu = x[tok] @ w13[e].t()
+        g = gu[:, :I].float()
+        u = gu[:, I:].float()
+        if swiglu_limit > 0.0:
+            g = g.clamp(max=swiglu_limit)
+            u = u.clamp(-swiglu_limit, swiglu_limit)
+        a = (torch.nn.functional.silu(g) * u).to(x.dtype)
+        out.index_add_(0, tok, (a @ w2[e].t()).float() * tw.view(-1)[sel].unsqueeze(1))
+    return out.to(x.dtype)
+
+
+def _moe_bf16_fake(x, topk_weights, topk_ids, w13, w2, expert_map, swiglu_limit=0.0):
+    return torch.empty_like(x)
+
+
+direct_register_custom_op("moe_bf16", _moe_bf16, fake_impl=_moe_bf16_fake, target_lib=strix_lib)
+
+
+# ---------------------------------------------------------------------------------------------
 # Skinny GEMV (M <= 8): small wide projections hipBLASLt handles badly at decode on gfx1151
 # (DeepSeek-V4.1 mHC hc_fn 24 x 20480 fp32, MoE router 384 x 5120).
 SKINNY_MAX_M = 8

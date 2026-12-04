@@ -415,6 +415,104 @@ def _patch_modelopt_nvfp4_moe() -> None:
     logger.info("vllm-strix: wired ModelOptNvFp4FusedMoE -> strix::moe_nvfp4")
 
 
+def _patch_unquantized_bf16_moe() -> None:
+    """Wire UnquantizedFusedMoEMethod (e.g. Qwen4-35B-A3B BF16) to strix::moe_bf16 on gfx1151."""
+    if os.environ.get("VLLM_STRIX_MOE_BF16", "1") == "0":
+        return
+    try:
+        from vllm.model_executor.layers.fused_moe import UnquantizedFusedMoEMethod
+        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    except ImportError as exc:
+        logger.warning("vllm-strix: _patch_unquantized_bf16_moe import failed: %s", exc)
+        return
+
+    if getattr(UnquantizedFusedMoEMethod, "_strix_bf16", False):
+        return
+
+    import vllm_strix.ops  # noqa: F401
+
+    orig_process = UnquantizedFusedMoEMethod.process_weights_after_loading
+    orig_apply = UnquantizedFusedMoEMethod.apply
+    pad_mode = os.environ.get("VLLM_STRIX_MOE_BF16_PAD", "1").strip().lower()
+    w2_pad_elems = int(os.environ.get("VLLM_STRIX_MOE_BF16_W2_PAD", "0"))
+
+    def _bf16_process(self, layer) -> None:
+        w13 = getattr(layer, "w13_weight", None)
+        w2 = getattr(layer, "w2_weight", None)
+        act = getattr(layer, "activation", MoEActivation.SILU)
+        ok = (
+            w13 is not None
+            and w2 is not None
+            and w13.dtype == torch.bfloat16
+            and w2.dtype == torch.bfloat16
+            and not self.moe.has_bias
+            and self.moe.is_act_and_mul
+            and act in (MoEActivation.SILU, "silu")
+            and w13.shape[-1] % 32 == 0
+            and w2.shape[-1] % 32 == 0
+            and not getattr(layer, "apply_router_weight_on_input", False)
+        )
+        if not ok:
+            layer._strix_moe_bf16 = False
+            return orig_process(self, layer)
+
+        # Avoid stock Triton padding/shuffling; optionally apply our tuned +128 B (+64 bf16) pad on w13
+        # when H % 2048 == 0 to eliminate 4 KiB DRAM/MALL channel aliasing on gfx1151.
+        if pad_mode != "0" and w13.shape[-1] % 2048 == 0 and w13.stride(-2) == w13.shape[-1]:
+            E, N13, H = w13.shape
+            padded = torch.empty((E, N13, H + 64), dtype=w13.dtype, device=w13.device)
+            padded[:, :, :H].copy_(w13.data)
+            layer.w13_weight = torch.nn.Parameter(padded[:, :, :H], requires_grad=False)
+            del w13
+        if w2_pad_elems > 0 and (w2_pad_elems & 7) == 0 and w2.stride(-2) == w2.shape[-1]:
+            E, H, I = w2.shape
+            padded2 = torch.empty((E, H, I + w2_pad_elems), dtype=w2.dtype, device=w2.device)
+            padded2[:, :, :I].copy_(w2.data)
+            layer.w2_weight = torch.nn.Parameter(padded2[:, :, :I], requires_grad=False)
+            del w2
+        self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+        layer._strix_moe_bf16 = True
+        logger.info_once(
+            "vllm-strix: wired UnquantizedFusedMoEMethod -> strix::moe_bf16 (w13_ld=%d, w2_ld=%d)",
+            int(layer.w13_weight.stride(-2)),
+            int(layer.w2_weight.stride(-2)),
+        )
+
+    def _bf16_apply(
+        self,
+        layer,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts,
+        shared_experts_input: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if (
+            getattr(layer, "_strix_moe_bf16", False)
+            and x.dtype == torch.bfloat16
+        ):
+            limit = float(
+                getattr(layer, "swiglu_limit", None)
+                or getattr(self.moe, "swiglu_limit", 0.0)
+                or 0.0
+            )
+            return torch.ops.strix.moe_bf16(
+                x,
+                topk_weights,
+                topk_ids,
+                layer.w13_weight,
+                layer.w2_weight,
+                layer.expert_map,
+                limit,
+            )
+        return orig_apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input)
+
+    UnquantizedFusedMoEMethod.process_weights_after_loading = _bf16_process
+    UnquantizedFusedMoEMethod.apply = _bf16_apply
+    UnquantizedFusedMoEMethod._strix_bf16 = True
+    logger.info("vllm-strix: enabled UnquantizedFusedMoEMethod -> strix::moe_bf16 hook")
+
+
 def _patch_qwen4_dflash2_aux() -> None:
     """Enable DFlash / DFlash2 speculative decoding on Qwen4Exp (Qwen4-35B-A3B).
 
@@ -803,8 +901,10 @@ def _patch_qwen4_compile_cache_key() -> None:
         factors = list(orig(vllm_config))
         aux = os.environ.get("VLLM_STRIX_QWEN4_AUX_MODE", "norm_mean")
         w8 = os.environ.get("VLLM_STRIX_QWEN4_DENSE_W8", "0")
+        mbf = os.environ.get("VLLM_STRIX_MOE_BF16", "1")
         factors.append(f"strix_qwen4_aux={aux}")
         factors.append(f"strix_qwen4_dense_w8_v2={w8}")
+        factors.append(f"strix_moe_bf16={mbf}")
         return factors
 
     _aot_factors_with_strix._strix_qwen4_key = True
@@ -816,6 +916,7 @@ def register() -> None:
         return
     _patch_qwen4_moe_alias()
     _patch_modelopt_nvfp4_moe()
+    _patch_unquantized_bf16_moe()
     _patch_qwen4_dflash2_aux()
     _patch_qsa_attention()
     _patch_lm_head()

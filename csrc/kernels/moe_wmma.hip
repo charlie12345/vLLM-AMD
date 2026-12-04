@@ -81,6 +81,7 @@ struct Args {
   int N, K;
   const std::uint8_t* W_hi;  // bfmt 3/4 (NK3): high bit plane; W is the low 2-bit plane
   const void* bias;          // bfmt 4: per-group float bias [E][N][K/G] (w = s*q + b)
+  std::int64_t w_stride;     // bfmt 8 (raw 16-bit bf16/f16): row stride in elements (0 = K)
 };
 
 // E2M1 code (sign + 3 magnitude bits) -> exact 16-bit float bits.
@@ -265,7 +266,8 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
   constexpr bool NK3 = BFMT == 3 || BFMT == 4;          // 3-bit planes (4: float bias instead of zero)
   constexpr bool MLX4 = BFMT == 7;                      // 4-bit NK4 + float bias (MLX affine)
   constexpr bool FP4 = BFMT == 5 || BFMT == 6;          // 5 = MXFP4 (E8M0/32), 6 = NVFP4 (FP8/16 + global scale)
-  constexpr int KPC = (BFMT == 0 || MLX4 || FP4 || NK3) ? 32 : 16;  // k per weight chunk (16 B; NK3: 8 + 4 B)
+  constexpr bool RAW16 = BFMT == 8;                     // 8 = unquantized native BF16/FP16 weights
+  constexpr int KPC = (BFMT == 0 || MLX4 || FP4 || NK3) ? 32 : (RAW16 ? 8 : 16);  // k per weight chunk (16 B; NK3: 8 + 4 B)
   constexpr bool Q4 = BFMT == 0 || MLX4 || NK3;         // per-group scale formats (FP4 bakes its block scale in)
   constexpr int AC = BM * BK / 8 / kThreads;           // A chunks per thread (16 B = 8 values)
   constexpr int BTOT = BN * BK / KPC;                   // B chunks per tile
@@ -287,7 +289,9 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
   const int lane = t & 31, wave = t >> 5;
   const int wm = wave / TL::WN, wn = wave % TL::WN;
   const int K = a.K, N = a.N;
-  const std::int64_t row_bytes = (BFMT == 0 || MLX4 || FP4) ? K / 2 : (NK3 ? K / 4 : K);
+  const std::int64_t row_bytes = RAW16
+      ? ((a.w_stride > 0 ? a.w_stride : static_cast<std::int64_t>(K)) * 2)
+      : ((BFMT == 0 || MLX4 || FP4) ? K / 2 : (NK3 ? K / 4 : K));
 
   const std::uint16_t* a_src[AC];
   bool a_ok[AC];
@@ -315,7 +319,7 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
     b_kc[c] = kc;
     b_ok[c] = b_act[c] && b_n[c] < N && e >= 0;
     const std::int64_t brow = static_cast<std::int64_t>(e < 0 ? 0 : e) * N + (b_ok[c] ? b_n[c] : 0);
-    b_src[c] = a.W + brow * row_bytes + ((BFMT == 0 || MLX4 || FP4) ? kc / 2 : (NK3 ? kc / 4 : kc));
+    b_src[c] = a.W + brow * row_bytes + (RAW16 ? kc * 2 : ((BFMT == 0 || MLX4 || FP4) ? kc / 2 : (NK3 ? kc / 4 : kc)));
     b_hi[c] = NK3 ? a.W_hi + brow * (K / 8) + kc / 8 : nullptr;
     b_sc[c] = (BFMT == 5) ? static_cast<const std::uint8_t*>(a.scales) + brow * (K / 32) + kc / 32
             : (BFMT == 6) ? static_cast<const std::uint8_t*>(a.scales) + brow * (K / 16) + kc / 16
@@ -353,7 +357,9 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
           rb[slot][c] = uint4{0, 0, 0, 0};
         }
       } else {
-        rb[slot][c] = b_ok[c] ? *reinterpret_cast<const uint4*>(b_src[c] + ((BFMT == 0 || MLX4 || FP4) ? k0 / 2 : k0)) : uint4{0, 0, 0, 0};
+        rb[slot][c] = b_ok[c]
+            ? *reinterpret_cast<const uint4*>(b_src[c] + (RAW16 ? k0 * 2 : ((BFMT == 0 || MLX4 || FP4) ? k0 / 2 : k0)))
+            : uint4{0, 0, 0, 0};
         if constexpr (BFMT == 5) rsc[slot][c] = b_ok[c] ? static_cast<std::uint16_t>(b_sc[c][k0 / 32]) : 127u;
         if constexpr (BFMT == 6) {
           if (b_ok[c]) {
@@ -372,6 +378,10 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
 #pragma unroll
     for (int c = 0; c < BC; ++c) {
       if (!b_act[c]) continue;
+      if constexpr (RAW16) {
+        *reinterpret_cast<uint4*>(&sB[buf][b_lds[c]]) = rb[slot][c];
+        continue;
+      }
       int z = 8;
       if constexpr (BFMT == 3) {
         z = b_ok[c] ? a.zeros[(static_cast<std::int64_t>(e) * N + b_n[c]) * (K / a.G) + (k0 + b_kc[c]) / a.G] : 4;
@@ -414,8 +424,8 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
         const std::uint16_t br = static_cast<const std::uint16_t*>(a.bias)[gi];
         zb = BF ? __uint_as_float(static_cast<std::uint32_t>(br) << 16) : static_cast<float>(__builtin_bit_cast(_Float16, br));
       }
-    } else if constexpr (BFMT == 5) {
-      f = 1.f;  // scale already in the weights
+    } else if constexpr (BFMT == 5 || BFMT == 8) {
+      f = 1.f;  // scale already in the weights (or raw 16-bit)
     } else if constexpr (BFMT == 6) {
       f = a.bias ? static_cast<const float*>(a.bias)[e] : 1.f;  // per-expert outer scale (NVFP4)
     } else if constexpr (BFMT == 0) {
@@ -434,9 +444,9 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
     }
   };
 
-  // BFMT 5/6 (MXFP4/NVFP4: block scale baked into weights) and BFMT 2 (per-channel scale applied once in epilogue)
-  // accumulate straight into acc[], halving accumulator VGPR usage (saves 32 VGPRs/thread on T0/T1).
-  constexpr bool kDirectAcc = (BFMT == 5 || BFMT == 6 || BFMT == 2);
+  // BFMT 5/6 (MXFP4/NVFP4: block scale baked into weights), BFMT 2 (per-channel scale applied once in epilogue),
+  // and BFMT 8 (unquantized 16-bit weights) accumulate straight into acc[], halving accumulator VGPR usage.
+  constexpr bool kDirectAcc = (BFMT == 5 || BFMT == 6 || BFMT == 2 || BFMT == 8);
   v8f acc[FM][FN];
   v8f tacc[kDirectAcc ? 1 : FM][kDirectAcc ? 1 : FN];
   v8f rs[kRowSums ? FM : 1];
@@ -638,6 +648,8 @@ void launch_cfg(const MoeWmma& m, const Args& a, hipStream_t s) {
     case 13: L(6, true); break;
     case 14: L(7, false); break;
     case 15: L(7, true); break;
+    case 16: L(8, false); break;
+    case 17: L(8, true); break;
     default: throw std::invalid_argument("strix_kernels: moe_wmma bad format");
   }
 #undef L
@@ -659,9 +671,11 @@ void moe_wmma(const MoeWmma& m, hipStream_t s) {
   if (m.bfmt == 5 && (m.G != 32 || !m.bf16)) throw std::invalid_argument("strix_kernels: moe_wmma mxfp4 needs G 32 and bf16");
   if (m.bfmt == 6 && (m.G != 16 || !m.bf16)) throw std::invalid_argument("strix_kernels: moe_wmma nvfp4 needs G 16 and bf16");
   if (m.bfmt == 1 && (m.bk % bk != 0)) throw std::invalid_argument("strix_kernels: moe_wmma fp8 block k must be % BK");
+  if (m.bfmt == 8 && (m.w_stride > 0 && (m.w_stride & 7) != 0))
+    throw std::invalid_argument("strix_kernels: moe_wmma raw16 w_stride must be multiple of 8");
   if (m.em_blocks <= 0) return;
   Args a{m.A, m.a_stride, m.sorted_ids, m.expert_ids, m.ntp, m.num_valid, m.a_div, m.W, m.scales, m.zeros,
-         m.zmode, m.G, m.bn, m.bk, m.topk_w, m.C, m.c_stride, m.N, m.K, m.W_hi, m.bias};
+         m.zmode, m.G, m.bn, m.bk, m.topk_w, m.C, m.c_stride, m.N, m.K, m.W_hi, m.bias, m.w_stride};
   switch (m.cfg) {
     case 0: launch_cfg<T0>(m, a, s); break;
     case 1: launch_cfg<T1>(m, a, s); break;

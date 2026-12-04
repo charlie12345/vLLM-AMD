@@ -260,6 +260,42 @@ void bind(py::module_& m) {
                       P<std::uint16_t>(out), bf16, S(stream));
       },
       "Dequantise NVFP4 weights [N][K/2] -> bf16/f16 [N][K].");
+  m.def(
+      "moe_bf16",
+      [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t topk_ids, std::uintptr_t topk_w,
+         std::uintptr_t expert_map, int T, int top_k, std::uintptr_t w13, std::int64_t w13_ld, std::uintptr_t w2,
+         std::int64_t w2_ld, std::uintptr_t inter, std::uintptr_t down_part, std::uintptr_t out,
+         std::int64_t out_stride, int I, int H, std::uintptr_t stream, float swiglu_limit, int gu_lpr, int dn_lpr) {
+        MoeBf16 a;
+        a.x = P<const std::uint16_t>(x);
+        a.x_stride = x_stride;
+        a.topk_ids = P<const std::int32_t>(topk_ids);
+        a.topk_w = P<const float>(topk_w);
+        a.expert_map = P<const std::int32_t>(expert_map);
+        a.T = T;
+        a.top_k = top_k;
+        a.w13 = P<const std::uint16_t>(w13);
+        a.w13_ld = w13_ld;
+        a.w2 = P<const std::uint16_t>(w2);
+        a.w2_ld = w2_ld;
+        a.inter = P<std::uint16_t>(inter);
+        a.down_part = P<float>(down_part);
+        a.out = P<std::uint16_t>(out);
+        a.out_stride = out_stride;
+        a.I = I;
+        a.H = H;
+        a.swiglu_limit = swiglu_limit;
+        a.gu_lpr = gu_lpr;
+        a.dn_lpr = dn_lpr;
+        moe_bf16(a, S(stream));
+      },
+      "Native lossless BF16 MoE decode & 64/128-pair dedup verify for gfx1151.",
+      pybind11::arg("x"), pybind11::arg("x_stride"), pybind11::arg("topk_ids"), pybind11::arg("topk_w"),
+      pybind11::arg("expert_map"), pybind11::arg("T"), pybind11::arg("top_k"), pybind11::arg("w13"),
+      pybind11::arg("w13_ld"), pybind11::arg("w2"), pybind11::arg("w2_ld"), pybind11::arg("inter"),
+      pybind11::arg("down_part"), pybind11::arg("out"), pybind11::arg("out_stride"), pybind11::arg("I"),
+      pybind11::arg("H"), pybind11::arg("stream"), pybind11::arg("swiglu_limit") = 0.f, pybind11::arg("gu_lpr") = 0,
+      pybind11::arg("dn_lpr") = 0);
   m.def("iq_dequant", [](int type, std::uintptr_t src, std::int64_t row_bytes, int rows, int K, std::uintptr_t out,
                          std::uintptr_t stream) {
     iq_dequant(type, P<const std::uint8_t>(src), row_bytes, rows, K, P<std::uint16_t>(out), S(stream));
@@ -333,11 +369,12 @@ void bind(py::module_& m) {
          std::uintptr_t ntp, int em_blocks, int num_valid, int a_div, std::uintptr_t W, std::uintptr_t scales,
          std::uintptr_t zeros, int bfmt, int zmode, int G, int bn, int bk, std::uintptr_t topk_w, std::uintptr_t C,
          std::int64_t c_stride, int N, int K, bool bf16, int cfg, std::uintptr_t stream, std::uintptr_t W_hi,
-         std::uintptr_t bias) {
+         std::uintptr_t bias, std::int64_t w_stride) {
         MoeWmma m;
         m.cfg = cfg;
         m.bias = reinterpret_cast<const void*>(bias);
         m.W_hi = P<const std::uint8_t>(W_hi);
+        m.w_stride = w_stride;
         m.A = P<const std::uint16_t>(A);
         m.a_stride = a_stride;
         m.sorted_ids = P<const std::int32_t>(sorted_ids);
@@ -362,7 +399,7 @@ void bind(py::module_& m) {
         m.bf16 = bf16;
         moe_wmma(m, S(stream));
       },
-      "Grouped MoE GEMM (WMMA, in-register dequant) for prefill.", pybind11::arg("A"), pybind11::arg("a_stride"), pybind11::arg("sorted_ids"), pybind11::arg("expert_ids"), pybind11::arg("ntp"), pybind11::arg("em_blocks"), pybind11::arg("num_valid"), pybind11::arg("a_div"), pybind11::arg("W"), pybind11::arg("scales"), pybind11::arg("zeros"), pybind11::arg("bfmt"), pybind11::arg("zmode"), pybind11::arg("G"), pybind11::arg("bn"), pybind11::arg("bk"), pybind11::arg("topk_w"), pybind11::arg("C"), pybind11::arg("c_stride"), pybind11::arg("N"), pybind11::arg("K"), pybind11::arg("bf16"), pybind11::arg("cfg"), pybind11::arg("stream"), pybind11::arg("W_hi") = 0, pybind11::arg("bias") = 0);
+      "Grouped MoE GEMM (WMMA, in-register dequant) for prefill.", pybind11::arg("A"), pybind11::arg("a_stride"), pybind11::arg("sorted_ids"), pybind11::arg("expert_ids"), pybind11::arg("ntp"), pybind11::arg("em_blocks"), pybind11::arg("num_valid"), pybind11::arg("a_div"), pybind11::arg("W"), pybind11::arg("scales"), pybind11::arg("zeros"), pybind11::arg("bfmt"), pybind11::arg("zmode"), pybind11::arg("G"), pybind11::arg("bn"), pybind11::arg("bk"), pybind11::arg("topk_w"), pybind11::arg("C"), pybind11::arg("c_stride"), pybind11::arg("N"), pybind11::arg("K"), pybind11::arg("bf16"), pybind11::arg("cfg"), pybind11::arg("stream"), pybind11::arg("W_hi") = 0, pybind11::arg("bias") = 0, pybind11::arg("w_stride") = 0);
   m.def("moe_wmma_bm", &moe_wmma_bm);
   m.def("moe_align_split", [](std::uintptr_t ids, int nv, int E, std::uintptr_t emap, std::uintptr_t s_full,
                               std::uintptr_t e_full, std::uintptr_t ntp_full, std::uintptr_t s_tail, std::uintptr_t e_tail,
