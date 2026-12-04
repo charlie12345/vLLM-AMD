@@ -567,7 +567,7 @@ def _moe_wmma(
                     c1.stride(0), N13, H, bf16, cg, s, _ptr(w13_hi), _ptr(w13_bias))
     if situ_beta > 0:
         torch.ops._C.situ_and_mul(inter, c1, float(situ_beta), -1.0 if situ_linear_beta <= 0 else float(situ_linear_beta))
-    elif swiglu_limit > 0 and bf16:  # DeepSeek: up clamped to +-limit, gate from above, then SiLU(gate) * up
+    elif swiglu_limit != 0 and bf16:  # >0: DeepSeek pre-SiLU clamp; <0: SwigluStep post-SiLU clamp
         _C.swiglu_clamp(c1.data_ptr(), inter.data_ptr(), nv, I, swiglu_limit, s)
     else:
         torch.ops._C.silu_and_mul(inter, c1)
@@ -711,6 +711,9 @@ def _moe_mxfp4(
             gf = situ_beta * torch.tanh(g / situ_beta) * torch.sigmoid(g)
             uf = situ_linear_beta * torch.tanh(u / situ_linear_beta) if situ_linear_beta > 0 else u
             a = (gf * uf * tw.view(-1)[sel].unsqueeze(1)).to(x.dtype)
+        elif limit < 0:
+            L = -limit
+            a = (torch.nn.functional.silu(g).clamp(max=L) * u.clamp(-L, L) * tw.view(-1)[sel].unsqueeze(1)).to(x.dtype)
         else:
             if limit > 0:
                 u = u.clamp(-limit, limit)

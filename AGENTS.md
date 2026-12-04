@@ -50,6 +50,7 @@ Use this table to verify whether a user's requested model fits BEFORE downloadin
 |---|---|---:|:---:|:---:|:---:|
 | `qwen4` | `RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2` | 44 + 0.7 GiB | **Yes (`ROLE=single`)** | **Yes** *(16–32 GiB KV)* | **Yes** *(32 GiB KV, 109 GiB free/node)* |
 | `qwen4bf16` | `Qwen/Qwen4-35B-A3B` (100% lossless BF16) + `RadixArk/Qwen4-35B-A3B-Dflash2` | 106 + 0.7 GiB | No *(>110 GiB w/ KV)* | **Yes** *(auto-trims KV to 8 GiB)* | **Yes** *(32 GiB KV, 71 GiB free/node)* |
+| `ling31air` | `inclusionAI/LingSante-3.1-air-VL-MXFP4` (+ opt. `manateelazycat/LingSante-3.1-air-VL-MTP-Overlay`) | 64.8 (+ 1.6) GiB | **Yes (`ROLE=single`)** | **Yes** *(16–32 GiB KV)* | **Yes** *(32 GiB KV, 107 GiB free/node, 3.12M KV tok)* |
 | `inkling2` | `thinkingmachines/Inkling-2-Mini` | 19 GiB | **Yes (`ROLE=single`)** | Yes | Yes |
 | `ernie55` | `baidu/ERNIE-5.5-Flash-Preview` | 155 GiB | No | **Yes** *(auto-trims KV to 8 GiB)* | **Yes** *(16 GiB KV)* |
 | `qwen38` | `Qwen/Qwen3.8-Flash-Next-FP8` | 173 GiB | No | **Yes** *(auto-trims KV to 8 GiB)* | **Yes** *(16 GiB KV)* |

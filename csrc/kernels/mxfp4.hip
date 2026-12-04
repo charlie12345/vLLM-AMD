@@ -128,6 +128,12 @@ __device__ inline float apply_mx_act(float g, float u, float limit, float situ_b
     const float uf = situ_linear_beta > 0.f ? (situ_linear_beta * tanhf(u / situ_linear_beta)) : u;
     return gf * uf;
   }
+  if (limit < 0.f) {
+    // SwigluStepAndMul (BailingMoeV3 / Step3.5): clamp AFTER SiLU
+    const float L = -limit;
+    const float gs = fminf(g / (1.f + __expf(-g)), L);
+    return gs * fminf(fmaxf(u, -L), L);
+  }
   if (limit > 0.f) {
     u = fminf(fmaxf(u, -limit), limit);
     g = fminf(g, limit);
@@ -533,14 +539,8 @@ __global__ __launch_bounds__(kThreads) void swiglu_clamp_vec8_kernel(const std::
     float g1 = bf16_to_f(static_cast<std::uint16_t>(gw[j] >> 16));
     float u0 = bf16_to_f(static_cast<std::uint16_t>(uw[j] & 0xFFFFu));
     float u1 = bf16_to_f(static_cast<std::uint16_t>(uw[j] >> 16));
-    if (limit > 0.f) {
-      g0 = fminf(g0, limit);
-      g1 = fminf(g1, limit);
-      u0 = fminf(fmaxf(u0, -limit), limit);
-      u1 = fminf(fmaxf(u1, -limit), limit);
-    }
-    const std::uint16_t o0 = f_to_bf16(g0 / (1.f + __expf(-g0)) * u0);
-    const std::uint16_t o1 = f_to_bf16(g1 / (1.f + __expf(-g1)) * u1);
+    const std::uint16_t o0 = f_to_bf16(apply_mx_act(g0, u0, limit, 0.f, 0.f));
+    const std::uint16_t o1 = f_to_bf16(apply_mx_act(g1, u1, limit, 0.f, 0.f));
     ow[j] = static_cast<std::uint32_t>(o0) | (static_cast<std::uint32_t>(o1) << 16);
   }
   *reinterpret_cast<uint4*>(inter + r * I + c) = uint4{ow[0], ow[1], ow[2], ow[3]};
@@ -553,12 +553,8 @@ __global__ __launch_bounds__(kThreads) void swiglu_clamp_kernel(const std::uint1
   if (i >= rows * I) return;
   const std::int64_t r = i / I;
   const int c = static_cast<int>(i % I);
-  float g = bf16_to_f(c1[r * 2 * I + c]), u = bf16_to_f(c1[r * 2 * I + I + c]);
-  if (limit > 0.f) {
-    g = fminf(g, limit);
-    u = fminf(fmaxf(u, -limit), limit);
-  }
-  inter[i] = f_to_bf16(g / (1.f + __expf(-g)) * u);
+  const float g = bf16_to_f(c1[r * 2 * I + c]), u = bf16_to_f(c1[r * 2 * I + I + c]);
+  inter[i] = f_to_bf16(apply_mx_act(g, u, limit, 0.f, 0.f));
 }
 
 // 1-pass deterministic BF16 top-k combine for prefill MoE: c3 [T][top_k][H] -> out [T][H] bf16.

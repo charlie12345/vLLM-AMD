@@ -4,7 +4,7 @@
 # OpenAI API on 127.0.0.1:8080 (the port hermes-model-tunnel forwards to amd-halo:18090), 262K context,
 # prefix caching, Qwen3 tool calls, EAGLE3 k=1. Production Inkling must be down (held by the
 # inkling-pair-abl 99-hold drop-in while this runs).
-#   serve_hermes.sh up [w4|dwq|ds41|hy4|glm53|glm53reap|qwen38|qwen4|qwen4bf16|ernie55|ling31|kimi31reap]
+#   serve_hermes.sh up [w4|dwq|ds41|hy4|glm53|glm53reap|qwen38|qwen4|qwen4bf16|ernie55|ling31|ling31air|kimi31reap]
 #   serve_hermes.sh down
 set -uo pipefail
 cd /home/caf/vllm-strix
@@ -23,6 +23,8 @@ QWEN4_BF16=/home/caf/models/Qwen4-35B-A3B
 QWEN4_DFLASH2=/home/caf/models/Qwen4-35B-A3B-Dflash2
 ERNIE55=/home/caf/models/ERNIE-5.5-Flash-Preview
 LING31=/home/caf/models/LingSante-3.1-flash-MXFP4
+LING31AIR=/home/caf/models/LingSante-3.1-air-VL-MXFP4
+LING31AIR_MTP=/home/caf/models/LingSante-3.1-air-VL-MXFP4-MTP
 KIMI31REAP=/home/caf/models/Kimi-K3.1-Pro-REAP80-q6
 KIMI31REAP_DSPARK=/home/caf/models/Kimi-K3.1-Pro-DSpark
 NAME=qwen3-235b-a22b-strix
@@ -289,6 +291,34 @@ case "${1:-}" in
         [ "$LING31_SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"mtp\",\"num_speculative_tokens\":$LING31_SPEC_K}'"
       fi
       [ -n "${LING31_EXTRA_ARGS:-}" ] && ARGS="$ARGS $LING31_EXTRA_ARGS"
+    elif [ "$variant" = ling31air ]; then
+      NAME=${LING31AIR_NAME:-lingsante-3.1-air-vl-strix}
+      export VPY=/home/caf/vllm-main-venv/bin/python
+      export VLLM_STRIX_USB4_LOAD=${LING31AIR_USB4_LOAD:-1}
+      export VLLM_STRIX_LOAD_CLONE=0
+      export VLLM_STRIX_LMHEAD_W8=${LING31AIR_LMHEAD_W8:-1}
+      export VLLM_STRIX_W8_PAD=${LING31AIR_W8_PAD:-1}
+      export VLLM_STRIX_MOE_WMMA_CFG=${LING31AIR_MOE_CFG:-0}
+      export PYTORCH_HIP_ALLOC_CONF=${LING31AIR_HIP_ALLOC_CONF:-expandable_segments:True}
+      if [ -d "$LING31AIR_MTP" ]; then
+        LING31AIR_SPEC_K=${LING31AIR_SPEC_K:-2}
+      else
+        LING31AIR_SPEC_K=${LING31AIR_SPEC_K:-0}
+      fi
+      if [ "$LING31AIR_SPEC_K" != 0 ] && [ -d "$LING31AIR_MTP" ]; then
+        MODEL=$LING31AIR_MTP
+      else
+        MODEL=$LING31AIR
+        LING31AIR_SPEC_K=0
+      fi
+      ARGS="--served-model-name $NAME --dtype bfloat16 --kv-cache-dtype ${LING31AIR_KV_DTYPE:-bfloat16} \
+--max-model-len ${LING31AIR_MAXLEN:-131072} --max-num-seqs ${LING31AIR_MAXSEQS:-4} --max-num-batched-tokens ${LING31AIR_MNBT:-8192} \
+--kv-cache-memory-bytes ${LING31AIR_KV_BYTES:-34359738368} \
+--limit-mm-per-prompt '{\"image\":${LING31AIR_IMAGES:-16},\"video\":0}' --mm-encoder-tp-mode data --mm-encoder-attn-backend ${LING31AIR_MM_ATTN:-TRITON_ATTN} \
+--safetensors-load-strategy ${LING31AIR_LOAD_STRAT:-lazy} --trust-remote-code \
+--enable-auto-tool-choice --tool-call-parser ling3 --reasoning-parser ling3 --distributed-timeout-seconds 7200"
+      [ "$LING31AIR_SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"mtp\",\"num_speculative_tokens\":$LING31AIR_SPEC_K}'"
+      [ -n "${LING31AIR_EXTRA_ARGS:-}" ] && ARGS="$ARGS $LING31AIR_EXTRA_ARGS"
     elif [ "$variant" = kimi31reap ]; then
       NAME=kimi-k3.1-reap80-strix
       export VPY=/home/caf/vllm-main-venv/bin/python
@@ -350,5 +380,5 @@ case "${1:-}" in
     TAG=serve LOGDIR=$LOGDIR scripts/strix_pair.sh down
     log "stopped"
     ;;
-  *) echo "usage: $0 up [w4|dwq|ds41|hy4|glm53|glm53reap|qwen38|qwen4|qwen4bf16|ernie55|ling31|kimi31reap] | down"; exit 2 ;;
+  *) echo "usage: $0 up [w4|dwq|ds41|hy4|glm53|glm53reap|qwen38|qwen4|qwen4bf16|ernie55|ling31|ling31air|kimi31reap] | down"; exit 2 ;;
 esac

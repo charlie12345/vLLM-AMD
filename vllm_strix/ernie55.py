@@ -389,6 +389,9 @@ def _patch_fp8_mxfp4_moe() -> None:
             else:
                 self.situ_beta = 0.0
                 self.situ_linear_beta = 0.0
+                if act == "swiglustep" and self.limit > 0.0:
+                    # Negative limit signals post-SiLU SwigluStepAndMul clamp in moe_mxfp4 / swiglu_clamp.
+                    self.limit = -self.limit
 
         def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
             return torch.ops.strix.moe_mxfp4(

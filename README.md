@@ -8,7 +8,7 @@ Stock vLLM assumes CDNA data-center GPUs (`gfx942`/`gfx950`, wave64, AITER/CK) o
 - **Native RDNA 3.5 (`gfx1151`, wave32) HIP & WMMA Kernels:** Hand-tuned decode GEMVs, fused MoE kernels, and RDNA 3.5 WMMA grouped-GEMM prefill kernels built directly against the `~250 GB/s` LPDDR5X-8000 memory bandwidth roofline:
   - **Native BF16 MoE (`moe_bf16.hip` + `moe_wmma` `BFMT=8`):** 100% bit-exact lossless BF16 MoE decode & 64/128-pair verify dedup (`v_dot2_f32_bf16`, `+128 B` row padding on `w13`, **`216–224 GB/s`**, **3.0–3.2× vs Triton** at `T=8`, **2.0×** at `T=16`) + direct 16-byte BF16→LDS WMMA prefill (**1.34× vs Triton** at 4K).
   - **NVFP4** (`E2M1` + per-16 `FP8-E4M3FN` + per-expert global scale): supports both `compressed-tensors` and `ModelOptNvFp4FusedMoE` (e.g. Qwen4-35B-A3B), 64-pair dedup (`kDedupChunk=8`, `LPR=8` down_proj for `I <= 256`), WMMA prefill, `swiglu_limit` clamping, and SiTU softcaps.
-  - **MXFP4** (`E2M1` + per-32 `E8M0`): decode, **128-pair verify dedup** (`W64=2, kDedupChunk=8` — covers `T=8 × top_k=16` on Kimi-K3.1 DSpark, `2.15–2.36×` faster), SwiGLU & SiTU-GLU (`SituAndMul`), and WMMA prefill.
+  - **MXFP4** (`E2M1` + per-32 `E8M0`): decode, **128-pair verify dedup** (`W64=2, kDedupChunk=8` — covers `T=8 × top_k=16` on Kimi-K3.1 DSpark, `2.15–2.36×` faster), SwiGLU, exact post-SiLU `SwigluStepAndMul` (`swiglustep` on BailingMoeV3 / LingSante-3.1-air-VL) & SiTU-GLU (`SituAndMul`), and WMMA prefill.
   - **FP8 / MXFP8** (`E4M3FN` per-tensor, per-channel, and `128×128` block scales, opt-in 128 B row padding for `K % 4096 == 0`) & **INT8** (`i8_to_bf16x2` bit-exact native BF16 decode + `+128 B` row padding, `217.2 GB/s` `lm_head`, opt-in `StrixOnlineInt8LinearMethod`): decode GEMV, grouped `wo_a`, vectorized dequant, and WMMA MoE prefill.
   - **MLX 6-bit (`w6_affine`, hoisted group-sum GEMV) & 4-bit Affine (`q * scale + bias`, `group_size=64`)**, **INT4 (AWQ / GPTQ / Humming)** & **3-bit (NK3 / MLX DWQ affine)**: zero-copy `uint32` loading, `W4_DEDUP` MoE verify (up to 96 pairs, `MOE_GU_LPR=16`), single-pass `MT=9` GEMV with `+128 B` row padding (`W4_PAD`), and WMMA prefill (`moe_wmma cfg=1`).
   - **Sparse MLA & Indexer:** 8-wave RDNA 3.5 WMMA ragged sparse MLA (`NOPE=512`, `ROPE=0` or `64`, learnable sinks, automatic Split-K) and `24–31×` faster WMMA FP8 paged MQA indexer (`indexer.hip`).
@@ -41,6 +41,7 @@ Every checkpoint below has been run end-to-end with real weights on Strix Halo u
 |---|---|---|---|---:|---:|---|---|
 | **Qwen4-35B-A3B (Full BF16)** | [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | **100% Native BF16** everywhere (`strix::moe_bf16` + `moe_wmma BFMT=8`, BF16 GDN/QSA/HC/shared/PLE/`lm_head`/DFlash2/vision/KV) | **100% Lossless Native BF16** | 35B *(40L: 30 GDN + 10 QSA + 20B BF16 PLE)* / 3B | 105.8 GiB + 0.74 GiB *(split-NVMe over USB4)* | TP=2 USB4 · **256K** ctx · Vision | **DFlash2 (`block_size=8`, `norm_mean`)** *(or built-in MTP `k=5`)* |
 | **Qwen4-35B-A3B (NVFP4)** | [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) *(base: [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B))* + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | **ModelOpt NVFP4** experts (W4A16, 256E / top-8) + FP8 PLE + **exact BF16** HC/shared/vision/KV/DFlash2 + INT8 `lm_head` *(opt-in `DENSE_W8=attn|1`)* | **Near-lossless W4A16** *(98.5% GSM8K, 88.3% AIME'25)* | 35B *(40L: 30 GDN + 10 QSA + PLE)* / 3B | 43.7 GiB + 0.74 GiB | TP=2 USB4 *(or TP=1)* · **256K** ctx · Vision | **DFlash2 (`block_size=8`, `norm_mean`)** *(or built-in MTP `k=5`)* |
+| **LingSante-3.1-air-VL** *(Medical VL)* | [`inclusionAI/LingSante-3.1-air-VL-MXFP4`](https://huggingface.co/inclusionAI/LingSante-3.1-air-VL-MXFP4) + opt. [`manateelazycat/LingSante-3.1-air-VL-MTP-Overlay`](https://huggingface.co/manateelazycat/LingSante-3.1-air-VL-MTP-Overlay) | **MXFP4** experts (512E / top-8, exact `swiglustep` on L35–41) + **128×128 block FP8** dense/shared + BF16 ViT/MLA/KV + INT8 `lm_head` | **Official MXFP4 + FP8** *(lossless MTP overlay)* | 125B *(42L: 35 KDA + 7 MLA + 27L ViT)* / ~6B | 64.8 GiB (+ 1.56 GiB MTP) *(split-NVMe over USB4)* | TP=2 USB4 *(or TP=1)* · **128K** ctx · Vision | **MTP Overlay (`k=2`, zero-training lossless)** *(or `k=0` base)* |
 | **Qwen3.8-Flash-Next** | [`Qwen/Qwen3.8-Flash-Next-FP8`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8) | **Official blockwise FP8** (512E / top-10 + 51B FP8 PLE, refined `[64,64]` @ TP=2), BF16 dense/KV, INT8 `lm_head` | **Official FP8** (near-lossless) | 176B *(125B + 51B PLE)* / 6B | 173 GiB | TP=2 USB4 · **128K** ctx · Vision | Built-in **MTP (`k=5` or `k=3`)** |
 | **Baidu ERNIE-5.5-Flash-Preview** | [`baidu/ERNIE-5.5-Flash-Preview`](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview) *(via [`baidu/vLLM-ERNIE`](https://github.com/baidu/vLLM-ERNIE))* | **MXFP4** experts (512E / top-10, SiTU-GLU) + **128×128 block FP8** dense/attn + native BF16 `lm_head`/MultiMax/DSA KV + official `fp8_ds_mla` HCA KV | **Lossless** (official release) | 43L · 512E / top-10 (37 HCA + 6 DSA + mHC) | 155 GiB | TP=2 USB4 · **128K** ctx | Built-in **DSpark (`k=7`)** |
 | **Kimi-K3.1-Pro REAP80-q6** | [`pipenetwork/Kimi-K3.1-Pro-REAP80-code-MLX-mxfp4-q6`](https://huggingface.co/pipenetwork/Kimi-K3.1-Pro-REAP80-code-MLX-mxfp4-q6) + [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) | **MXFP4** experts (179E / top-16, 128-pair dedup) + **MLX 6-bit affine** dense/attn/`lm_head` (`w6_affine`) + BF16 KV | REAP-80 pruned + MXFP4/q6 | 92L · 179E / top-16 *(Kimi-K3.1-Pro REAP80)* | 330 GiB + 2.8 GiB *(split-NVMe over USB4)* | TP=2 USB4 · **64K** ctx | **DSpark (`k=7`)** |
@@ -64,6 +65,7 @@ All numbers below are **real-weight, single-user** measurements on Strix Halo (`
 |---|---:|---:|---:|---|
 | **Qwen4-35B-A3B** *(100% Native BF16, `moe_wmma BFMT=8`)* | — | **2,566.0 tok/s** *(11.4K)* | **2,585.5 tok/s** *(61.3K)* | 100% bit-exact BF16 across all weights/PLE/KV; **100% needle HIT @ 11.4K & 61.3K** (`49.5 tok/s` post-61K decode); flat scaling |
 | **Qwen4-35B-A3B** *(RadixArk NVFP4, exact BF16 dense)* | **2,027.5 tok/s** *(2.2K)* | **2,510.4 tok/s** *(8.7K)* | **2,480.4** *(28.6K)* / **2,592.2 tok/s** *(57.4K)* | 30 GDN + 10 QSA (`qsa_gqa.hip` + `moe_wmma`); **100% needle HIT @ 57.4K** (`105.7 tok/s` decode after prefill); `DENSE_W8=1`: **2,551.3 tok/s** @ 57.4K |
+| **LingSante-3.1-air-VL** *(Official MXFP4 + FP8, `MNBT=8192`)* | — | **2,407.3** *(16.8K, base)* / **2,274.5 tok/s** *(17.2K, MTP)* | **1,739.7** *(60.4K, base)* / **1,658.1 tok/s** *(59.0K, MTP)* | 35 KDA + 7 MLA + 27L ViT (`275–290 ms` Vision PNG TTFT); **100% needle HIT @ 17K & 60K** (`58.0 / 40.4 tok/s` post-prefill decode w/ MTP `k=2`) |
 | **Qwen3.8-Flash-Next** *(Official FP8)* | **1,376.9 tok/s** *(2.7K)* | **1,495.8 tok/s** *(10.5K)* | **1,509.5 tok/s** *(42.1K)* | 36 Gated DeltaNet + 12 QSA (`qsa_gqa.hip` WMMA); **1,510 tok/s** @ 21.6K needle |
 | **DeepSeek-V4.1-Flash-1017** *(MXFP4 + MXFP8)* | — | **1,142.5 tok/s** *(8K)* | **1,133.4 tok/s** *(82K)* | `MNBT=4096`, bounded SWA replay + WMMA indexer; flat scaling |
 | **Tencent HY4-Flash** *(Official FP8)* | **836.2 tok/s** *(2K)* | **850.3 tok/s** *(8K)* | **851.8 tok/s** *(32K)* | Native `sparse_mla.hip` WMMA; flat to 32K |
@@ -83,6 +85,8 @@ All numbers below are **real-weight, single-user** measurements on Strix Halo (`
 | **Qwen4-35B-A3B** *(RadixArk NVFP4, exact padded BF16 `DENSE_W8=0`)* | **DFlash2 (`block_size=8`, `norm_mean`)** | **173.0 tok/s** *(HumanEval)* / **84.9** *(1K LRU)* / **83.7** *(Rust T=1.0)* | **163.6** *(math)* / **156.4** *(GSM8K)* / **141.6** *(JSON)* | **77.0 tok/s** *(T=1.0; BS=4: **142.3** agg)* | `MAL 5.38–5.76` *(HumanEval/Math/GSM8K)* · `31.5–33.2 ms/step` *(100% bit-exact BF16 dense + `gemv_skinny` HC; **2,592 tok/s** @ 57.4K prefill)* | **108–111 GiB free / node** (`2.62M` BF16 KV tok) |
 | **Qwen4-35B-A3B** *(RadixArk NVFP4 + `DENSE_W8=1` all-INT8)* | **DFlash2 (`block_size=8`, `norm_mean`)** | **168.7 tok/s** *(HumanEval)* / **94.7** *(1K LRU)* / **87.4** *(tool)* | **183.1** *(GSM8K)* / **179.5** *(math)* / **139.6** *(JSON)* | **92.6 tok/s** *(T=1.0; BS=2: **116.4** agg)* | `MAL 5.16–6.26` *(pos0 up to 100%)* · `28.2–30.6 ms/step` | **110–113 GiB free / node** (`2.62M` BF16 KV tok) |
 | **Qwen4-35B-A3B** *(RadixArk NVFP4, exact BF16 dense)* | **Built-in MTP `k=5`** | **50.6–60.3 tok/s** | — | — | `MAL 2.54–3.02` · `~50 ms/step` *(DFlash2 is **2.8–3.0× faster**)* | **109–111 GiB free / node** (`2.62M` BF16 KV tok) |
+| **LingSante-3.1-air-VL** *(Official MXFP4 + FP8, 125B VL)* | **MTP Overlay `k=2`** *(zero-training)* | **85.0 tok/s** *(code)* / **91.3** *(JSON)* / **84.7** *(2-tool)* | **76.8** *(math)* / **68.0–68.8** *(medical QA)* | **75.6 tok/s** *(T=0.7)* / **70.8** *(Vision PNG; BS=2/4: **117.9 / 132.5** agg)* | `MAL 2.03–2.69` *(code 2.53, JSON 2.69 w/ 97%/72%)* · **`29.5–30.0 ms/step`** *(**+35% to +82%** over base; `290 ms` Vision PNG TTFT)* | **107–108 GiB free / node** (`3.12M` BF16 KV tok) |
+| **LingSante-3.1-air-VL** *(Official MXFP4 + FP8, 125B VL)* | None (`k=0`) | **50.3 tok/s** *(code/tool)* | **50.3** *(math)* / **50.2–50.8** *(medical QA)* | **50.1 tok/s** *(T=0.7)* / **50.0** *(Vision PNG; BS=2/4: **76.2 / 129.8** agg)* | `19.9 ms/step` *(~1.6–1.7× faster split TP=2 vs TP=1; `275 ms` Vision PNG TTFT)* | **111–112 GiB free / node** (`3.81M` BF16 KV tok) |
 | **Inkling 2 Mini** *(NVFP4 + MXFP8, TP=1)* | **DSpark `k=7`** | **73.6 tok/s** *(overall)* | — | — | Full HIP graphs, single node | ~160+ GiB free (1 node) |
 | **Qwen3.8-Flash-Next** *(Official FP8)* | **MTP `k=5`** | **71.1 tok/s** *(code)* / **59.0** *(think)* | **67.7 tok/s** *(math)* / **52.1** *(comb.)* | **42.9 tok/s** | `5.12 tok/step` (82.4% code) · `70.9–72.5 ms/step` | **47–62 GiB free / node** (`885K` KV tok) |
 | **Qwen3.8-Flash-Next** *(Official FP8)* | **MTP `k=3`** | **67.8 tok/s** *(code)* / **54.7** *(think)* | **63.9 tok/s** *(math)* / **55.8** *(comb.)* | **48.9 tok/s** | `3.65 tok/step` (88.4% code) · `53.3–55.0 ms/step` | **49–63 GiB free / node** (`966K` KV tok) |
@@ -649,6 +653,30 @@ export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=256
 ```
 </details>
 
+<details>
+<summary><strong>10. LingSante-3.1-air-VL-MXFP4 + MTP Overlay</strong> (125B Medical Vision-Language: 68–91 tok/s w/ lossless MTP k=2, 50 tok/s base, 2,407 tok/s prefill, 128K, Vision)</summary>
+
+> **Note:** Works out of the box with [`inclusionAI/LingSante-3.1-air-VL-MXFP4`](https://huggingface.co/inclusionAI/LingSante-3.1-air-VL-MXFP4) (`64.8 GiB`, `32.9 GiB/node` at `TP=2`, **1.6–1.7× faster split `TP=2` than single-node `TP=1`**). For a free **+35% to +82% lossless speedup**, overlay the 3 files (`1.56 GiB`) from [`manateelazycat/LingSante-3.1-air-VL-MTP-Overlay`](https://huggingface.co/manateelazycat/LingSante-3.1-air-VL-MTP-Overlay) via symlinks and pass `--speculative-config '{"method":"mtp","num_speculative_tokens":2}'` (`docker/entrypoint.py` and `serve_hermes.sh up ling31air` enable it automatically when detected).
+
+```bash
+# Extra env:
+export VLLM_STRIX_LOAD_CLONE=0
+export VLLM_STRIX_LMHEAD_W8=1
+export VLLM_STRIX_W8_PAD=1
+export VLLM_STRIX_MOE_WMMA_CFG=0
+
+# Model flags (drop --speculative-config if running base checkpoint without MTP overlay):
+--served-model-name lingsante-3.1-air-vl-strix \
+--dtype bfloat16 --kv-cache-dtype bfloat16 \
+--max-model-len 131072 --max-num-seqs 4 --max-num-batched-tokens 8192 \
+--kv-cache-memory-bytes 34359738368 \
+--limit-mm-per-prompt '{"image":16,"video":0}' --mm-encoder-tp-mode data --mm-encoder-attn-backend TRITON_ATTN \
+--safetensors-load-strategy lazy --trust-remote-code \
+--enable-auto-tool-choice --tool-call-parser ling3 --reasoning-parser ling3 \
+--speculative-config '{"method":"mtp","num_speculative_tokens":2}'
+```
+</details>
+
 #### Option C: Using the Bundled Launcher Scripts
 Edit the model paths, venv path, and node IPs at the top of `scripts/strix_pair.sh` and `scripts/serve_hermes.sh` to match your machines, then launch/stop any profile in one command:
 
@@ -657,7 +685,7 @@ Edit the model paths, venv path, and node IPs at the top of `scripts/strix_pair.
 scripts/strix_pair.sh up /path/to/model [vllm serve args...]
 scripts/strix_pair.sh down
 
-# Preconfigured model profiles (qwen4 | kimi31reap | glm53reap | ernie55 | qwen38 | glm53 | hy4 | ds41 | w4 | dwq)
+# Preconfigured model profiles (qwen4bf16 | qwen4 | ling31air | kimi31reap | glm53reap | ling31 | ernie55 | qwen38 | glm53 | hy4 | ds41 | w4 | dwq)
 scripts/serve_hermes.sh up qwen4
 scripts/serve_hermes.sh up kimi31reap
 scripts/serve_hermes.sh up glm53reap

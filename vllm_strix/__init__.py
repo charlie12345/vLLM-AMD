@@ -464,6 +464,27 @@ def _patch_weight_clone() -> None:
         dl.filter_safetensors_files_by_weight_name = _filter_st_remote_safe
         wu.filter_safetensors_files_by_weight_name = _filter_st_remote_safe
 
+    # Skip 0-byte remote USB4 placeholder shards when vLLM inspects safetensors headers
+    # (e.g. VL->MTP draft ModelConfig dtype inference on text_config without torch_dtype).
+    try:
+        from vllm.transformers_utils import config as _tu_cfg, utils as _tu_utils
+
+        _orig_parse_st = _tu_utils.parse_safetensors_file_metadata
+        if not getattr(_orig_parse_st, "_strix_zero_safe", False):
+            def _parse_st_zero_safe(path):
+                try:
+                    if os.path.getsize(path) == 0:
+                        return {}
+                except OSError:
+                    pass
+                return _orig_parse_st(path)
+
+            _parse_st_zero_safe._strix_zero_safe = True  # type: ignore[attr-defined]
+            _tu_utils.parse_safetensors_file_metadata = _parse_st_zero_safe
+            _tu_cfg.parse_safetensors_file_metadata = _parse_st_zero_safe
+    except Exception:
+        pass
+
     # Filter safetensors shards when loading MTP / bundled DSpark draft models so neither rank
     # re-reads all main checkpoint shards just to pick out draft / embed / lm_head tensors.
     orig_load = dl.DefaultModelLoader.load_weights

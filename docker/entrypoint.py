@@ -4,7 +4,7 @@
 
 Environment variables:
   ROLE           : head | worker | single (default: single)
-  PROFILE        : qwen4bf16 | qwen4 | kimi31reap | glm53reap | ling31 | qwen38 | ernie55 | glm53 | hy4 | ds41 | inkling2 | custom
+  PROFILE        : qwen4bf16 | qwen4 | kimi31reap | glm53reap | ling31 | ling31air | qwen38 | ernie55 | glm53 | hy4 | ds41 | inkling2 | custom
   MODEL_PATH     : Path inside container (e.g. /models/GLM-5.3-REAP25-MLX-4bit)
   DRAFT_MODEL_PATH : Optional draft/speculator path (e.g. /models/GLM-5.3-DSpark)
   SERVED_NAME    : Optional override for --served-model-name
@@ -111,6 +111,32 @@ PROFILES: dict[str, dict] = {
             "--reasoning-parser", "kimi_k3",
         ],
         "spec_template": '{"method":"dspark","model":"{draft}","num_speculative_tokens":7,"enable_adaptive_verification":false,"attention_backend":"TRITON_ATTN"}',
+    },
+    "ling31air": {
+        "name": "lingsante-3.1-air-vl-strix",
+        "auto_mtp_k": 2,
+        "env": {
+            "VLLM_STRIX_LOAD_CLONE": "0",
+            "VLLM_STRIX_LMHEAD_W8": "1",
+            "VLLM_STRIX_W8_PAD": "1",
+            "VLLM_STRIX_MOE_WMMA_CFG": "0",
+        },
+        "args": [
+            "--dtype", "bfloat16",
+            "--kv-cache-dtype", "bfloat16",
+            "--max-model-len", "131072",
+            "--max-num-seqs", "4",
+            "--max-num-batched-tokens", "8192",
+            "--kv-cache-memory-bytes", "34359738368",
+            "--limit-mm-per-prompt", '{"image":16,"video":0}',
+            "--mm-encoder-tp-mode", "data",
+            "--mm-encoder-attn-backend", "TRITON_ATTN",
+            "--safetensors-load-strategy", "lazy",
+            "--trust-remote-code",
+            "--enable-auto-tool-choice",
+            "--tool-call-parser", "ling3",
+            "--reasoning-parser", "ling3",
+        ],
     },
     "ling31": {
         "name": "lingsante-3.1-flash-strix",
@@ -452,6 +478,23 @@ def main() -> int:
             if draft_path and os.path.isabs(draft_path):
                 sync_cmd += ["--dir", draft_path]
             subprocess.run(sync_cmd, check=True)
+
+    # Optional built-in MTP auto-enable (e.g. ling31air with manateelazycat/LingSante-3.1-air-VL-MTP-Overlay)
+    extra = os.environ.get("EXTRA_ARGS", "").strip()
+    if prof.get("auto_mtp_k") and "--speculative-config" not in vllm_args and "--speculative-config" not in extra:
+        cfg_path = os.path.join(model_path, "config.json")
+        try:
+            if os.path.isfile(cfg_path):
+                with open(cfg_path) as f:
+                    cfg = json.load(f)
+                n_mtp = cfg.get("num_nextn_predict_layers") or (cfg.get("text_config") or {}).get("num_nextn_predict_layers") or 0
+                if int(n_mtp) >= 1:
+                    vllm_args += [
+                        "--speculative-config",
+                        f'{{"method":"mtp","num_speculative_tokens":{int(prof["auto_mtp_k"])}}}',
+                    ]
+        except Exception:
+            pass
 
         vllm_args += [
             "--distributed-executor-backend", "mp",
