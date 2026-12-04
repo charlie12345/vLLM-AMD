@@ -902,13 +902,14 @@ def _gemv_skinny(x: torch.Tensor, w: torch.Tensor, out_bf16: bool) -> torch.Tens
     M, K = x.shape
     N = w.shape[0]
     x = x if x.stride(-1) == 1 else x.contiguous()
-    w = w if w.is_contiguous() else w.contiguous()
+    w = w if w.stride(-1) == 1 else w.contiguous()
     splits = max(1, min(K // 256, -(-160 // N)))
     partial = torch.empty((splits, M, N), dtype=torch.float32, device=x.device)
     out = torch.empty((M, N), dtype=torch.bfloat16 if out_bf16 else torch.float32, device=x.device)
     if M > 0:
         _C.gemv_skinny(x.data_ptr(), x.stride(0), x.dtype == torch.bfloat16, w.data_ptr(), w.dtype == torch.bfloat16,
-                       M, N, K, splits, partial.data_ptr(), out.data_ptr(), out.stride(0), out_bf16, _stream())
+                       M, N, K, splits, partial.data_ptr(), out.data_ptr(), out.stride(0), out_bf16, _stream(),
+                       w.stride(0))
     return out
 
 

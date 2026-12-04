@@ -247,7 +247,14 @@ class StrixInt8LMHeadMethod(UnquantizedEmbeddingMethod):
         w = layer.weight.data
         s = w.float().abs().amax(dim=1).clamp(min=1e-12) / 127.0
         q = torch.round(w.float() / s[:, None]).clamp(-127, 127).to(torch.int8)
-        layer.strix_w = q.contiguous()
+        if q.ndim == 2 and q.shape[1] % 2048 == 0:
+            # +128 B row stride breaks 2/4 KiB DRAM/MALL channel aliasing (+10-15% GEMV BW).
+            N, K = q.shape
+            padded = torch.empty((N, K + 128), dtype=torch.int8, device=q.device)
+            padded[:, :K].copy_(q)
+            layer.strix_w = padded[:, :K]
+        else:
+            layer.strix_w = q.contiguous()
         layer.strix_s = s.contiguous()
         # Free the original 16-bit lm_head (~662 MiB/rank on DSv4.1) while keeping a 0-element
         # parameter of the same dtype/device so metadata checks (e.g. DFly2 head.weight.dtype) pass.
@@ -258,13 +265,6 @@ class StrixInt8LMHeadMethod(UnquantizedEmbeddingMethod):
             return super().apply(layer, x, bias)
         if bias is not None and bias.dtype != x.dtype:
             bias = bias.to(x.dtype)
-        # Pre-cast small decode batches (2 <= M <= W8_GEMV_MAX_M) from BF16 -> FP16 once
-        # instead of converting activations per output row inside w8_gemv (~1.2x faster lm_head).
-        if x.dtype == torch.bfloat16 and 2 <= x.shape[0] <= vllm_strix.ops.W8_GEMV_MAX_M:
-            b16 = None if bias is None else bias.to(torch.float16)
-            return torch.ops.strix.w8_linear(
-                x.to(torch.float16), layer.strix_w.view(torch.uint8), 1, layer.strix_s, 1, 1, 1, b16
-            ).to(torch.bfloat16)
         return torch.ops.strix.w8_linear(x, layer.strix_w.view(torch.uint8), 1, layer.strix_s, 1, 1, 1, bias)
 
 
@@ -281,7 +281,13 @@ class StrixOnlineInt8LinearMethod(UnquantizedLinearMethod):
             return
         s = w.float().abs().amax(dim=1).clamp(min=1e-12) / 127.0
         q = torch.round(w.float() / s[:, None]).clamp(-127, 127).to(torch.int8)
-        layer.strix_w = q.contiguous()
+        if q.shape[1] % 2048 == 0:
+            N, K = q.shape
+            padded = torch.empty((N, K + 128), dtype=torch.int8, device=q.device)
+            padded[:, :K].copy_(q)
+            layer.strix_w = padded[:, :K]
+        else:
+            layer.strix_w = q.contiguous()
         layer.strix_s = s.contiguous()
         layer.weight = torch.nn.Parameter(
             torch.empty((0,), dtype=w.dtype, device=w.device), requires_grad=False

@@ -516,10 +516,13 @@ void bind(py::module_& m) {
       pybind11::arg("down_part") = 0, pybind11::arg("situ_beta") = 0.0f, pybind11::arg("situ_linear_beta") = 0.0f);
   m.def("gemv_skinny", [](std::uintptr_t x, std::int64_t x_stride, bool x_bf16, std::uintptr_t w, bool w_bf16, int M,
                           int N, int K, int splits, std::uintptr_t partial, std::uintptr_t out, std::int64_t out_stride,
-                          bool out_bf16, std::uintptr_t stream) {
+                          bool out_bf16, std::uintptr_t stream, std::int64_t ldw) {
     gemv_skinny(reinterpret_cast<const void*>(x), x_stride, x_bf16, reinterpret_cast<const void*>(w), w_bf16, M, N, K,
-                splits, P<float>(partial), reinterpret_cast<void*>(out), out_stride, out_bf16, S(stream));
-  });
+                splits, P<float>(partial), reinterpret_cast<void*>(out), out_stride, out_bf16, S(stream), ldw);
+  }, pybind11::arg("x"), pybind11::arg("x_stride"), pybind11::arg("x_bf16"), pybind11::arg("w"),
+     pybind11::arg("w_bf16"), pybind11::arg("M"), pybind11::arg("N"), pybind11::arg("K"), pybind11::arg("splits"),
+     pybind11::arg("partial"), pybind11::arg("out"), pybind11::arg("out_stride"), pybind11::arg("out_bf16"),
+     pybind11::arg("stream"), pybind11::arg("ldw") = 0);
   m.def("mhc_seam", [](std::uintptr_t res, std::uintptr_t sub, std::uintptr_t post_prev, std::uintptr_t comb_prev,
                        std::uintptr_t res_out, std::uintptr_t fn, std::uintptr_t pre_mix, std::uintptr_t li_out,
                        std::uintptr_t part, std::uintptr_t hc_scale, std::uintptr_t hc_base, std::uintptr_t post_out,

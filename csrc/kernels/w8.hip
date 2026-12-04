@@ -74,6 +74,16 @@ __device__ inline void i8_to_f16x2(std::uint32_t w, std::uint32_t& p01, std::uin
   p01 = __builtin_bit_cast(std::uint32_t, __builtin_bit_cast(h2, a) - __builtin_bit_cast(h2, z));
   p23 = __builtin_bit_cast(std::uint32_t, __builtin_bit_cast(h2, b) - __builtin_bit_cast(h2, z));
 }
+// Every int8 value in [-128, 127] is exact in bf16 (7-bit mantissa; low 16 bits of f32 are 0).
+// Decoding INT8 weights directly to bf16x2 eliminates all per-token bf16->f16 activation casts.
+__device__ inline void i8_to_bf16x2(std::uint32_t w, std::uint32_t& p01, std::uint32_t& p23) {
+  const float f0 = static_cast<float>(static_cast<std::int8_t>(w));
+  const float f1 = static_cast<float>(static_cast<std::int8_t>(w >> 8));
+  const float f2 = static_cast<float>(static_cast<std::int8_t>(w >> 16));
+  const float f3 = static_cast<float>(static_cast<std::int8_t>(w >> 24));
+  p01 = (__float_as_uint(f0) >> 16) | (__float_as_uint(f1) & 0xFFFF0000u);
+  p23 = (__float_as_uint(f2) >> 16) | (__float_as_uint(f3) & 0xFFFF0000u);
+}
 
 // Pack two bf16 activations (low/high 16 bits of u) to packed f16x2 via a single RDNA3 instruction.
 // Normal bf16 values in [2^-14, 65504] have 7-bit mantissas and fit in f16 (10-bit mantissa) exactly.
@@ -85,7 +95,7 @@ __device__ inline std::uint32_t bf16x2_to_f16x2(std::uint32_t u) {
   return pk;
 }
 
-// Decode 16 weights (one uint4) once into 8 packed 16-bit pairs (bf16x2 for FP8+BF, f16x2 otherwise).
+// Decode 16 weights (one uint4) once into 8 packed 16-bit pairs (bf16x2 when BF, f16x2 otherwise).
 template <int FMT, bool BF>
 __device__ inline void decode16(const uint4 wv, std::uint32_t wp[8]) {
   const std::uint32_t ws[4] = {wv.x, wv.y, wv.z, wv.w};
@@ -95,7 +105,8 @@ __device__ inline void decode16(const uint4 wv, std::uint32_t wp[8]) {
       if constexpr (BF) fp8_to_bf16x2(ws[i], wp[i * 2], wp[i * 2 + 1]);
       else fp8_to_f16x2(ws[i], wp[i * 2], wp[i * 2 + 1]);
     } else {
-      i8_to_f16x2(ws[i], wp[i * 2], wp[i * 2 + 1]);
+      if constexpr (BF) i8_to_bf16x2(ws[i], wp[i * 2], wp[i * 2 + 1]);
+      else i8_to_f16x2(ws[i], wp[i * 2], wp[i * 2 + 1]);
     }
   }
 }
@@ -110,10 +121,8 @@ __device__ inline float dot16_decoded(const std::uint32_t wp[8], const std::uint
   float acc = 0.f;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    if constexpr (FMT == 0 && BF) {
+    if constexpr (BF) {
       acc = dot_b(wp[i], xs[i], acc);
-    } else if constexpr (FMT == 1 && BF) {
-      acc = dot_h(wp[i], bf16x2_to_f16x2(xs[i]), acc);
     } else {
       acc = dot_h(wp[i], xs[i], acc);
     }
@@ -175,20 +184,18 @@ __global__ __launch_bounds__(kThreads) void w8_gemv_kernel(const std::uint16_t* 
     const int kblocks = (K + bk - 1) / bk;
     const float* srow = smode == 2 ? scale + static_cast<std::int64_t>(gn / bn) * kblocks : nullptr;
     const std::int64_t x_goff = static_cast<std::int64_t>(g) * K;
-    const std::uint16_t* xrow[MT];
-#pragma unroll
-    for (int m = 0; m < MT; ++m)
-      xrow[m] = x + static_cast<std::int64_t>(m < mcount ? m0 + m : m0) * x_stride + x_goff;
+    const std::uint16_t* xbase = x + static_cast<std::int64_t>(m0) * x_stride + x_goff;
     const bool full_m = (mcount == MT);
-    for (int kb = lane * kKPerLane; kb < K; kb += kstep * kInflight) {
-      uint4 wv[kInflight];
+    constexpr int INF = (MT >= 4) ? 2 : kInflight;
+    for (int kb = lane * kKPerLane; kb < K; kb += kstep * INF) {
+      uint4 wv[INF];
 #pragma unroll
-      for (int u = 0; u < kInflight; ++u) {
+      for (int u = 0; u < INF; ++u) {
         const int k0 = kb + u * kstep;
         if (k0 < K) wv[u] = load_nt(wr + k0);
       }
 #pragma unroll
-      for (int u = 0; u < kInflight; ++u) {
+      for (int u = 0; u < INF; ++u) {
         const int k0 = kb + u * kstep;
         if (k0 < K) {
           // Decode the 16 weights once and reuse across all MT tokens (avoids MTx redundant VALU).
@@ -199,14 +206,14 @@ __global__ __launch_bounds__(kThreads) void w8_gemv_kernel(const std::uint16_t* 
           if (full_m) {
 #pragma unroll
             for (int m = 0; m < MT; ++m) {
-              const float d = dot16_decoded<FMT, BF>(wp, xrow[m] + k0);
+              const float d = dot16_decoded<FMT, BF>(wp, xbase + static_cast<std::int64_t>(m) * x_stride + k0);
               acc[m] += smode == 2 ? bs * d : d;
             }
           } else {
 #pragma unroll
             for (int m = 0; m < MT; ++m) {
               if (m >= mcount) break;
-              const float d = dot16_decoded<FMT, BF>(wp, xrow[m] + k0);
+              const float d = dot16_decoded<FMT, BF>(wp, xbase + static_cast<std::int64_t>(m) * x_stride + k0);
               acc[m] += smode == 2 ? bs * d : d;
             }
           }

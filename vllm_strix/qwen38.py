@@ -671,28 +671,63 @@ def _patch_qwen4_dflash2_aux() -> None:
 
 
 def _patch_qwen4_dense_w8() -> None:
-    """Optionally online-quantize large BF16 dense linears in Qwen4 + DFlash2 to INT8.
+    """Optimize large BF16 dense linears in Qwen4 + DFlash2 for gfx1151 decode.
 
-    Controlled by `VLLM_STRIX_QWEN4_DENSE_W8=1` (default 0 = exact BF16 dense linears).
-    Halves decode weight-stream bandwidth on GDN/QSA/HC/DFlash2 projections while keeping
-    vision, MoE routers, and small layers in BF16.
+    Controlled by `VLLM_STRIX_QWEN4_DENSE_W8`:
+      - `0` (default): **100% bit-exact BF16** with +128 B row-stride padding on `K % 2048 == 0`
+        weights (eliminates 4 KiB DRAM/MALL bank aliasing: ~187 -> 215+ GB/s) and
+        `strix::gemv_skinny` on skinny-wide `N <= 512, K >= 4096` HC down projections at `M <= 8`.
+      - `attn`: online per-channel symmetric INT8 (`StrixOnlineInt8LinearMethod`, +128 B pad) on
+        target GDN/QSA projections only, keeping Hyper-Connections & DFlash2 in exact padded BF16
+        (preserves full DFlash2 acceptance while halving GDN/QSA weight bandwidth).
+      - `1`: online per-channel symmetric INT8 on all large target + DFlash2 dense linears.
     """
-    if os.environ.get("VLLM_STRIX_QWEN4_DENSE_W8", "0") != "1":
+    mode = os.environ.get("VLLM_STRIX_QWEN4_DENSE_W8", "0").strip().lower()
+    if mode == "off":
         return
     try:
+        import torch.nn.functional as F
         from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
         from vllm.model_executor.models import qwen3_dflash2 as q3_df2
         from vllm.models.qwen4_exp.amd import model as q4_model
+        import vllm_strix.ops as strix_ops
         from vllm_strix.quant.w8 import StrixOnlineInt8LinearMethod
     except ImportError as exc:
         logger.warning("vllm-strix: _patch_qwen4_dense_w8 import failed: %s", exc)
         return
 
+    class _StrixPaddedBf16LinearMethod(UnquantizedLinearMethod):
+        """Bit-exact BF16 linear with +128 B row padding for K % 2048 == 0 and skinny GEMV for HC down."""
+
+        def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+            super().process_weights_after_loading(layer)
+            w = layer.weight.data
+            if w.ndim == 2 and w.dtype == torch.bfloat16 and w.shape[1] % 2048 == 0:
+                N, K = w.shape
+                padded = torch.empty((N, K + 64), dtype=w.dtype, device=w.device)
+                padded[:, :K].copy_(w)
+                layer.weight = torch.nn.Parameter(padded[:, :K], requires_grad=False)
+                layer._strix_skinny_ok = (N <= 512 and K >= 4096)
+            else:
+                layer._strix_skinny_ok = False
+
+        def apply(self, layer, x, bias=None):
+            if (
+                bias is None
+                and getattr(layer, "_strix_skinny_ok", False)
+                and x.ndim == 2
+                and x.dtype == torch.bfloat16
+                and 1 <= x.shape[0] <= strix_ops.SKINNY_MAX_M
+            ):
+                return torch.ops.strix.gemv_skinny(x, layer.weight, True)
+            return F.linear(x, layer.weight, bias)
+
     min_elems = int(os.environ.get("VLLM_STRIX_QWEN4_DENSE_W8_MIN_ELEMS", "2000000"))
     skip_hc = os.environ.get("VLLM_STRIX_QWEN4_DENSE_W8_SKIP_HC", "0") == "1"
 
-    def _convert_linears(root, *, is_dflash: bool = False) -> int:
-        n_conv = 0
+    def _convert_linears(root, *, is_dflash: bool = False) -> tuple[int, int]:
+        n_w8 = 0
+        n_bf = 0
         for name, mod in root.named_modules():
             if not isinstance(mod, LinearBase):
                 continue
@@ -706,14 +741,21 @@ def _patch_qwen4_dense_w8() -> None:
                 continue
             if low.endswith(".gate") or ".mlp.gate" in low or "shared_expert_gate" in low:
                 continue
-            if skip_hc and "hyper_connection" in low:
-                continue
             w = getattr(mod, "weight", None)
             if w is None or w.ndim != 2 or w.shape[1] % 16 != 0 or w.numel() < min_elems:
                 continue
-            mod.quant_method = StrixOnlineInt8LinearMethod()
-            n_conv += 1
-        return n_conv
+            use_w8 = False
+            if mode == "1":
+                use_w8 = not (skip_hc and "hyper_connection" in low)
+            elif mode == "attn":
+                use_w8 = (not is_dflash) and ("linear_attn" in low or "self_attn" in low)
+            if use_w8:
+                mod.quant_method = StrixOnlineInt8LinearMethod()
+                n_w8 += 1
+            elif w.dtype == torch.bfloat16 and w.shape[1] % 2048 == 0:
+                mod.quant_method = _StrixPaddedBf16LinearMethod()
+                n_bf += 1
+        return n_w8, n_bf
 
     def _wrap_init(cls, *, is_dflash: bool = False):
         if cls is None or getattr(cls, "_strix_dense_w8", False):
@@ -723,12 +765,14 @@ def _patch_qwen4_dense_w8() -> None:
         @wraps(orig_init)
         def init(self, *args, **kwargs):
             orig_init(self, *args, **kwargs)
-            n = _convert_linears(self, is_dflash=is_dflash)
-            if n:
+            n_w8, n_bf = _convert_linears(self, is_dflash=is_dflash)
+            if n_w8 or n_bf:
                 logger.info(
-                    "vllm-strix: enabled StrixOnlineInt8LinearMethod on %d dense linears in %s",
-                    n,
+                    "vllm-strix: Qwen4 dense opt in %s -> %d INT8 + %d padded-BF16 linears (mode=%s)",
                     cls.__name__,
+                    n_w8,
+                    n_bf,
+                    mode,
                 )
 
         cls.__init__ = init
@@ -760,7 +804,7 @@ def _patch_qwen4_compile_cache_key() -> None:
         aux = os.environ.get("VLLM_STRIX_QWEN4_AUX_MODE", "norm_mean")
         w8 = os.environ.get("VLLM_STRIX_QWEN4_DENSE_W8", "0")
         factors.append(f"strix_qwen4_aux={aux}")
-        factors.append(f"strix_qwen4_dense_w8={w8}")
+        factors.append(f"strix_qwen4_dense_w8_v2={w8}")
         return factors
 
     _aot_factors_with_strix._strix_qwen4_key = True

@@ -166,8 +166,9 @@ case "${1:-}" in
       export VLLM_STRIX_LOAD_CLONE=0
       export VLLM_STRIX_LMHEAD_W8=${QWEN4_LMHEAD_W8:-1}
       export VLLM_STRIX_QWEN4_AUX_MODE=${QWEN4_AUX_MODE:-norm_mean}
-      # Exact BF16 dense by default (lossless vs RadixArk NVFP4); set QWEN4_DENSE_W8=1 for online INT8 dense (-12% step latency).
-      export VLLM_STRIX_QWEN4_DENSE_W8=${QWEN4_DENSE_W8:-0}
+      # Default 'attn': INT8 (+128B pad, native i8_to_bf16x2) on GDN/QSA only, exact padded BF16 on HC/DFlash2/vision/KV
+      # (28.2 ms/step, 181.7 tok/s math, 100.6 tok/s 1K coding). Set QWEN4_DENSE_W8=0 for 100% bit-exact BF16 dense.
+      export VLLM_STRIX_QWEN4_DENSE_W8=${QWEN4_DENSE_W8:-attn}
       export PYTORCH_HIP_ALLOC_CONF=${QWEN4_HIP_ALLOC_CONF:-expandable_segments:True}
       MODEL=$QWEN4
       ARGS="--served-model-name $NAME --tokenizer $QWEN4/tokenizer-compat --trust-remote-code \

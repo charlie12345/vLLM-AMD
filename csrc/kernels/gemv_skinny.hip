@@ -38,8 +38,8 @@ __device__ inline float dot_bf2(std::uint32_t a, std::uint32_t b, float c) {
 // When S == 1 (direct_out != nullptr), writes straight to out and skips the reduce kernel.
 template <typename XT, typename WT>
 __global__ __launch_bounds__(kThreads) void gemv_partial_kernel(const XT* __restrict__ x, std::int64_t x_stride,
-                                                                const WT* __restrict__ w, int M, int N, int K,
-                                                                int kchunk, float* __restrict__ partial,
+                                                                const WT* __restrict__ w, std::int64_t ldw, int M,
+                                                                int N, int K, int kchunk, float* __restrict__ partial,
                                                                 void* __restrict__ direct_out, std::int64_t out_stride,
                                                                 bool out_bf16) {
   const int n = blockIdx.x, s = blockIdx.y;
@@ -47,11 +47,11 @@ __global__ __launch_bounds__(kThreads) void gemv_partial_kernel(const XT* __rest
   float acc[kMaxM];
 #pragma unroll
   for (int m = 0; m < kMaxM; ++m) acc[m] = 0.f;
-  const WT* wr = w + static_cast<std::int64_t>(n) * K;
+  const WT* wr = w + static_cast<std::int64_t>(n) * ldw;
 
   if constexpr (sizeof(XT) == 2 && sizeof(WT) == 2) {
     // Vectorized bf16 x bf16: 16-byte (8 bf16) loads + v_dot2_f32_bf16.
-    const bool vec_ok = (((k0 | k1 | static_cast<int>(x_stride) | K) & 7) == 0) &&
+    const bool vec_ok = (((k0 | k1 | static_cast<int>(x_stride) | K | static_cast<int>(ldw)) & 7) == 0) &&
                         (((reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(wr)) & 15u) == 0);
     if (vec_ok) {
       const std::uint16_t* xr[kMaxM];
@@ -153,28 +153,30 @@ __global__ __launch_bounds__(kThreads) void gemv_reduce_kernel(const float* __re
 }  // namespace
 
 void gemv_skinny(const void* x, std::int64_t x_stride, bool x_bf16, const void* w, bool w_bf16, int M, int N, int K,
-                 int splits, float* partial, void* out, std::int64_t out_stride, bool out_bf16, hipStream_t s) {
+                 int splits, float* partial, void* out, std::int64_t out_stride, bool out_bf16, hipStream_t s,
+                 std::int64_t ldw) {
   if (M < 1 || M > kMaxM) throw std::runtime_error("gemv_skinny: M must be 1..8");
+  const std::int64_t w_stride = (ldw > 0) ? ldw : static_cast<std::int64_t>(K);
   const int kchunk = ((K + splits - 1) / splits + 63) & ~63;
   const int S = (K + kchunk - 1) / kchunk;
   const dim3 grid(N, S);
   void* direct_out = (S == 1) ? out : nullptr;
   if (x_bf16 && w_bf16)
     hipLaunchKernelGGL((gemv_partial_kernel<std::uint16_t, std::uint16_t>), grid, dim3(kThreads), 0, s,
-                       static_cast<const std::uint16_t*>(x), x_stride, static_cast<const std::uint16_t*>(w), M, N, K,
-                       kchunk, partial, direct_out, out_stride, out_bf16);
+                       static_cast<const std::uint16_t*>(x), x_stride, static_cast<const std::uint16_t*>(w), w_stride,
+                       M, N, K, kchunk, partial, direct_out, out_stride, out_bf16);
   else if (x_bf16)
     hipLaunchKernelGGL((gemv_partial_kernel<std::uint16_t, float>), grid, dim3(kThreads), 0, s,
-                       static_cast<const std::uint16_t*>(x), x_stride, static_cast<const float*>(w), M, N, K, kchunk,
-                       partial, direct_out, out_stride, out_bf16);
+                       static_cast<const std::uint16_t*>(x), x_stride, static_cast<const float*>(w), w_stride, M, N, K,
+                       kchunk, partial, direct_out, out_stride, out_bf16);
   else if (w_bf16)
     hipLaunchKernelGGL((gemv_partial_kernel<float, std::uint16_t>), grid, dim3(kThreads), 0, s,
-                       static_cast<const float*>(x), x_stride, static_cast<const std::uint16_t*>(w), M, N, K, kchunk,
-                       partial, direct_out, out_stride, out_bf16);
+                       static_cast<const float*>(x), x_stride, static_cast<const std::uint16_t*>(w), w_stride, M, N, K,
+                       kchunk, partial, direct_out, out_stride, out_bf16);
   else
     hipLaunchKernelGGL((gemv_partial_kernel<float, float>), grid, dim3(kThreads), 0, s, static_cast<const float*>(x),
-                       x_stride, static_cast<const float*>(w), M, N, K, kchunk, partial, direct_out, out_stride,
-                       out_bf16);
+                       x_stride, static_cast<const float*>(w), w_stride, M, N, K, kchunk, partial, direct_out,
+                       out_stride, out_bf16);
   if (S > 1) {
     hipLaunchKernelGGL(gemv_reduce_kernel, dim3((M * N + kThreads - 1) / kThreads), dim3(kThreads), 0, s, partial, S, M,
                        N, out, out_stride, out_bf16);
