@@ -42,6 +42,7 @@ Every checkpoint below has been run end-to-end with real weights on Strix Halo u
 | **Qwen4-35B-A3B (Full BF16)** | [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | **100% Native BF16** everywhere (`strix::moe_bf16` + `moe_wmma BFMT=8`, BF16 GDN/QSA/HC/shared/PLE/`lm_head`/DFlash2/vision/KV) | **100% Lossless Native BF16** | 35B *(40L: 30 GDN + 10 QSA + 20B BF16 PLE)* / 3B | 105.8 GiB + 0.74 GiB *(split-NVMe over USB4)* | TP=2 USB4 · **256K** ctx · Vision | **DFlash2 (`block_size=8`, `norm_mean`)** *(or built-in MTP `k=5`)* |
 | **Qwen4-35B-A3B (NVFP4)** | [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) *(base: [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B))* + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | **ModelOpt NVFP4** experts (W4A16, 256E / top-8) + FP8 PLE + **exact BF16** HC/shared/vision/KV/DFlash2 + INT8 `lm_head` *(opt-in `DENSE_W8=attn|1`)* | **Near-lossless W4A16** *(98.5% GSM8K, 88.3% AIME'25)* | 35B *(40L: 30 GDN + 10 QSA + PLE)* / 3B | 43.7 GiB + 0.74 GiB | TP=2 USB4 *(or TP=1)* · **256K** ctx · Vision | **DFlash2 (`block_size=8`, `norm_mean`)** *(or built-in MTP `k=5`)* |
 | **LingSante-3.1-air-VL** *(Medical VL)* | [`inclusionAI/LingSante-3.1-air-VL-MXFP4`](https://huggingface.co/inclusionAI/LingSante-3.1-air-VL-MXFP4) + opt. [`manateelazycat/LingSante-3.1-air-VL-MTP-Overlay`](https://huggingface.co/manateelazycat/LingSante-3.1-air-VL-MTP-Overlay) | **MXFP4** experts (512E / top-8, exact `swiglustep` on L35–41) + **128×128 block FP8** dense/shared + BF16 ViT/MLA/KV + INT8 `lm_head` | **Official MXFP4 + FP8** *(lossless MTP overlay)* | 125B *(42L: 35 KDA + 7 MLA + 27L ViT)* / ~6B | 64.8 GiB (+ 1.56 GiB MTP) *(split-NVMe over USB4)* | TP=2 USB4 *(or TP=1)* · **128K** ctx · Vision | **MTP Overlay (`k=2`, zero-training lossless)** *(or `k=0` base)* |
+| **LingSante-3.1-flash** *(Flagship Medical)* | [`inclusionAI/LingSante-3.1-flash-MXFP4`](https://huggingface.co/inclusionAI/LingSante-3.1-flash-MXFP4) + [`AQ-MedAI/LingSante-3.1-flash-MXFP4-DSpark`](https://huggingface.co/AQ-MedAI/LingSante-3.1-flash-MXFP4-DSpark) | **MXFP4** experts (512E / top-8, exact `swiglustep` on L65–71) + **128×128 block FP8** *(or opt-in calibrated **GPTQ INT4** dense, `KLD=0.0097`)* + BF16 MLA/KV + INT8 `lm_head` | **Official MXFP4 + FP8** *(GPTQ dense: **0.0097 KLD**, **98.3%** top-1)* | 72L *(63 KDA + 9 MLA, 512E / top-8)* | 291.6 GiB + 12.7 GiB *(split-NVMe over USB4)* | TP=2 USB4 · **128K** ctx *(262K native)* | **Adaptive DSpark (`k=5`)** *(or built-in MTP `k=3`)* |
 | **Qwen3.8-Flash-Next** | [`Qwen/Qwen3.8-Flash-Next-FP8`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8) | **Official blockwise FP8** (512E / top-10 + 51B FP8 PLE, refined `[64,64]` @ TP=2), BF16 dense/KV, INT8 `lm_head` | **Official FP8** (near-lossless) | 176B *(125B + 51B PLE)* / 6B | 173 GiB | TP=2 USB4 · **128K** ctx · Vision | Built-in **MTP (`k=5` or `k=3`)** |
 | **Baidu ERNIE-5.5-Flash-Preview** | [`baidu/ERNIE-5.5-Flash-Preview`](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview) *(via [`baidu/vLLM-ERNIE`](https://github.com/baidu/vLLM-ERNIE))* | **MXFP4** experts (512E / top-10, SiTU-GLU) + **128×128 block FP8** dense/attn + native BF16 `lm_head`/MultiMax/DSA KV + official `fp8_ds_mla` HCA KV | **Lossless** (official release) | 43L · 512E / top-10 (37 HCA + 6 DSA + mHC) | 155 GiB | TP=2 USB4 · **128K** ctx | Built-in **DSpark (`k=7`)** |
 | **Kimi-K3.1-Pro REAP80-q6** | [`pipenetwork/Kimi-K3.1-Pro-REAP80-code-MLX-mxfp4-q6`](https://huggingface.co/pipenetwork/Kimi-K3.1-Pro-REAP80-code-MLX-mxfp4-q6) + [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) | **MXFP4** experts (179E / top-16, 128-pair dedup) + **MLX 6-bit affine** dense/attn/`lm_head` (`w6_affine`) + BF16 KV | REAP-80 pruned + MXFP4/q6 | 92L · 179E / top-16 *(Kimi-K3.1-Pro REAP80)* | 330 GiB + 2.8 GiB *(split-NVMe over USB4)* | TP=2 USB4 · **64K** ctx | **DSpark (`k=7`)** |
@@ -72,6 +73,7 @@ All numbers below are **real-weight, single-user** measurements on Strix Halo (`
 | **Qwen3-235B-A22B** *(3-bit DWQ hybrid)* | **682 tok/s** *(2K)* | **625 tok/s** *(7K)* | — | Split MoE prefill + WMMA `NK3` |
 | **Qwen3-235B-A22B** *(AWQ INT4)* | **674 tok/s** *(2K)* | **621 tok/s** *(7K)* | — | WMMA grouped GEMM prefill |
 | **GLM-5.3-Flash** *(RedHatAI NVFP4)* | **544.2 tok/s** *(2.5K)* | **595.1 tok/s** *(10.6K)* | **590.9 tok/s** *(41.9K)* | 34 KDA linear + 11 NoPE sparse MLA; zero slowdown to 42K |
+| **LingSante-3.1-flash** *(MXFP4 + calibrated GPTQ INT4 dense, `MNBT=8192`)* | **610.2** *(3.9K)* / **625.7 tok/s** *(4.5K)* | **597.9 tok/s** *(17.7K)* | — | 63 KDA + 9 MLA; **+33%** vs FP8 dense (`464–470 tok/s` @ 4K); **100% needle HIT @ 4.5K & 17.7K** (`30.9 / 26.9 tok/s` post-prefill decode) |
 | **Baidu ERNIE-5.5-Flash-Preview** *(Lossless MXFP4 + FP8)* | **613.6 tok/s** *(2.8K)* | **587.4 tok/s** *(11.3K)* | **542.1 tok/s** *(46.0K)* | `MNBT=4096`, `MOE_WMMA_CFG=3`; **561.9 tok/s** @ 23.3K needle |
 | **GLM-5.3 REAP25** *(Full 78L, MLX-4bit)* | **261.4 tok/s** *(3.6K)* | **258.5 tok/s** *(7.3K)* / **245.9** *(11.0K)* | **247.1 tok/s** *(22.3K)* | `MNBT=4096`, `MOE_WMMA_CFG=1` (4.8× vs default `cfg=3`); flat scaling to 22K+ |
 | **Kimi-K3.1-Pro REAP80-q6** *(92L, MXFP4 + MLX-6bit)* | **167.8 tok/s** *(2.5K)* | **173.9 tok/s** *(8.5K)* | — | Flat scaling, **100% DSA needle HIT** (`>2K`); ~**2.9×** faster than 512 GB M3 Ultra `mlx-lm` (`~60 tok/s`) |
@@ -91,6 +93,8 @@ All numbers below are **real-weight, single-user** measurements on Strix Halo (`
 | **Qwen3.8-Flash-Next** *(Official FP8)* | **MTP `k=5`** | **71.1 tok/s** *(code)* / **59.0** *(think)* | **67.7 tok/s** *(math)* / **52.1** *(comb.)* | **42.9 tok/s** | `5.12 tok/step` (82.4% code) · `70.9–72.5 ms/step` | **47–62 GiB free / node** (`885K` KV tok) |
 | **Qwen3.8-Flash-Next** *(Official FP8)* | **MTP `k=3`** | **67.8 tok/s** *(code)* / **54.7** *(think)* | **63.9 tok/s** *(math)* / **55.8** *(comb.)* | **48.9 tok/s** | `3.65 tok/step` (88.4% code) · `53.3–55.0 ms/step` | **49–63 GiB free / node** (`966K` KV tok) |
 | **Baidu ERNIE-5.5-Flash-Preview** *(Lossless MXFP4 + FP8)* | **DSpark `k=7`** | **43.5 tok/s** *(code)* / **43.2** *(think)* | **51.2 tok/s** *(math)* / **35.0** *(comb.)* | **20.3–25.7 tok/s** | `5.09–5.98 tok/step` (58–71% acc) · `115.9–117.1 ms/step` | **64–77 GiB free / node** (`329K` KV tok) |
+| **LingSante-3.1-flash** *(MXFP4 + calibrated GPTQ INT4 dense, `KLD=0.0097`)* | **Adaptive DSpark `k=5`** | **38.0 tok/s** *(LRU code)* | **38.2** *(math)* / **27.5** *(med think)* / **24.6** *(med)* | **24.8 tok/s** *(prose; BS=2: **35.1** agg)* | `MAL 2.38–4.71` · **`96.3–122.6 ms/step`** *(**+19–33%** vs FP8 DSpark; `KLD=0.00951` held-out medical, **98.3%** top-1)* | **16–17 GiB free / node** (`355K` BF16 KV tok) |
+| **LingSante-3.1-flash** *(Lossless MXFP4 + FP8)* | **Adaptive DSpark `k=5`** *(or MTP `k=3`)* | **34.0 tok/s** *(MTP: 26.1)* | **33.0–34.8** *(math)* / **21.5–21.9** *(med)* | **18.7–19.8 tok/s** *(prose)* | `MAL 2.20–5.22` · `112–144 ms/step` | **13–16 GiB free / node** (`355K` BF16 KV tok) |
 | **DeepSeek-V4.1-Flash-1017** *(MXFP4 + MXFP8)* | **DSpark `k=4`** | **35.7 tok/s** *(34.3 long-code)* | **37.9 tok/s** *(long-QA)* | **26.8 tok/s** *(plain: ~20.5)* | `2.99 tok/step` · `~84 ms/step` *(29.8 tok/s @ 82K ctx)* | ~20–25 GiB free / node |
 | **GLM-5.3-Flash** *(RedHatAI NVFP4)* | **MTP `k=5`** | **34.6 tok/s** *(code)* / **25.5** *(plan)* | **35.1 tok/s** *(math)* / **31.4** *(comb.)* | **20.9 tok/s** | `4.69–4.81 tok/step` (73.7–76.2% acc) · `133–135 ms/step` | **55–69 GiB free / node** (`938K` KV tok) |
 | **Qwen3-235B-A22B** *(3-bit DWQ hybrid)* | **EAGLE3 `k=1`** | **30.2 tok/s** *(avg chat, +13.4%)* | — | **26.7 tok/s** *(plain)* | `k=1` optimal for MoE verify cost | ~90+ GiB free / node |
@@ -115,6 +119,8 @@ Measured on Radeon 8060S (`gfx1151`) with rotated buffers (cold 32 MB MALL cache
 | **Native BF16 MoE WMMA prefill (`moe_wmma BFMT=8, cfg=2`)** (40L Qwen4, `T=4096`) | `297.4 ms` | `399.1 ms` *(Triton)* | **1.34×** (`13.80 TFLOP/s`, bit-exact BF16) |
 | **NVFP4 `LPR=8` down + `kDedupChunk=8` MoE verify** (40L Qwen4, `T=8, E=256, k=8, I=256`) | `5.04–5.76 ms` | `21.6 ms` *(Triton emulation)* | **3.8–4.3×** (**1.40–1.46×** vs `LPR=16`) |
 | **MXFP4 128-pair dedup (`W64=2, kDedupChunk=8`)** (92L Kimi-K3.1, `T=8, E=179, k=16`) | `169.6–186.6 ms` | `400.9 ms` *(non-dedup)* | **2.15–2.36×** (bit-exact `cos=1.000000`) |
+| **MXFP4 short-`I` auto-dispatch (`dn_lpr=8`, `T=1 gu=32/2`)** (68L Ling31, `H=4096, I=640`, `T=1/4/6`) | `11.9 / 36.9 / 51.8 ms` | `14.4 / 39.2 / 55.1 ms` *(old `dn=16`)* | **`191 / 208 / 209 GB/s`** (**+38%** at `T=1`, **+11%** on Air-VL `T=3`) |
+| **W4 INT4 GEMV `RR=2` (`MT=6` + `+128 B` pad)** (63L Ling31 KDA dense, `T=4/6`) | `17.4 / 20.9 ms` | `30.8 / 33.9 ms` *(FP8)* · `26.4 ms` *(old `RR=4` `T=6`)* | **1.77× / 1.63×** vs FP8 (**+26%** at `T=6` vs `RR=4`, `cos=1.000000`) |
 | **Hoisted group-sum `w6_affine_gemv`** (Kimi `81920×7168` `lm_head`, `M=1` / `M=6`) | `248.2` / `191.0 GB/s` | `169.5 GB/s` *(`M=6` pre-hoist)* | **+12.7%** at `M=6`, `248.2 GB/s` at `M=1` |
 | **Native `i8_to_bf16x2` + `+128 B` pad `lm_head`** (`124160×2048`, `M=8`, 2 calls) | `2.34 ms` | `4.95 ms` *(BF16)* / `3.00 ms` *(old W8)* | **2.11×** vs BF16 (`217.2 GB/s`, bit-exact `cos=1.000000`) |
 | **Padded BF16 + `gemv_skinny` (`ldw`)** (`HC down` `272×8192` ×80 / `GDN` `6144×2048` ×30) | `2.12 ms` / `3.53 ms` | `2.60 ms` / `4.02 ms` *(rocBLAS)* | **1.23× / 1.14×** (100% bit-exact BF16, `214–227 GB/s`) |
@@ -674,6 +680,33 @@ export VLLM_STRIX_MOE_WMMA_CFG=0
 --safetensors-load-strategy lazy --trust-remote-code \
 --enable-auto-tool-choice --tool-call-parser ling3 --reasoning-parser ling3 \
 --speculative-config '{"method":"mtp","num_speculative_tokens":2}'
+```
+</details>
+
+<details>
+<summary><strong>11. LingSante-3.1-flash-MXFP4 + Adaptive DSpark k=5 + GPTQ INT4 Dense</strong> (72L Flagship Medical: 38 tok/s math/code, 27.5 tok/s med think, 626 tok/s prefill, KLD=0.0097)</summary>
+
+> **Note:** Requires `2 × 192 GiB` Gorgon Halo (`16–17 GiB` free/node with DSpark + `8 GiB` BF16 KV = `355K` tok). Runs 100% lossless FP8 dense by default (`LING31_DENSE4=0`, `21–35 tok/s`, `470 tok/s` prefill). For **+19% to +33% faster decode and +33% faster prefill (`625.7 tok/s`)** at **`KLD = 0.00972`** (`0.00951` held-out clinical medicine, `98.3%` top-1 agreement), calibrate the 423 non-`kv_b_proj` block-FP8 dense projections once via `VLLM_STRIX_GPTQ_CALIB=<dir>` and serve with `VLLM_STRIX_DENSE4=gptq:<dir>` (or `LING31_DENSE4=gptq LING31_DSPARK=1 scripts/serve_hermes.sh up ling31`).
+
+```bash
+# Extra env:
+export VLLM_STRIX_USB4_LOAD=1
+export VLLM_STRIX_LOAD_CLONE=0
+export VLLM_STRIX_LMHEAD_W8=1
+export VLLM_STRIX_W8_PAD=1
+export VLLM_STRIX_W4_PAD=1
+export VLLM_STRIX_MOE_WMMA_CFG=0
+export VLLM_STRIX_DENSE4=gptq:/path/to/ling31/gptq   # omit or set 0 for lossless FP8 dense
+
+# Model flags:
+--served-model-name lingsante-3.1-flash-strix \
+--dtype bfloat16 --kv-cache-dtype bfloat16 \
+--max-model-len 131072 --max-num-seqs 2 --max-num-batched-tokens 8192 \
+--kv-cache-memory-bytes 8589934592 \
+--safetensors-load-strategy lazy --trust-remote-code \
+--default-chat-template-kwargs '{"enable_thinking":false}' \
+--enable-auto-tool-choice --tool-call-parser ling3 --reasoning-parser ling3 \
+--speculative-config '{"method":"dspark","model":"/path/to/LingSante-3.1-flash-MXFP4-DSpark","num_speculative_tokens":5,"enable_adaptive_verification":true}'
 ```
 </details>
 

@@ -97,24 +97,56 @@ class StrixFp8BlockKernel(Fp8BlockScaledMMLinearKernel):
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module):
+        from vllm_strix.ds41 import dense4
+
         super().process_weights_after_loading(layer)
         p = self._get_layer_params(layer)
+        bn, bk = int(self.weight_group_shape[0]), int(self.weight_group_shape[1])
         layer.strix_s = p.block_scale.detach().float().contiguous()
-        if os.environ.get("VLLM_STRIX_W8_PAD", "0") == "1":
-            w = p.weight.data
-            if w.dim() == 2 and w.shape[1] % 4096 == 0 and w.is_contiguous():
-                # Rows that are a multiple of 4 KiB alias the same DRAM/MALL channels in decode GEMV
-                # (1.3-1.5x faster on K=4096/8192); both w8_gemv and w8_dequant honour w.stride(0).
-                N, K = w.shape
-                padded = torch.empty((N, K + 128), dtype=w.dtype, device=w.device)
-                padded[:, :K].copy_(w)
-                setattr(layer, p.WEIGHT, torch.nn.Parameter(padded[:, :K], requires_grad=False))
+        layer.strix_bn = bn
+        layer.strix_bk = bk
+        layer.strix_w_attr = p.WEIGHT
+        w = p.weight.data
+        prefix = getattr(layer, "prefix", "")
+        pad = os.environ.get("VLLM_STRIX_W8_PAD", "0") == "1"
+        if w.dim() == 2 and dense4.wanted(prefix, w.shape[1]):
+            N, K = w.shape
+            saved = dense4.load_gptq(prefix)
+            if saved is not None and saved["w4"].shape[0] == N and saved["w4"].shape[1] * 2 == K:
+                w4, z4, s4 = saved["w4"], saved["z4"], saved["s4"]
+                kind = "GPTQ"
+            else:
+                w4, z4, s4 = dense4.requantize(w, layer.strix_s, bn, bk=bk)
+                kind = "RTN"
+            if (pad or os.environ.get("VLLM_STRIX_W4_PAD", "1") == "1") and w4.shape[1] % 2048 == 0:
+                padded = torch.empty((N, w4.shape[1] + 128), dtype=w4.dtype, device=w4.device)
+                padded[:, :w4.shape[1]].copy_(w4)
+                w4 = padded[:, :w4.shape[1]]
+            layer.strix_w4, layer.strix_z4, layer.strix_s4 = w4, z4, s4
+            setattr(layer, p.WEIGHT, None)
+            layer.strix_s = None
+            logger.info("strix block-fp8 dense4: %s %s -> INT4 g128 (%s)", prefix, (N, K), kind)
+            return
+        if pad and w.dim() == 2 and w.shape[1] % 4096 == 0 and w.is_contiguous():
+            # Rows that are a multiple of 4 KiB alias the same DRAM/MALL channels in decode GEMV
+            # (1.3-1.5x faster on K=4096/8192); both w8_gemv and w8_dequant honour w.stride(0).
+            N, K = w.shape
+            padded = torch.empty((N, K + 128), dtype=w.dtype, device=w.device)
+            padded[:, :K].copy_(w)
+            setattr(layer, p.WEIGHT, torch.nn.Parameter(padded[:, :K], requires_grad=False))
 
     def apply_weights(self, layer, x, bias=None, **kwargs):
-        w = self._get_layer_params(layer).weight
-        bn, bk = int(self.weight_group_shape[0]), int(self.weight_group_shape[1])
+        from vllm_strix.ds41 import dense4
+
         if bias is not None and bias.dtype != x.dtype:
             bias = bias.to(x.dtype)
+        c = dense4.calib()
+        if c is not None and getattr(layer, getattr(layer, "strix_w_attr", "weight"), None) is not None:
+            c.observe(layer, getattr(layer, "prefix", ""), x)
+        if getattr(layer, "strix_w4", None) is not None:
+            return torch.ops.strix.w4_linear(x, layer.strix_w4, layer.strix_s4, layer.strix_z4, 2, 128, bias)
+        w = self._get_layer_params(layer).weight
+        bn, bk = int(self.weight_group_shape[0]), int(self.weight_group_shape[1])
         return torch.ops.strix.w8_linear(x, w, 0, layer.strix_s, 2, bn, bk, bias)
 
     def apply_block_scaled_mm(self, A, B, As, Bs):  # not used: apply_weights handles everything

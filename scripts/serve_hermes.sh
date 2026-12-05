@@ -250,12 +250,27 @@ case "${1:-}" in
     elif [ "$variant" = ling31 ]; then
       NAME=lingsante-3.1-flash-strix
       export VPY=/home/caf/vllm-main-venv/bin/python
-      # Per-row INT8 lm_head halves head bandwidth across 3x MTP draft + 1x target calls (-6 ms/step)
+      export VLLM_STRIX_USB4_LOAD=${LING31_USB4_LOAD:-1}
+      export VLLM_STRIX_LOAD_CLONE=0
+      # Per-row INT8 lm_head halves head bandwidth across MTP/DSpark + target calls
       # and saves ~640 MiB/rank; set LING31_LMHEAD_W8=0 for native BF16 lm_head.
       export VLLM_STRIX_LMHEAD_W8=${LING31_LMHEAD_W8:-1}
       export VLLM_STRIX_W8_PAD=${LING31_W8_PAD:-1}
+      export VLLM_STRIX_W4_PAD=${LING31_W4_PAD:-1}
       # BM=64 WMMA tile (cfg 0) is +8.6% faster at 4K / +31.7% at 2K than cfg 3 on LingSante's 512E/top-8.
       export VLLM_STRIX_MOE_WMMA_CFG=${LING31_MOE_CFG:-0}
+      # Optional calibrated GPTQ INT4 on FP8 dense projections (LING31_DENSE4=gptq or custom path; 0 = lossless FP8).
+      if [ "${LING31_DENSE4:-}" = gptq ]; then
+        export VLLM_STRIX_DENSE4=gptq:/home/caf/vllm-strix/bench/ling31/gptq
+      elif [ -n "${LING31_DENSE4:-}" ] && [ "${LING31_DENSE4:-}" != 0 ]; then
+        export VLLM_STRIX_DENSE4=$LING31_DENSE4
+      fi
+      [ -n "${LING31_DENSE4_SKIP:-}" ] && export VLLM_STRIX_DENSE4_SKIP=$LING31_DENSE4_SKIP
+      [ -n "${LING31_GPTQ_CALIB:-}" ] && export VLLM_STRIX_GPTQ_CALIB=$LING31_GPTQ_CALIB
+      [ -n "${LING31_GPTQ_TOKENS:-}" ] && export VLLM_STRIX_GPTQ_TOKENS=$LING31_GPTQ_TOKENS
+      [ -n "${LING31_GPTQ_LAYERS_PER_PASS:-}" ] && export VLLM_STRIX_GPTQ_LAYERS_PER_PASS=$LING31_GPTQ_LAYERS_PER_PASS
+      [ -n "${LING31_GPTQ_MAX_LAYER:-}" ] && export VLLM_STRIX_GPTQ_MAX_LAYER=$LING31_GPTQ_MAX_LAYER
+      [ "${LING31_DBO:-0}" = 1 ] && export VLLM_STRIX_TP_DBO=1
       # Optional asymmetric MoE row split (default symmetric 640/640 balances both 188 GiB nodes at ~16.5 GiB free).
       [ -n "${LING31_ROWS0:-}" ] && export VLLM_STRIX_DS41_ROWS0=$LING31_ROWS0
       [ -n "${LING31_EAGLE3_DUMP_DIR:-}" ] && export VLLM_STRIX_EAGLE3_DUMP_DIR=$LING31_EAGLE3_DUMP_DIR
@@ -271,9 +286,10 @@ case "${1:-}" in
       ARGS="--served-model-name $NAME --dtype bfloat16 --kv-cache-dtype ${LING31_KV_DTYPE:-bfloat16} \
 --max-model-len ${LING31_MAXLEN:-131072} --max-num-seqs ${LING31_MAXSEQS:-2} --max-num-batched-tokens ${LING31_MNBT:-8192} \
 --kv-cache-memory-bytes ${LING31_KV_BYTES:-8589934592} \
---safetensors-load-strategy ${LING31_LOAD_STRAT:-eager} --trust-remote-code \
+--safetensors-load-strategy ${LING31_LOAD_STRAT:-lazy} --trust-remote-code \
 --default-chat-template-kwargs '{\"enable_thinking\":false}' \
 --enable-auto-tool-choice --tool-call-parser ling3 --reasoning-parser ling3 --distributed-timeout-seconds 7200"
+      [ "${LING31_DBO:-0}" = 1 ] && ARGS="$ARGS --enable-dbo"
       if [ -n "${LING31_DSPARK:-}" ] && [ "${LING31_DSPARK:-}" != 0 ]; then
         DSPARK_DIR=$LING31_DSPARK
         [ "$DSPARK_DIR" = 1 ] && DSPARK_DIR=/home/caf/models/LingSante-3.1-flash-MXFP4-DSpark

@@ -382,32 +382,33 @@ constexpr int kRR = 4;                                   // rows per wave
 constexpr int kRowsPerBlockRR = (kThreads / 32) * kRR;   // 32
 constexpr int kKPerStepRR = 32 * kKPerLane;              // 1024
 
-template <bool BF, int MT, bool X_F16 = false>
+template <bool BF, int MT, bool X_F16 = false, int RR = kRR>
 __global__ __launch_bounds__(kThreads) void w4_gemv_rr_kernel(
     const std::uint16_t* __restrict__ x, std::int64_t x_stride, const std::uint8_t* __restrict__ w,
     const std::uint16_t* __restrict__ scales, const std::uint8_t* __restrict__ zeros, int zmode,
     const std::uint16_t* __restrict__ bias, std::uint16_t* __restrict__ out, std::int64_t out_stride, int M, int N,
     int K, int G, std::int64_t ldw) {
+  constexpr int kRowsPerBlock = (kThreads / 32) * RR;
   const int lane = threadIdx.x % 32;
-  const int row0 = blockIdx.x * kRowsPerBlockRR + (threadIdx.x / 32) * kRR;
+  const int row0 = blockIdx.x * kRowsPerBlock + (threadIdx.x / 32) * RR;
   const int m0 = blockIdx.y * MT;
   const int grp = blockIdx.z;
   const int mcount = min(MT, M - m0);
   const int groups = K / G;
   const std::int64_t x_goff = static_cast<std::int64_t>(grp) * K;
-  float acc[kRR][MT];
+  float acc[RR][MT];
 #pragma unroll
-  for (int r = 0; r < kRR; ++r)
+  for (int r = 0; r < RR; ++r)
 #pragma unroll
     for (int m = 0; m < MT; ++m) acc[r][m] = 0.f;
 
   for (int k0 = lane * kKPerLane; k0 < K; k0 += kKPerStepRR) {
     const int g = k0 / G;
-    std::uint32_t wq[kRR][16];
-    float sc[kRR];
-    float bi[kRR];
+    std::uint32_t wq[RR][16];
+    float sc[RR];
+    float bi[RR];
 #pragma unroll
-    for (int r = 0; r < kRR; ++r) {
+    for (int r = 0; r < RR; ++r) {
       const int n = grp * N + min(row0 + r, N - 1);  // clamp: rows past N compute garbage that is not stored
       const uint4 wv = load_stream(w + static_cast<std::int64_t>(n) * ldw + (k0 >> 1));
       sc[r] = Fmt<BF>::to_f(scales[static_cast<std::int64_t>(n) * groups + g]);
@@ -437,7 +438,7 @@ __global__ __launch_bounds__(kThreads) void w4_gemv_rr_kernel(
         for (int j = 0; j < 16; ++j) sx = Fmt<BF>::template dot<X_F16>(one2, xv[j], sx);
       }
 #pragma unroll
-      for (int r = 0; r < kRR; ++r) {
+      for (int r = 0; r < RR; ++r) {
         float part = 0.f;
 #pragma unroll
         for (int j = 0; j < 16; ++j) part = Fmt<BF>::template dot<X_F16>(wq[r][j], xv[j], part);
@@ -447,7 +448,7 @@ __global__ __launch_bounds__(kThreads) void w4_gemv_rr_kernel(
   }
   // Reduce each (row, token) over the 32 lanes; lane (r*MT+m) % 32 ends up storing it.
 #pragma unroll
-  for (int r = 0; r < kRR; ++r) {
+  for (int r = 0; r < RR; ++r) {
 #pragma unroll
     for (int m = 0; m < MT; ++m) {
       float v = acc[r][m];
@@ -1289,9 +1290,11 @@ void validate(int K, int G) {
 
 template <bool BF, int MT, bool X_F16 = false>
 void launch_gemv_rr(const W4Gemv& a, hipStream_t s) {
+  constexpr int RR = (MT >= 5) ? 2 : kRR;
+  constexpr int kRowsPerBlock = (kThreads / 32) * RR;
   const std::int64_t ldw = a.ldw > 0 ? a.ldw : a.K / 2;
-  const dim3 grid((a.N + kRowsPerBlockRR - 1) / kRowsPerBlockRR, (a.M + MT - 1) / MT, a.groups > 0 ? a.groups : 1);
-  hipLaunchKernelGGL((w4_gemv_rr_kernel<BF, MT, X_F16>), grid, dim3(kThreads), 0, s, a.x, a.x_stride, a.w, a.scales,
+  const dim3 grid((a.N + kRowsPerBlock - 1) / kRowsPerBlock, (a.M + MT - 1) / MT, a.groups > 0 ? a.groups : 1);
+  hipLaunchKernelGGL((w4_gemv_rr_kernel<BF, MT, X_F16, RR>), grid, dim3(kThreads), 0, s, a.x, a.x_stride, a.w, a.scales,
                      a.zeros, a.zmode, a.bias, a.out, a.out_stride, a.M, a.N, a.K, a.G, ldw);
 }
 
@@ -1362,6 +1365,8 @@ void w4_gemv(const W4Gemv& a, hipStream_t s) {
       STRIX_GEMV(4)
     } else if (a.M == 5 || a.M == 10) {
       STRIX_GEMV(5)
+    } else if (a.M == 6) {
+      STRIX_GEMV(6)
     } else if (a.M == 9) {
       STRIX_GEMV(9)
     } else {
@@ -1371,6 +1376,8 @@ void w4_gemv(const W4Gemv& a, hipStream_t s) {
     STRIX_GEMV_RR(4)
   } else if (a.M == 5 || a.M == 10) {
     STRIX_GEMV_RR(5)
+  } else if (a.M == 6) {
+    STRIX_GEMV_RR(6)
   } else if (a.M == 9) {
     STRIX_GEMV_RR(9)
   } else {

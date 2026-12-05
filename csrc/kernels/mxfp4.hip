@@ -596,7 +596,8 @@ void check(const char* what) {
 }  // namespace
 
 namespace {
-MxConfig g_cfg;  // decode launch shape (mx_set_config / tests); defaults tuned on gfx1151
+MxConfig g_cfg;       // decode launch shape (mx_set_config / tests); defaults tuned on gfx1151
+bool g_cfg_override = false;
 
 template <int LPR, int INF>
 void launch_gu(const MoeMx& a, int pairs, hipStream_t s) {
@@ -659,7 +660,10 @@ void launch_dn_dedup(const MoeMx& a, int pairs, hipStream_t s) {
   } while (0)
 }  // namespace
 
-void mx_set_config(const MxConfig& c) { g_cfg = c; }
+void mx_set_config(const MxConfig& c) {
+  g_cfg = c;
+  g_cfg_override = true;
+}
 
 void moe_mxfp4(const MoeMx& a, hipStream_t s) {
   if (a.H % 256 != 0 || a.I % 32 != 0) throw std::runtime_error("moe_mxfp4: H must be a multiple of 256, I of 32");
@@ -672,16 +676,24 @@ void moe_mxfp4(const MoeMx& a, hipStream_t s) {
     check("x_to_f16");
     MX_DISPATCH(launch_gu_dedup, c.gu_lpr, c.gu_inf, a, pairs, s);
     check("moe_mx_gate_up_dedup");
-    MX_DISPATCH(launch_dn_dedup, c.dn_lpr, c.dn_inf, a, pairs, s);
+    // For short intermediate rows (I <= 640, e.g. LingSante-3.1-flash I=640, LingSante-3.1-air-VL I=384),
+    // dn_lpr=8 doubles active rows/wave and eliminates tail-lane waste (+6-11% faster, ~205 GB/s).
+    const int dn_lpr = (!g_cfg_override && a.I <= 640) ? 8 : c.dn_lpr;
+    const int dn_inf = (!g_cfg_override && a.I <= 640) ? 4 : c.dn_inf;
+    MX_DISPATCH(launch_dn_dedup, dn_lpr, dn_inf, a, pairs, s);
     check("moe_mx_down_dedup");
     hipLaunchKernelGGL(moe_mx_combine_kernel, dim3((a.H + kThreads - 1) / kThreads, a.T), dim3(kThreads), 0, s,
                        a.down_part, a.top_k, a.out, a.out_stride, a.out_fmt, a.H);
     check("moe_mx_combine");
     return;
   }
-  MX_DISPATCH(launch_gu, c.gu_lpr, c.gu_inf, a, pairs, s);
+  // At T=1 with H >= 2560, whole-wave gu=(32, 2) streams sequentially without 2 KiB row aliasing (+6-25%).
+  const int gu_lpr = (!g_cfg_override && a.T == 1 && a.H >= 2560) ? 32 : c.gu_lpr;
+  const int gu_inf = (!g_cfg_override && a.T == 1 && a.H >= 2560) ? 2 : c.gu_inf;
+  MX_DISPATCH(launch_gu, gu_lpr, gu_inf, a, pairs, s);
   check("moe_mx_gate_up");
   int waves = c.dn_waves > 0 ? c.dn_waves : a.top_k;
+  if (!g_cfg_override && a.T == 1 && a.I <= 640) waves = 4;
   waves = waves < 1 ? 1 : (waves > kThreads / 32 ? kThreads / 32 : waves);
   MX_DISPATCH(launch_dn, c.dn_lpr, c.dn_inf, a, waves, s);
   check("moe_mx_down");

@@ -49,6 +49,9 @@ def _is_draft_prefix(prefix: str) -> bool:
 
 
 def mode() -> str:
+    m = os.environ.get("VLLM_STRIX_DENSE4", "")
+    if m:
+        return m
     return os.environ.get("VLLM_STRIX_DS41_DENSE4", "0")
 
 
@@ -56,7 +59,7 @@ def wanted(prefix: str, K: int) -> bool:
     m = mode()
     if m.startswith("gptq:"):
         m = "1"
-    if m == "0" or K % GROUP != 0:
+    if m == "0" or K % GROUP != 0 or "kv_b_proj" in prefix:
         return False
     is_draft = _is_draft_prefix(prefix)
     if m in ("mtp", "draft"):
@@ -64,17 +67,18 @@ def wanted(prefix: str, K: int) -> bool:
             return False
     elif m != "all" and is_draft:
         return False
-    skip = [s for s in os.environ.get("VLLM_STRIX_DS41_DENSE4_SKIP", "").split(",") if s]
+    skip_raw = os.environ.get("VLLM_STRIX_DENSE4_SKIP", "") or os.environ.get("VLLM_STRIX_DS41_DENSE4_SKIP", "")
+    skip = [s for s in skip_raw.split(",") if s]
     return not any(s in prefix for s in skip)
 
 
-def fp8_block_to_f32(w: torch.Tensor, s: torch.Tensor, bn: int, rows: slice) -> torch.Tensor:
-    """FP8 rows [rows] with f32 block scales s [N/bn][K/32] -> f32 [n][K]."""
+def fp8_block_to_f32(w: torch.Tensor, s: torch.Tensor, bn: int, rows: slice, bk: int = 32) -> torch.Tensor:
+    """FP8 rows [rows] with f32 block scales s [ceil(N/bn)][ceil(K/bk)] -> f32 [n][K]."""
     wr = w[rows].float()
     n, K = wr.shape
     sr = s[rows.start // bn:(rows.stop + bn - 1) // bn] if bn > 1 else s[rows]
     sx = sr.repeat_interleave(bn, dim=0)[:n] if bn > 1 else sr
-    return wr * sx.repeat_interleave(32, dim=1)
+    return wr * sx.repeat_interleave(bk, dim=1)[:, :K]
 
 
 @torch.no_grad()
@@ -103,13 +107,13 @@ def quantize_rows(W: torch.Tensor):
 
 
 @torch.no_grad()
-def requantize(w: torch.Tensor, s: torch.Tensor, bn: int, chunk_rows: int = 2048):
+def requantize(w: torch.Tensor, s: torch.Tensor, bn: int, chunk_rows: int = 2048, bk: int = 32):
     """FP8 weight [N][K] + f32 block scales -> (w4 uint8 [N][K/2], zeros uint8 [N][K/G], scales bf16 [N][K/G])."""
     N, K = w.shape
     step = max(bn, (chunk_rows // bn) * bn) if bn > 1 else chunk_rows
     pw, pz, ps = [], [], []
     for r0 in range(0, N, step):
-        W = fp8_block_to_f32(w, s, bn, slice(r0, min(N, r0 + step)))
+        W = fp8_block_to_f32(w, s, bn, slice(r0, min(N, r0 + step)), bk=bk)
         a, b, c = quantize_rows(W)
         pw.append(a)
         pz.append(b)
@@ -192,9 +196,10 @@ _LAYER_RE = _re.compile(r"layers\.(\d+)\.")
 class _Calib:
     def __init__(self, d: str):
         self.dir = d
-        self.tokens = int(os.environ.get("VLLM_STRIX_DS41_GPTQ_TOKENS", "16384"))
-        self.per = int(os.environ.get("VLLM_STRIX_DS41_GPTQ_LAYERS_PER_PASS", "4"))
-        self.max_layer = int(os.environ.get("VLLM_STRIX_DS41_GPTQ_MAX_LAYER", "39"))
+        self.tokens = int(os.environ.get("VLLM_STRIX_GPTQ_TOKENS") or os.environ.get("VLLM_STRIX_DS41_GPTQ_TOKENS", "16384"))
+        self.per = int(os.environ.get("VLLM_STRIX_GPTQ_LAYERS_PER_PASS") or os.environ.get("VLLM_STRIX_DS41_GPTQ_LAYERS_PER_PASS", "4"))
+        max_env = os.environ.get("VLLM_STRIX_GPTQ_MAX_LAYER") or os.environ.get("VLLM_STRIX_DS41_GPTQ_MAX_LAYER", "")
+        self.max_layer = int(max_env) if max_env else (_target_num_layers() - 1)
         self.first = 0
         self.H: dict[str, torch.Tensor] = {}
         self.layers: dict[str, tuple] = {}
@@ -219,7 +224,7 @@ class _Calib:
         return self.armed
 
     def observe(self, layer, key: str, x: torch.Tensor, rows: tuple | None = None):
-        if self.first > self.max_layer or x.shape[0] < 64 or torch.cuda.is_current_stream_capturing():
+        if self.first > self.max_layer or x.shape[0] < 64 or x.shape[-1] % GROUP != 0 or torch.cuda.is_current_stream_capturing():
             return
         if not self._is_armed():
             return
@@ -250,9 +255,11 @@ class _Calib:
         t0 = _time.time()
         for key, h in self.H.items():
             layer, rows = self.layers[key]
-            w, s, bn = layer.weight, layer.strix_s, layer.strix_bn
+            w_attr = getattr(layer, "strix_w_attr", "weight")
+            w = getattr(layer, w_attr)
+            s, bn, bk = layer.strix_s, layer.strix_bn, getattr(layer, "strix_bk", 32)
             sl = slice(0, w.shape[0]) if rows is None else slice(*rows)
-            W = fp8_block_to_f32(w, s, bn, sl)
+            W = fp8_block_to_f32(w, s, bn, sl, bk=bk)
             w4, z4, s4 = gptq(W, h)
             torch.save({"w4": w4.cpu(), "z4": z4.cpu(), "s4": s4.cpu(), "rows": rows, "tokens": self.count},
                        os.path.join(self.dir, f"r{r}", f"{key}.pt"))
@@ -276,7 +283,7 @@ _CALIB = None
 
 def calib():
     global _CALIB
-    d = os.environ.get("VLLM_STRIX_DS41_GPTQ_CALIB", "")
+    d = os.environ.get("VLLM_STRIX_GPTQ_CALIB", "") or os.environ.get("VLLM_STRIX_DS41_GPTQ_CALIB", "")
     if not d:
         return None
     if _CALIB is None:
