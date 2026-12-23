@@ -22,6 +22,7 @@ Environment variables:
 from __future__ import annotations
 
 import glob
+import json
 import os
 import shlex
 import socket
@@ -537,26 +538,9 @@ def main() -> int:
                 "--sync-port", str(master_port + 1),
                 "--dir", model_path,
             ]
-            if draft_path and os.path.isabs(draft_path):
+            if draft_path and (prof.get("spec_template") or profile_name == "custom") and os.path.isabs(draft_path):
                 sync_cmd += ["--dir", draft_path]
             subprocess.run(sync_cmd, check=True)
-
-    # Optional built-in MTP auto-enable (e.g. ling31air with manateelazycat/LingSante-3.1-air-VL-MTP-Overlay)
-    extra = os.environ.get("EXTRA_ARGS", "").strip()
-    if prof.get("auto_mtp_k") and "--speculative-config" not in vllm_args and "--speculative-config" not in extra:
-        cfg_path = os.path.join(model_path, "config.json")
-        try:
-            if os.path.isfile(cfg_path):
-                with open(cfg_path) as f:
-                    cfg = json.load(f)
-                n_mtp = cfg.get("num_nextn_predict_layers") or (cfg.get("text_config") or {}).get("num_nextn_predict_layers") or 0
-                if int(n_mtp) >= 1:
-                    vllm_args += [
-                        "--speculative-config",
-                        f'{{"method":"mtp","num_speculative_tokens":{int(prof["auto_mtp_k"])}}}',
-                    ]
-        except Exception:
-            pass
 
         vllm_args += [
             "--distributed-executor-backend", "mp",
@@ -577,7 +561,22 @@ def main() -> int:
         else:
             vllm_args += ["--headless"]
 
+    # Optional built-in MTP auto-enable (e.g. ling31air with manateelazycat/LingSante-3.1-air-VL-MTP-Overlay)
     extra = os.environ.get("EXTRA_ARGS", "").strip()
+    if prof.get("auto_mtp_k") and "--speculative-config" not in vllm_args and "--speculative-config" not in extra:
+        cfg_path = os.path.join(model_path, "config.json")
+        try:
+            if os.path.isfile(cfg_path):
+                with open(cfg_path) as f:
+                    cfg = json.load(f)
+                n_mtp = cfg.get("num_nextn_predict_layers") or (cfg.get("text_config") or {}).get("num_nextn_predict_layers") or 0
+                if int(n_mtp) >= 1:
+                    vllm_args += [
+                        "--speculative-config",
+                        f'{{"method":"mtp","num_speculative_tokens":{int(prof["auto_mtp_k"])}}}',
+                    ]
+        except Exception:
+            pass
     tok_sub = prof.get("tokenizer_subdir")
     if tok_sub and "--tokenizer" not in extra:
         tok_path = os.path.join(model_path, tok_sub)
