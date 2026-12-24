@@ -161,6 +161,13 @@ __device__ inline float from16(std::uint16_t v) {
 
 // smode: 0 per-tensor, 1 per-channel, 2 block (bn x bk).
 // blockIdx.z selects group g in [0, groups): x [M][groups][K], w [groups*N][ldw], out [M][groups*N].
+__device__ inline float e8m0_to_float(std::uint8_t e) {
+  return e == 0u ? 0.f : __uint_as_float(static_cast<std::uint32_t>(e) << 23);
+}
+
+// Per-row GEMV: M tokens (tiled by MT), N rows, K columns.
+// smode: 0 = per-tensor f32, 1 = per-channel f32, 2 = block f32 [N/bn, K/bk],
+//        3 = MXFP8 uint8 E8M0 [N, K/32] (bn=1, bk=32, scale ptr cast to const uint8_t*).
 template <int FMT, bool BF, int MT, int LPR>
 __global__ __launch_bounds__(kThreads) void w8_gemv_kernel(const std::uint16_t* __restrict__ x, std::int64_t x_stride,
                                                           const std::uint8_t* __restrict__ w,
@@ -181,11 +188,14 @@ __global__ __launch_bounds__(kThreads) void w8_gemv_kernel(const std::uint16_t* 
   for (int m = 0; m < MT; ++m) acc[m] = 0.f;
   if (n < N) {
     const std::uint8_t* wr = w + static_cast<std::int64_t>(gn) * ldw;
-    const int kblocks = (K + bk - 1) / bk;
+    const int kblocks = (smode == 3) ? (K >> 5) : ((K + bk - 1) / bk);
     const float* srow = smode == 2 ? scale + static_cast<std::int64_t>(gn / bn) * kblocks : nullptr;
+    const std::uint8_t* erow =
+        smode == 3 ? reinterpret_cast<const std::uint8_t*>(scale) + static_cast<std::int64_t>(gn) * kblocks : nullptr;
     const std::int64_t x_goff = static_cast<std::int64_t>(g) * K;
     const std::uint16_t* xbase = x + static_cast<std::int64_t>(m0) * x_stride + x_goff;
     const bool full_m = (mcount == MT);
+    const bool blk_mode = (smode == 2 || smode == 3);
     constexpr int INF = (MT >= 4) ? 2 : kInflight;
     for (int kb = lane * kKPerLane; kb < K; kb += kstep * INF) {
       uint4 wv[INF];
@@ -202,19 +212,21 @@ __global__ __launch_bounds__(kThreads) void w8_gemv_kernel(const std::uint16_t* 
           std::uint32_t wp[8];
           decode16<FMT, BF>(wv[u], wp);
           // Block scales get the widening fold applied here, so partial sums stay normal floats.
-          const float bs = smode == 2 ? srow[k0 / bk] * fold<FMT, BF>() : 1.f;
+          const float bs = smode == 3 ? (e8m0_to_float(erow[k0 >> 5]) * fold<FMT, BF>())
+                         : smode == 2 ? (srow[k0 / bk] * fold<FMT, BF>())
+                                      : 1.f;
           if (full_m) {
 #pragma unroll
             for (int m = 0; m < MT; ++m) {
               const float d = dot16_decoded<FMT, BF>(wp, xbase + static_cast<std::int64_t>(m) * x_stride + k0);
-              acc[m] += smode == 2 ? bs * d : d;
+              acc[m] += blk_mode ? bs * d : d;
             }
           } else {
 #pragma unroll
             for (int m = 0; m < MT; ++m) {
               if (m >= mcount) break;
               const float d = dot16_decoded<FMT, BF>(wp, xbase + static_cast<std::int64_t>(m) * x_stride + k0);
-              acc[m] += smode == 2 ? bs * d : d;
+              acc[m] += blk_mode ? bs * d : d;
             }
           }
         }
@@ -227,7 +239,7 @@ __global__ __launch_bounds__(kThreads) void w8_gemv_kernel(const std::uint16_t* 
     for (int o = 1; o < LPR; o <<= 1) acc[m] += __shfl_xor(acc[m], o, LPR);
   }
   if (n < N && lane == 0) {
-    float s = smode == 2 ? 1.f : fold<FMT, BF>();
+    float s = (smode == 2 || smode == 3) ? 1.f : fold<FMT, BF>();
     if (smode == 0) s *= scale[0];
     else if (smode == 1) s *= scale[gn];
     const float b = bias ? from16<BF>(bias[gn]) : 0.f;
@@ -249,6 +261,7 @@ __global__ __launch_bounds__(kThreads) void w8_dequant16_kernel(const std::uint8
   const uint4 wv = load_nt(w + static_cast<std::int64_t>(n) * ldw + k0);
   const float s = smode == 0 ? scale[0]
                   : smode == 1 ? scale[n]
+                  : smode == 3 ? e8m0_to_float(reinterpret_cast<const std::uint8_t*>(scale)[static_cast<std::int64_t>(n) * (K >> 5) + (k0 >> 5)])
                                : scale[static_cast<std::int64_t>(n / bn) * ((K + bk - 1) / bk) + k0 / bk];
   const float sf = (FMT == 0) ? (s * 256.f) : s;
   const std::uint32_t ws[4] = {wv.x, wv.y, wv.z, wv.w};
@@ -286,7 +299,10 @@ __global__ __launch_bounds__(kThreads) void w8_dequant_kernel(const std::uint8_t
   if (n >= N) return;
   const int k0 = static_cast<int>(idx % per_row) * 4;
   const std::uint32_t wv = *reinterpret_cast<const std::uint32_t*>(w + n * ldw + k0);
-  float s = smode == 0 ? scale[0] : smode == 1 ? scale[n] : scale[(n / bn) * ((K + bk - 1) / bk) + k0 / bk];
+  float s = smode == 0 ? scale[0]
+          : smode == 1 ? scale[n]
+          : smode == 3 ? e8m0_to_float(reinterpret_cast<const std::uint8_t*>(scale)[n * (K >> 5) + (k0 >> 5)])
+                       : scale[(n / bn) * ((K + bk - 1) / bk) + k0 / bk];
   std::uint16_t vals[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {

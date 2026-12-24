@@ -189,9 +189,64 @@ def _patch_qwen3_moe() -> None:
     cls.__init__, cls.forward, cls._strix_ar_rms = __init__, forward, True
 
 
+def _patch_fused_allreduce_rms_norm() -> None:
+    """Route eager vLLM fused_allreduce_rms_norm (DeepseekV32 / GlmLoop) to strix::ar_add_rmsnorm."""
+    import sys
+
+    try:
+        from vllm.models.common.ops import fused_allreduce_rms_norm as farm
+    except ImportError:
+        return
+    if not getattr(farm.fused_allreduce_rms_norm, "_strix_ar_rms", False):
+        from functools import wraps
+
+        orig = farm.fused_allreduce_rms_norm
+        max_bytes = int(os.environ.get("VLLM_STRIX_USB4_AR_RMS_MAX", "262144"))
+
+        @wraps(orig)
+        def _fused_ar_rms_strix(hidden_states: torch.Tensor, residual: torch.Tensor | None, norm):
+            if (
+                residual is not None
+                and hidden_states.dtype in _DT
+                and residual.dtype == hidden_states.dtype
+                and norm.weight.dtype == hidden_states.dtype
+                and hidden_states.numel() * hidden_states.element_size() <= max_bytes
+                and hidden_states.shape[-1] <= 8192
+                and _channel() is not None
+            ):
+                from vllm.distributed import get_tensor_model_parallel_world_size
+
+                if get_tensor_model_parallel_world_size() > 1:
+                    from vllm.logger import init_logger
+
+                    init_logger("vllm.strix.arfuse").info_once(
+                        "strix AR+RMSNorm eager fused_allreduce_rms_norm active (shape=%s, bytes=%d)",
+                        tuple(hidden_states.shape),
+                        hidden_states.numel() * hidden_states.element_size(),
+                    )
+                    return torch.ops.strix.ar_add_rmsnorm(
+                        hidden_states, residual, norm.weight, float(norm.variance_epsilon)
+                    )
+            return orig(hidden_states, residual, norm)
+
+        _fused_ar_rms_strix._strix_ar_rms = True  # type: ignore[attr-defined]
+        farm.fused_allreduce_rms_norm = _fused_ar_rms_strix
+
+    # Always refresh already-imported module bindings in ROCm eager models.
+    fn = farm.fused_allreduce_rms_norm
+    for mod_name in (
+        "vllm.models.deepseek_v32.amd.model",
+        "vllm.models.glm_loop.amd.model",
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is not None and hasattr(mod, "fused_allreduce_rms_norm"):
+            mod.fused_allreduce_rms_norm = fn
+
+
 def register() -> None:
     if os.environ.get("VLLM_STRIX_AR_RMS", "1") != "1":
         return
     _register_op()
     _patch_pass_manager()
     _patch_qwen3_moe()
+    _patch_fused_allreduce_rms_norm()

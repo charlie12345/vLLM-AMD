@@ -18,21 +18,27 @@ def load_trace(path: str) -> dict:
 
 def categorize(name: str) -> str:
     n = name.lower()
-    if "moe_mx" in n or "moe_wmma" in n or "clamped_relu2" in n or "moe_combine" in n or "moe_align" in n or "sigmoid_bias_topk" in n:
-        return "MoE (MXFP4/router)"
+    if "moe_w3" in n or "w3_gate" in n or "w3_down" in n:
+        return "MoE (NK3 w3)"
+    if "moe_mx" in n or "mxfp4" in n:
+        return "MoE (MXFP4)"
+    if "moe_wmma" in n:
+        return "MoE (WMMA prefill)"
+    if "clamped_relu2" in n or "moe_combine" in n or "moe_align" in n or "sigmoid_bias_topk" in n or "topk_softmax" in n or "grouped_topk" in n:
+        return "MoE (router/align)"
     if "w8_gemv" in n or "w8_dequant" in n or "w8_i8_wmma" in n or "w4_gemv" in n or "w4_g128" in n:
         return "Strix W8/W4 linear"
-    if "allreduce" in n or "usb4" in n or "tbstream" in n or "ring" in n:
+    if "allreduce" in n or "usb4" in n or "tbstream" in n or "ring" in n or "finish_sum" in n or "finish_copy" in n:
         return "USB4 AllReduce"
-    if "wide_read" in n or "wide_residual" in n or "rms_norm" in n or "layernorm" in n:
-        return "WideRes / Norms"
+    if "wide_read" in n or "wide_residual" in n or "rms_norm" in n or "layernorm" in n or "fused_norm_rope" in n or "fused_q" in n:
+        return "Norms / FusedRoPE"
     if "gated_delta" in n or "conv1d" in n or "chunk_" in n or "fused_recurrent" in n or "log_decay" in n or "gdp" in n:
         return "GDP LinearAttn"
-    if "sparse_mqa" in n or "fp8_gather" in n or "write_fp8" in n or "mqa" in n:
-        return "Sparse MQA"
+    if "sparse_mla" in n or "merge_attn" in n or "compact" in n or "pack_valid" in n or "logical_to_global" in n or "sparse_mqa" in n or "fp8_gather" in n or "write_fp8" in n or "mqa" in n:
+        return "Sparse MLA / CSR"
     if "indexer" in n or "topk" in n:
         return "DSA Indexer"
-    if "gemm" in n or "cijk" in n or "cublas" in n or "hipblas" in n or "rocblas" in n or "tensile" in n or "gemv" in n:
+    if "gemm" in n or "cijk" in n or "cublas" in n or "hipblas" in n or "rocblas" in n or "tensile" in n or "gemv" in n or "bmm" in n:
         return "hipBLASLt BF16 GEMM"
     if "copy" in n or "memcpy" in n or "cat" in n or "elementwise" in n or "vectorized" in n or "index" in n:
         return "Elementwise / Copy"

@@ -456,9 +456,10 @@ def _patch_mtp_draft_head_and_argmax() -> None:
         orig_sample = base_spec.DraftModelSpeculator.sample_draft
         if not getattr(orig_sample, "_strix_m5_argmax", False):
             @wraps(orig_sample)
-            def _sample_draft_m5(self, hidden_states, sample_src_positions, idx_mapping, temperature, seeds, draft_step, draft_logits, spec_step_idx=0, num_steps=1):
+            def _sample_draft_m5(self, hidden_states, sample_src_positions, idx_mapping, temperature, seeds, draft_step, draft_logits, spec_step_idx=0, num_steps=1, **kwargs):
                 if (
                     draft_logits is None
+                    and not kwargs.get("logits_as_input")
                     and getattr(self, "acceptance_estimator", None) is None
                     and type(getattr(self, "model", None)).__name__ == "Mistral5MTP"
                     and getattr(getattr(self.model, "lm_head", None), "tp_size", 1) > 1
@@ -466,7 +467,7 @@ def _patch_mtp_draft_head_and_argmax() -> None:
                     return self.model.get_top_tokens(hidden_states)
                 return orig_sample(
                     self, hidden_states, sample_src_positions, idx_mapping, temperature, seeds,
-                    draft_step, draft_logits, spec_step_idx, num_steps,
+                    draft_step, draft_logits, spec_step_idx, num_steps, **kwargs,
                 )
 
             _sample_draft_m5._strix_m5_argmax = True  # type: ignore[attr-defined]

@@ -4,7 +4,7 @@
 # OpenAI API on 127.0.0.1:8080 (the port hermes-model-tunnel forwards to amd-halo:18090), 262K context,
 # prefix caching, Qwen3 tool calls, EAGLE3 k=1. Production Inkling must be down (held by the
 # inkling-pair-abl 99-hold drop-in while this runs).
-#   serve_hermes.sh up [w4|dwq|ds41|ds41-1214|hy4|glm53|glm53reap|qwen38|qwen4|qwen4bf16|qwen4abl|glimmer15|ernie55|ling31|ling31air|kimi31reap]
+#   serve_hermes.sh up [w4|dwq|ds41|ds41-1214|hy4|hy41|glm53|glm53reap|glm54|glm54fitq|qwen38|qwen4|qwen4bf16|qwen4abl|glimmer15|nemochonk|ernie55|ling31|ling31air|kimi31reap]
 #   serve_hermes.sh down
 set -uo pipefail
 cd /home/caf/vllm-strix
@@ -14,9 +14,13 @@ EAGLE=/home/caf/models/Qwen3-235B-A22B-Instruct-2507-eagle3
 DS41=/home/caf/models/DeepSeek-V4.1-Flash-1214-strix
 DS41_DSPARK=/home/caf/models/DeepSeek-V4.1-Flash-1214-dspark
 HY4=/home/caf/models/Hy4-flash-FP8
+HY41=/home/caf/models/Hy4.1-flash-INT4
 GLM53=/home/caf/models/GLM-5.3-Flash-NVFP4
 GLM53REAP=/home/caf/models/GLM-5.3-REAP25-MLX-4bit
 GLM53REAP_DSPARK=/home/caf/models/GLM-5.3-DSpark
+GLM54=/home/caf/models/GLM-5.4-strix
+GLM54_FITQ=/home/caf/models/GLM-5.4-FITQ
+GLM54_DFLASH2=/home/caf/models/GLM-5.4-DFlash2
 QWEN38=/home/caf/models/Qwen3.8-Flash-Next-FP8
 QWEN4=/home/caf/models/Qwen4-35B-A3B-NVFP4
 QWEN4_BF16=/home/caf/models/Qwen4-35B-A3B
@@ -103,6 +107,43 @@ case "${1:-}" in
       HY4_SPEC_K=${HY4_SPEC_K:-5}
       [ "$HY4_SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"dfly\",\"num_speculative_tokens\":$HY4_SPEC_K}'"
       [ -n "${HY4_EXTRA_ARGS:-}" ] && ARGS="$ARGS $HY4_EXTRA_ARGS"
+    elif [ "$variant" = hy41 ]; then
+      if [ ! -f "$HY41/.strix_remote.json" ]; then
+        mount_ro "$HY41" || { log "sshfs mount (hy41) failed"; exit 1; }
+      fi
+      NAME=hy4.1-flash-strix
+      export VPY=/home/caf/vllm-main-venv/bin/python
+      export VLLM_STRIX_HY4FLASH=1
+      export VLLM_STRIX_USB4_LOAD=${HY41_USB4_LOAD:-1}
+      export VLLM_STRIX_LOAD_CLONE=0
+      export VLLM_STRIX_LMHEAD_W8=${HY41_LMHEAD_W8:-1}
+      export VLLM_STRIX_HY41_DENSE_W8=${HY41_DENSE_W8:-1}
+      export VLLM_STRIX_HY41_DFLY_W4=${HY41_DFLY_W4:-0}
+      export VLLM_STRIX_HY41_DFLY_W8=${HY41_DFLY_W8:-1}
+      export VLLM_STRIX_VLLM_C_RMSNORM=${HY41_VLLM_C_RMSNORM:-1}
+      export VLLM_STRIX_USB4_FUSED_MAX=${HY41_USB4_FUSED_MAX:-49152}
+      export VLLM_STRIX_W8_PAD=${HY41_W8_PAD:-1}
+      export VLLM_STRIX_W4_DEDUP=${HY41_W4_DEDUP:-1}
+      export VLLM_STRIX_MOE_GU_LPR=${HY41_GU_LPR:-16}
+      export VLLM_STRIX_MOE_WMMA_CFG=${HY41_MOE_CFG:--1}
+      export VLLM_STRIX_PREFILL_AR_PIPE=${HY41_PREFILL_PIPE:-1}
+      export VLLM_STRIX_ADAPT_FIX=${HY41_ADAPT_FIX:-1}
+      export VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN=${HY41_ADAPT_CTX:-2048}
+      export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=${HY41_INDEXER_LOGITS_MB:-256}
+      export PYTORCH_HIP_ALLOC_CONF=${HY41_HIP_ALLOC_CONF:-expandable_segments:True}
+      MODEL=$HY41
+      ARGS="--served-model-name $NAME --dtype bfloat16 --kv-cache-dtype bfloat16 \
+--max-model-len ${HY41_MAXLEN:-262144} --max-num-seqs ${HY41_MAXSEQS:-2} --max-num-batched-tokens ${HY41_MNBT:-8192} \
+--kv-cache-memory-bytes ${HY41_KV_BYTES:-17179869184} \
+--limit-mm-per-prompt '{\"image\":${HY41_IMAGES:-16},\"video\":0}' --mm-encoder-attn-backend ${HY41_MM_ATTN:-TRITON_ATTN} --safetensors-load-strategy ${HY41_LOAD_STRAT:-eager} \
+--enable-auto-tool-choice --tool-call-parser hy_v4 --reasoning-parser hy_v4 --distributed-timeout-seconds 7200"
+      HY41_SPEC_K=${HY41_SPEC_K:-7}
+      if [ "$HY41_SPEC_K" != 0 ]; then
+        HY41_ADAPT=${HY41_ADAPTIVE_VER:-true}
+        ARGS="$ARGS --speculative-config '{\"method\":\"dfly\",\"num_speculative_tokens\":$HY41_SPEC_K,\"enable_adaptive_verification\":$HY41_ADAPT}'"
+      fi
+      [ -n "${HY41_PROF_DIR:-}" ] && ARGS="$ARGS --profiler-config '{\"profiler\":\"torch\",\"torch_profiler_dir\":\"$HY41_PROF_DIR\",\"torch_profiler_with_stack\":false,\"torch_profiler_activities\":[\"CUDA\"]}'"
+      [ -n "${HY41_EXTRA_ARGS:-}" ] && ARGS="$ARGS $HY41_EXTRA_ARGS"
     elif [ "$variant" = glm53 ]; then
       mount_ro "$GLM53" || { log "sshfs mount (glm53) failed"; exit 1; }
       NAME=glm-5.3-flash-strix
@@ -442,6 +483,65 @@ case "${1:-}" in
       [ "$NEMOCHONK_SPEC_K" != 0 ] && ARGS="$ARGS --speculative-config '{\"method\":\"mtp\",\"num_speculative_tokens\":$NEMOCHONK_SPEC_K}'"
       [ -n "${NEMOCHONK_PROF_DIR:-}" ] && ARGS="$ARGS --profiler-config '{\"profiler\":\"torch\",\"torch_profiler_dir\":\"$NEMOCHONK_PROF_DIR\",\"torch_profiler_with_stack\":false,\"torch_profiler_activities\":[\"CUDA\"]}'"
       [ -n "${NEMOCHONK_EXTRA_ARGS:-}" ] && ARGS="$ARGS $NEMOCHONK_EXTRA_ARGS"
+    elif [ "$variant" = glm54 ] || [ "$variant" = glm54fitq ]; then
+      if [ "$variant" = glm54fitq ]; then
+        NAME=${GLM54FITQ_NAME:-glm-5.4-fitq-strix}
+        MODEL=$GLM54_FITQ
+        GLM54_DENSE4=${GLM54FITQ_DENSE4:-0}
+        GLM54_KV_BYTES=${GLM54FITQ_KV_BYTES:-34359738368}
+        GLM54_MAXLEN=${GLM54FITQ_MAXLEN:-262144}
+        GLM54_R0_GUARD=${GLM54FITQ_R0_GUARD:-8.0}
+        GLM54_R1_GUARD=${GLM54FITQ_R1_GUARD:-6.0}
+      else
+        NAME=${GLM54_NAME:-glm-5.4-strix}
+        MODEL=$GLM54
+      fi
+      export VPY=/home/caf/vllm-main-venv/bin/python
+      export VLLM_ROCM_USE_AITER=0
+      export VLLM_STRIX_USB4_LOAD=0
+      export VLLM_STRIX_LOAD_CLONE=0
+      export VLLM_STRIX_LMHEAD_W8=${GLM54_LMHEAD_W8:-1}
+      export VLLM_STRIX_W8_PAD=${GLM54_W8_PAD:-1}
+      export VLLM_STRIX_W4_PAD=${GLM54_W4_PAD:-1}
+      export VLLM_STRIX_MOE_SPLIT=${GLM54_MOE_SPLIT:-1}
+      export VLLM_STRIX_QWEN4_DENSE_W8=${GLM54_DRAFT_W8:-1}
+      export VLLM_STRIX_W3_DEDUP=${GLM54_W3_DEDUP:-1}
+      export VLLM_STRIX_W3_MAX_T=${GLM54_W3_MAX_T:-12}
+      export VLLM_STRIX_MX_MAX_T=${GLM54_MX_MAX_T:-8}
+      export VLLM_STRIX_USB4_AR_RMS_MAX=${GLM54_AR_RMS_MAX:-262144}
+      export VLLM_STRIX_GATE_PAD=${GLM54_GATE_PAD:-1}
+      export VLLM_STRIX_FAST_TOPK=${GLM54_FAST_TOPK:-1}
+      export VLLM_STRIX_ADAPT_FIX=${GLM54_ADAPT_FIX:-1}
+      export VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN=${GLM54_ADAPT_CTX:-2048}
+      if [ "${GLM54_DENSE4:-gptq}" = gptq ]; then
+        export VLLM_STRIX_GLM54_DENSE4=gptq:/home/caf/vllm-strix/bench/glm54/gptq
+      elif [ -n "${GLM54_DENSE4:-}" ] && [ "${GLM54_DENSE4:-}" != 0 ]; then
+        export VLLM_STRIX_GLM54_DENSE4=$GLM54_DENSE4
+      fi
+      [ -n "${GLM54_DENSE4_SKIP:-}" ] && export VLLM_STRIX_GLM54_DENSE4_SKIP=$GLM54_DENSE4_SKIP
+      [ -n "${GLM54_GPTQ_CALIB:-}" ] && export VLLM_STRIX_GLM54_GPTQ_CALIB=$GLM54_GPTQ_CALIB
+      [ -n "${GLM54_GPTQ_TOKENS:-}" ] && export VLLM_STRIX_GPTQ_TOKENS=$GLM54_GPTQ_TOKENS
+      [ -n "${GLM54_GPTQ_LAYERS_PER_PASS:-}" ] && export VLLM_STRIX_GPTQ_LAYERS_PER_PASS=$GLM54_GPTQ_LAYERS_PER_PASS
+      export VLLM_STRIX_DEFAULT_ATTN=TRITON_ATTN
+      export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=${GLM54_INDEXER_LOGITS_MB:-128}
+      export PYTORCH_HIP_ALLOC_CONF=${GLM54_HIP_ALLOC_CONF:-expandable_segments:True}
+      export R0_MEM_GUARD_MIN_GIB=${GLM54_R0_GUARD:-5.0}
+      export R1_MEM_GUARD_MIN_GIB=${GLM54_R1_GUARD:-4.5}
+      ARGS="--served-model-name $NAME --dtype bfloat16 --kv-cache-dtype ${GLM54_KV_DTYPE:-bfloat16} \
+--language-model-only --max-model-len ${GLM54_MAXLEN:-131072} --max-num-seqs ${GLM54_MAXSEQS:-1} \
+--max-num-batched-tokens ${GLM54_MNBT:-2048} --kv-cache-memory-bytes ${GLM54_KV_BYTES:-17448304640} \
+--attention-backend ROCM_AITER_MLA_SPARSE --safetensors-load-strategy ${GLM54_LOAD_STRAT:-lazy} \
+--compilation-config '{\"custom_ops\":[\"none\",\"+rms_norm\",\"+fused_add_rms_norm\",\"+sparse_attn_indexer\"]}' \
+--default-chat-template-kwargs '{\"reasoning_effort\":\"${GLM54_EFFORT:-low}\"}' \
+--override-generation-config '{\"temperature\":${GLM54_TEMP:-0.6},\"top_p\":${GLM54_TOP_P:-0.95}}' \
+--enable-auto-tool-choice --tool-call-parser glm47 --reasoning-parser glm47 --distributed-timeout-seconds 7200"
+      GLM54_SPEC_K=${GLM54_SPEC_K:-7}
+      if [ "$GLM54_SPEC_K" != 0 ] && [ -d "$GLM54_DFLASH2" ]; then
+        GLM54_ADAPT=${GLM54_ADAPTIVE_VER:-true}
+        ARGS="$ARGS --speculative-config '{\"method\":\"dflash\",\"model\":\"$GLM54_DFLASH2\",\"num_speculative_tokens\":$GLM54_SPEC_K,\"enable_adaptive_verification\":$GLM54_ADAPT}'"
+      fi
+      [ -n "${GLM54_PROF_DIR:-}" ] && ARGS="$ARGS --profiler-config '{\"profiler\":\"torch\",\"torch_profiler_dir\":\"$GLM54_PROF_DIR\",\"torch_profiler_with_stack\":false,\"torch_profiler_activities\":[\"CUDA\"]}'"
+      [ -n "${GLM54_EXTRA_ARGS:-}" ] && ARGS="$ARGS $GLM54_EXTRA_ARGS"
     else
       mount_ro "$AWQ" || { log "sshfs mount failed"; exit 1; }
       export VLLM_STRIX_MOE_SPLIT=1
@@ -458,8 +558,9 @@ case "${1:-}" in
     scripts/strix_pair.sh up $MODEL $ARGS
     # memory watchdog while loading (a load once grew GPU memory until the OOM killer hit Firefox)
     min_mem=30
-    [ "$variant" = ds41 ] || [ "$variant" = ds41-1214 ] || [ "$variant" = hy4 ] || [ "$variant" = ling31 ] && min_mem=${DS41_MIN_MEM:-${LING31_MIN_MEM:-12}}
+    [ "$variant" = ds41 ] || [ "$variant" = ds41-1214 ] || [ "$variant" = hy4 ] || [ "$variant" = hy41 ] || [ "$variant" = ling31 ] && min_mem=${DS41_MIN_MEM:-${LING31_MIN_MEM:-12}}
     [ "$variant" = glm53reap ] && min_mem=${GLM53REAP_MIN_MEM:-4}
+    [ "$variant" = glm54 ] || [ "$variant" = glm54fitq ] && min_mem=${GLM54_MIN_MEM:-3}
     [ "$variant" = kimi31reap ] && min_mem=${KIMI31REAP_MIN_MEM:-8}
     for i in $(seq 3600); do
       if curl -sf localhost:8080/health >/dev/null; then
@@ -480,5 +581,5 @@ case "${1:-}" in
     TAG=serve LOGDIR=$LOGDIR scripts/strix_pair.sh down
     log "stopped"
     ;;
-  *) echo "usage: $0 up [w4|dwq|ds41|ds41-1214|hy4|glm53|glm53reap|qwen38|qwen4|qwen4bf16|qwen4abl|glimmer15|nemochonk|ernie55|ling31|ling31air|kimi31reap] | down"; exit 2 ;;
+  *) echo "usage: $0 up [w4|dwq|ds41|ds41-1214|hy4|hy41|glm53|glm53reap|glm54|glm54fitq|qwen38|qwen4|qwen4bf16|qwen4abl|glimmer15|nemochonk|ernie55|ling31|ling31air|kimi31reap] | down"; exit 2 ;;
 esac

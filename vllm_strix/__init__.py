@@ -84,6 +84,12 @@ def register_general() -> None:
     from vllm_strix import nemochonk
 
     nemochonk.register()
+    from vllm_strix import glm54
+
+    glm54.register()
+    from vllm_strix import fitq
+
+    fitq.register()
 
 
 def _patch_distributed_timeout() -> None:

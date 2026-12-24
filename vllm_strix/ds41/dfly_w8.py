@@ -164,7 +164,9 @@ def _patch_dfly_sharded_argmax() -> None:
     log = init_logger("vllm.strix.ds41")
     orig_sample = HYV4DFlySpeculator._sample_step
 
-    def _sample_step(self, step: int, hidden: torch.Tensor) -> torch.Tensor:
+    def _sample_step(self, step: int, hidden: torch.Tensor, **kwargs) -> torch.Tensor:
+        if kwargs.get("logits_as_input") or getattr(self, "use_logit_correction", False):
+            return orig_sample(self, step, hidden, **kwargs)
         lm_head = getattr(self.model, "lm_head", None)
         lp = getattr(self.model, "logits_processor", None)
         if (self.draft_logits is None and lm_head is not None and lp is not None
@@ -187,7 +189,7 @@ def _patch_dfly_sharded_argmax() -> None:
                 g_idxs = gathered[..., 1]
                 best = g_vals.argmax(dim=0)
                 return g_idxs[best, torch.arange(B, device=hidden.device)].to(torch.int64)
-        return orig_sample(self, step, hidden)
+        return orig_sample(self, step, hidden, **kwargs)
 
     _sample_step._strix_sharded = True
     HYV4DFlySpeculator._sample_step = _sample_step

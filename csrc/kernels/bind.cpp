@@ -6,6 +6,12 @@
 namespace py = pybind11;
 
 namespace strix_kernels {
+void mla_mha_prefill_256_bf16(const std::uint16_t* q, std::int64_t q_tok, std::int64_t q_head,
+                              const std::uint16_t* kv_b, std::int64_t kv_tok, std::int64_t kv_head,
+                              const std::uint16_t* k_pe, std::int64_t kpe_tok,
+                              const float* sinks,
+                              std::uint16_t* out, std::int64_t o_tok, std::int64_t o_head,
+                              int qlen, int klen, int H, int ctx_len, int window, float scale, hipStream_t s);
 namespace {
 template <typename T>
 T* P(std::uintptr_t p) { return reinterpret_cast<T*>(p); }
@@ -49,7 +55,8 @@ void bind(py::module_& m) {
          std::uintptr_t expert_map, int T, int top_k, std::uintptr_t w13, std::uintptr_t s13, std::uintptr_t z13,
          std::uintptr_t w2, std::uintptr_t s2, std::uintptr_t z2, int zmode, std::uintptr_t inter, std::uintptr_t out,
          std::int64_t out_stride, int I, int H, int G, int act, bool bf16, std::uintptr_t stream, std::uintptr_t logits,
-         int logits_f32, int E, int renorm, std::uintptr_t ids_out, std::uintptr_t w_out, std::uintptr_t down_part) {
+         int logits_f32, int E, int renorm, std::uintptr_t ids_out, std::uintptr_t w_out, std::uintptr_t down_part,
+         float swiglu_limit) {
         MoeW4 a;
         a.x = P<const std::uint16_t>(x);
         a.x_stride = x_stride;
@@ -74,6 +81,7 @@ void bind(py::module_& m) {
         a.G = G;
         a.act = act;
         a.bf16 = bf16;
+        a.swiglu_limit = swiglu_limit;
         a.logits = reinterpret_cast<const void*>(logits);
         a.logits_f32 = logits_f32;
         a.E = E;
@@ -90,7 +98,7 @@ void bind(py::module_& m) {
       pybind11::arg("I"), pybind11::arg("H"), pybind11::arg("G"), pybind11::arg("act"), pybind11::arg("bf16"),
       pybind11::arg("stream"), pybind11::arg("logits") = 0, pybind11::arg("logits_f32") = 0, pybind11::arg("E") = 0,
       pybind11::arg("renorm") = 0, pybind11::arg("ids_out") = 0, pybind11::arg("w_out") = 0,
-      pybind11::arg("down_part") = 0);
+      pybind11::arg("down_part") = 0, pybind11::arg("swiglu_limit") = 0.0f);
   m.def(
       "w4_dequant",
       [](std::uintptr_t w, std::uintptr_t scales, std::uintptr_t zeros, int zmode, std::uintptr_t out, int N, int K,
@@ -473,10 +481,14 @@ void bind(py::module_& m) {
                      std::uintptr_t expert_map, int T, int top_k, std::uintptr_t lo13, std::uintptr_t hi13,
                      std::uintptr_t s13, std::uintptr_t z13, std::uintptr_t lo2, std::uintptr_t hi2, std::uintptr_t s2,
                      std::uintptr_t z2, std::uintptr_t inter, std::uintptr_t out, std::int64_t out_stride, int I, int H,
-                     int G, bool bf16, std::uintptr_t stream, std::uintptr_t b13, std::uintptr_t b2) {
+                     int G, bool bf16, std::uintptr_t stream, std::uintptr_t b13, std::uintptr_t b2,
+                     std::uintptr_t down_part, std::uintptr_t x_gsum, std::uintptr_t inter_gsum) {
     MoeW3 a;
     a.b13 = P<const std::uint16_t>(b13);
     a.b2 = P<const std::uint16_t>(b2);
+    a.down_part = P<float>(down_part);
+    a.x_gsum = P<float>(x_gsum);
+    a.inter_gsum = P<float>(inter_gsum);
     a.x = P<const std::uint16_t>(x);
     a.x_stride = x_stride;
     a.topk_ids = P<const std::int32_t>(topk_ids);
@@ -505,7 +517,8 @@ void bind(py::module_& m) {
      pybind11::arg("hi13"), pybind11::arg("s13"), pybind11::arg("z13"), pybind11::arg("lo2"), pybind11::arg("hi2"),
      pybind11::arg("s2"), pybind11::arg("z2"), pybind11::arg("inter"), pybind11::arg("out"), pybind11::arg("out_stride"),
      pybind11::arg("I"), pybind11::arg("H"), pybind11::arg("G"), pybind11::arg("bf16"), pybind11::arg("stream"),
-     pybind11::arg("b13") = 0, pybind11::arg("b2") = 0);
+     pybind11::arg("b13") = 0, pybind11::arg("b2") = 0, pybind11::arg("down_part") = 0,
+     pybind11::arg("x_gsum") = 0, pybind11::arg("inter_gsum") = 0);
   m.def("w4_tune", [](int variant, std::uintptr_t x, std::uintptr_t w, std::uintptr_t s, std::uintptr_t z, std::uintptr_t out,
                       int N, int K, int G, std::uintptr_t stream) {
     w4_tune(variant, P<const std::uint16_t>(x), P<const std::uint8_t>(w), P<const std::uint16_t>(s),
@@ -562,6 +575,20 @@ void bind(py::module_& m) {
      pybind11::arg("w_bf16"), pybind11::arg("M"), pybind11::arg("N"), pybind11::arg("K"), pybind11::arg("splits"),
      pybind11::arg("partial"), pybind11::arg("out"), pybind11::arg("out_stride"), pybind11::arg("out_bf16"),
      pybind11::arg("stream"), pybind11::arg("ldw") = 0);
+  m.def("sigmoid_bias_topk",
+        [](std::uintptr_t logits, std::int64_t logits_stride, bool logits_bf16, std::uintptr_t bias, bool bias_bf16,
+           std::uintptr_t is_padding, std::uintptr_t topk_weights, std::uintptr_t topk_ids, int T, int E, int top_k,
+           bool renormalize, float scale, std::uintptr_t stream) {
+          sigmoid_bias_topk(reinterpret_cast<const void*>(logits), logits_stride, logits_bf16,
+                            reinterpret_cast<const void*>(bias), bias_bf16, P<const std::uint8_t>(is_padding),
+                            P<float>(topk_weights), P<std::int32_t>(topk_ids), T, E, top_k, renormalize, scale,
+                            S(stream));
+        },
+        "Fused 1-wave-per-token sigmoid + bias + top-k + renorm + padding mask router for E <= 512, top_k <= 16.",
+        pybind11::arg("logits"), pybind11::arg("logits_stride"), pybind11::arg("logits_bf16"), pybind11::arg("bias"),
+        pybind11::arg("bias_bf16"), pybind11::arg("is_padding"), pybind11::arg("topk_weights"),
+        pybind11::arg("topk_ids"), pybind11::arg("T"), pybind11::arg("E"), pybind11::arg("top_k"),
+        pybind11::arg("renormalize"), pybind11::arg("scale"), pybind11::arg("stream"));
   m.def("mhc_seam", [](std::uintptr_t res, std::uintptr_t sub, std::uintptr_t post_prev, std::uintptr_t comb_prev,
                        std::uintptr_t res_out, std::uintptr_t fn, std::uintptr_t pre_mix, std::uintptr_t li_out,
                        std::uintptr_t part, std::uintptr_t hc_scale, std::uintptr_t hc_base, std::uintptr_t post_out,
@@ -672,6 +699,29 @@ void bind(py::module_& m) {
      pybind11::arg("num_splits"), pybind11::arg("out"), pybind11::arg("o_tok"), pybind11::arg("o_head"),
      pybind11::arg("lse"), pybind11::arg("lse_tok"), pybind11::arg("part_o"), pybind11::arg("part_m"),
      pybind11::arg("part_l"), pybind11::arg("stream"), pybind11::arg("rope_dim") = 64);
+  m.def(
+      "mla_mha_prefill_256_bf16",
+      [](std::uintptr_t q, std::int64_t q_tok, std::int64_t q_head,
+         std::uintptr_t kv_b, std::int64_t kv_tok, std::int64_t kv_head,
+         std::uintptr_t k_pe, std::int64_t kpe_tok, std::uintptr_t sinks,
+         std::uintptr_t out, std::int64_t o_tok, std::int64_t o_head,
+         int qlen, int klen, int H, int ctx_len, int window, float scale, std::uintptr_t stream) {
+        mla_mha_prefill_256_bf16(
+            P<const std::uint16_t>(q), q_tok, q_head,
+            P<const std::uint16_t>(kv_b), kv_tok, kv_head,
+            P<const std::uint16_t>(k_pe), kpe_tok,
+            P<const float>(sinks),
+            P<std::uint16_t>(out), o_tok, o_head,
+            qlen, klen, H, ctx_len, window, scale, S(stream));
+      },
+      "Zero-spill WMMA causal/SWA MHA prefill (QK=192+64, V=256, BF16, learnable sinks).",
+      pybind11::arg("q"), pybind11::arg("q_tok"), pybind11::arg("q_head"),
+      pybind11::arg("kv_b"), pybind11::arg("kv_tok"), pybind11::arg("kv_head"),
+      pybind11::arg("k_pe"), pybind11::arg("kpe_tok"), pybind11::arg("sinks"),
+      pybind11::arg("out"), pybind11::arg("o_tok"), pybind11::arg("o_head"),
+      pybind11::arg("qlen"), pybind11::arg("klen"), pybind11::arg("H"),
+      pybind11::arg("ctx_len"), pybind11::arg("window"), pybind11::arg("scale"),
+      pybind11::arg("stream") = 0);
   m.def("sparse_mqa_bf16", [](std::uintptr_t q, std::int64_t q_tok, std::int64_t q_head, std::uintptr_t kv,
                               std::int64_t kv_stride, int num_kv, std::uintptr_t indices, std::int64_t idx_tok,
                               std::uintptr_t topk_length, int index_topk, float scale, int T, int H,
@@ -805,6 +855,35 @@ void bind(py::module_& m) {
       pybind11::arg("M"), pybind11::arg("N"), pybind11::arg("K"), pybind11::arg("cfg") = 0,
       pybind11::arg("stream") = 0);
   m.def(
+      "w8_fp8_wmma_bf16",
+      [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t w, std::int64_t ldw, std::uintptr_t scale,
+         int smode, int bn, int bk, std::uintptr_t bias, std::uintptr_t out, std::int64_t out_stride,
+         int M, int N, int K, int cfg, std::uintptr_t stream) {
+        w8_fp8_wmma_bf16(P<const std::uint16_t>(x), x_stride, P<const std::uint8_t>(w), ldw, P<const float>(scale),
+                         smode, bn, bk, P<const std::uint16_t>(bias), P<std::uint16_t>(out), out_stride,
+                         M, N, K, cfg, S(stream));
+      },
+      "Single-pass RDNA 3.5 WMMA W8A16 (FP8 tensor/channel/block bk%64==0) for M = 1..32, bf16.",
+      pybind11::arg("x"), pybind11::arg("x_stride"), pybind11::arg("w"), pybind11::arg("ldw"),
+      pybind11::arg("scale"), pybind11::arg("smode"), pybind11::arg("bn"), pybind11::arg("bk"),
+      pybind11::arg("bias"), pybind11::arg("out"), pybind11::arg("out_stride"),
+      pybind11::arg("M"), pybind11::arg("N"), pybind11::arg("K"), pybind11::arg("cfg") = 0,
+      pybind11::arg("stream") = 0);
+  m.def(
+      "w8_mxfp8_wmma_bf16",
+      [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t w, std::int64_t ldw, std::uintptr_t scale_e8m0,
+         std::uintptr_t bias, std::uintptr_t out, std::int64_t out_stride, int M, int N, int K, int cfg,
+         std::uintptr_t stream) {
+        w8_mxfp8_wmma_bf16(P<const std::uint16_t>(x), x_stride, P<const std::uint8_t>(w), ldw,
+                           P<const std::uint8_t>(scale_e8m0), P<const std::uint16_t>(bias), P<std::uint16_t>(out),
+                           out_stride, M, N, K, cfg, S(stream));
+      },
+      "Single-pass RDNA 3.5 WMMA W8A16 (MXFP8 1x32 E8M0) for M = 1..32, bf16.",
+      pybind11::arg("x"), pybind11::arg("x_stride"), pybind11::arg("w"), pybind11::arg("ldw"),
+      pybind11::arg("scale_e8m0"), pybind11::arg("bias"), pybind11::arg("out"), pybind11::arg("out_stride"),
+      pybind11::arg("M"), pybind11::arg("N"), pybind11::arg("K"), pybind11::arg("cfg") = 0,
+      pybind11::arg("stream") = 0);
+  m.def(
       "w4_g128_wmma_bf16",
       [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t x_gsum, std::uintptr_t w, std::int64_t ldw,
          std::uintptr_t scales, std::uintptr_t zeros, int zmode, std::uintptr_t bias, std::uintptr_t out,
@@ -818,6 +897,157 @@ void bind(py::module_& m) {
       pybind11::arg("ldw"), pybind11::arg("scales"), pybind11::arg("zeros"), pybind11::arg("zmode"),
       pybind11::arg("bias"), pybind11::arg("out"), pybind11::arg("out_stride"), pybind11::arg("M"),
       pybind11::arg("N"), pybind11::arg("K"), pybind11::arg("cfg") = 0, pybind11::arg("stream") = 0);
+
+  // Native RDNA 3.5 FITQ (Fewest-Instruction Trellis Quantization) kernels.
+  m.def(
+      "fitq_decode_rings",
+      [](std::uintptr_t streams, int n_rings, int nvals, int nw, int code_id, std::uintptr_t out,
+         std::uintptr_t stream) {
+        fitq_decode_rings(P<const std::uint32_t>(streams), n_rings, nvals, nw, code_id,
+                          P<std::uint8_t>(out), S(stream));
+      },
+      "Decode arbitrary 32*m FITQ rings (all 7 codes t2..t6).",
+      pybind11::arg("streams"), pybind11::arg("n_rings"), pybind11::arg("nvals"), pybind11::arg("nw"),
+      pybind11::arg("code_id"), pybind11::arg("out"), pybind11::arg("stream") = 0);
+  m.def(
+      "fitq_decode_tiles",
+      [](std::uintptr_t streams, int n_tiles, int code_id, std::uintptr_t out, std::uintptr_t stream) {
+        fitq_decode_tiles(P<const std::uint32_t>(streams), n_tiles, code_id, P<std::uint8_t>(out), S(stream));
+      },
+      "Decode 16x16 FITQ tiles (all 7 codes t2..t6).",
+      pybind11::arg("streams"), pybind11::arg("n_tiles"), pybind11::arg("code_id"), pybind11::arg("out"),
+      pybind11::arg("stream") = 0);
+  m.def(
+      "fitq_rot_quant_a8",
+      [](std::uintptr_t x, std::int64_t x_stride, std::uintptr_t sign_in, std::int64_t sign_stride,
+         std::uintptr_t row_expert_ids, int row_div, std::uintptr_t a_out, std::uintptr_t a_scale,
+         std::uintptr_t a_sum, int M, int K, int rot_in, std::uintptr_t stream) {
+        fitq_rot_quant_a8(P<const std::uint16_t>(x), x_stride, P<const std::uint32_t>(sign_in), sign_stride,
+                          P<const std::int32_t>(row_expert_ids), row_div, P<std::int8_t>(a_out),
+                          P<float>(a_scale), P<std::int32_t>(a_sum), M, K, rot_in, S(stream));
+      },
+      "Fused FITQ R_in(x) Sylvester Hadamard + sign + per-token symmetric INT8 quantization (rot_in 1..4096).",
+      pybind11::arg("x"), pybind11::arg("x_stride"), pybind11::arg("sign_in"), pybind11::arg("sign_stride"),
+      pybind11::arg("row_expert_ids"), pybind11::arg("row_div"), pybind11::arg("a_out"),
+      pybind11::arg("a_scale"), pybind11::arg("a_sum"), pybind11::arg("M"), pybind11::arg("K"),
+      pybind11::arg("rot_in"), pybind11::arg("stream") = 0);
+  m.def(
+      "fitq_unrot_out_bf16",
+      [](std::uintptr_t y, std::int64_t y_stride, std::uintptr_t out_signs, std::uintptr_t bias,
+         int M, int N, int rot_out, std::uintptr_t stream) {
+        fitq_unrot_out_bf16(P<std::uint16_t>(y), y_stride, P<const std::uint32_t>(out_signs),
+                            P<const std::uint16_t>(bias), M, N, rot_out, S(stream));
+      },
+      "Inverse FITQ output rotation R_out^-1(y) + bias (rot_out 1..128).",
+      pybind11::arg("y"), pybind11::arg("y_stride"), pybind11::arg("out_signs"), pybind11::arg("bias"),
+      pybind11::arg("M"), pybind11::arg("N"), pybind11::arg("rot_out"), pybind11::arg("stream") = 0);
+  m.def(
+      "fitq_linear_a8",
+      [](std::uintptr_t a, std::uintptr_t a_scale, std::uintptr_t a_sum, std::uintptr_t streams,
+         std::uintptr_t s_row, std::uintptr_t out_signs, std::uintptr_t bias, float unit, int code_id,
+         int rot_out, std::uintptr_t out, std::int64_t out_stride, int M, int N, int K,
+         std::uintptr_t stream) {
+        FitqLinear p;
+        p.a = P<const std::int8_t>(a);
+        p.a_scale = P<const float>(a_scale);
+        p.a_sum = P<const std::int32_t>(a_sum);
+        p.streams = P<const std::uint32_t>(streams);
+        p.s_row = P<const std::uint16_t>(s_row);
+        p.out_signs = P<const std::uint32_t>(out_signs);
+        p.bias = P<const std::uint16_t>(bias);
+        p.unit = unit;
+        p.code_id = code_id;
+        p.rot_out = rot_out;
+        p.out = P<std::uint16_t>(out);
+        p.out_stride = out_stride;
+        p.M = M;
+        p.N = N;
+        p.K = K;
+        fitq_linear_a8(p, S(stream));
+      },
+      "RDNA 3.5 FITQ dense linear (sudot4 decode M<=3, iu8 WMMA M>=4, fused R_out^-1).",
+      pybind11::arg("a"), pybind11::arg("a_scale"), pybind11::arg("a_sum"), pybind11::arg("streams"),
+      pybind11::arg("s_row"), pybind11::arg("out_signs"), pybind11::arg("bias"), pybind11::arg("unit"),
+      pybind11::arg("code_id"), pybind11::arg("rot_out"), pybind11::arg("out"), pybind11::arg("out_stride"),
+      pybind11::arg("M"), pybind11::arg("N"), pybind11::arg("K"), pybind11::arg("stream") = 0);
+  m.def(
+      "fitq_moe_wmma_a8",
+      [](std::uintptr_t a, std::uintptr_t a_scale, std::uintptr_t a_sum, std::uintptr_t streams_base,
+         std::uintptr_t expert_stream_off, std::uintptr_t expert_codes, std::uintptr_t s_row_base,
+         std::uintptr_t out_signs_base, std::uintptr_t expert_units, std::uintptr_t sorted_ids,
+         std::uintptr_t expert_ids, std::uintptr_t ntp, int em_blocks, int num_valid, int a_div,
+         std::uintptr_t topk_w, int homog_code, int rot_out, std::uintptr_t out, std::int64_t out_stride,
+         int N, int K, int bm, std::uintptr_t stream) {
+        FitqMoeWmma p;
+        p.a = P<const std::int8_t>(a);
+        p.a_scale = P<const float>(a_scale);
+        p.a_sum = P<const std::int32_t>(a_sum);
+        p.streams_base = P<const std::uint32_t>(streams_base);
+        p.expert_stream_off = P<const std::int64_t>(expert_stream_off);
+        p.expert_codes = P<const std::int32_t>(expert_codes);
+        p.s_row_base = P<const std::uint16_t>(s_row_base);
+        p.out_signs_base = P<const std::uint32_t>(out_signs_base);
+        p.expert_units = P<const float>(expert_units);
+        p.sorted_ids = P<const std::int32_t>(sorted_ids);
+        p.expert_ids = P<const std::int32_t>(expert_ids);
+        p.ntp = P<const std::int32_t>(ntp);
+        p.em_blocks = em_blocks;
+        p.num_valid = num_valid;
+        p.a_div = a_div;
+        p.topk_w = P<const float>(topk_w);
+        p.homog_code = homog_code;
+        p.rot_out = rot_out;
+        p.out = P<std::uint16_t>(out);
+        p.out_stride = out_stride;
+        p.N = N;
+        p.K = K;
+        p.bm = bm;
+        fitq_moe_wmma_a8(p, S(stream));
+      },
+      "RDNA 3.5 FITQ grouped MoE iu8 WMMA prefill (homogeneous or mixed per-expert codes, fused R_out^-1).",
+      pybind11::arg("a"), pybind11::arg("a_scale"), pybind11::arg("a_sum"), pybind11::arg("streams_base"),
+      pybind11::arg("expert_stream_off"), pybind11::arg("expert_codes"), pybind11::arg("s_row_base"),
+      pybind11::arg("out_signs_base"), pybind11::arg("expert_units"), pybind11::arg("sorted_ids"),
+      pybind11::arg("expert_ids"), pybind11::arg("ntp"), pybind11::arg("em_blocks"),
+      pybind11::arg("num_valid"), pybind11::arg("a_div"), pybind11::arg("topk_w"),
+      pybind11::arg("homog_code"), pybind11::arg("rot_out"), pybind11::arg("out"),
+      pybind11::arg("out_stride"), pybind11::arg("N"), pybind11::arg("K"), pybind11::arg("bm") = 64,
+      pybind11::arg("stream") = 0);
+  m.def(
+      "fitq_moe_decode_a8",
+      [](std::uintptr_t a, std::uintptr_t a_scale, std::uintptr_t a_sum, std::uintptr_t topk_ids,
+         int num_pairs, int a_div, std::uintptr_t streams_base, std::uintptr_t expert_stream_off,
+         std::uintptr_t expert_codes, std::uintptr_t s_row_base, std::uintptr_t out_signs_base,
+         std::uintptr_t expert_units, std::uintptr_t topk_w, int rot_out, std::uintptr_t out,
+         std::int64_t out_stride, int N, int K, std::uintptr_t stream) {
+        FitqMoeDecode p;
+        p.a = P<const std::int8_t>(a);
+        p.a_scale = P<const float>(a_scale);
+        p.a_sum = P<const std::int32_t>(a_sum);
+        p.topk_ids = P<const std::int32_t>(topk_ids);
+        p.num_pairs = num_pairs;
+        p.a_div = a_div;
+        p.streams_base = P<const std::uint32_t>(streams_base);
+        p.expert_stream_off = P<const std::int64_t>(expert_stream_off);
+        p.expert_codes = P<const std::int32_t>(expert_codes);
+        p.s_row_base = P<const std::uint16_t>(s_row_base);
+        p.out_signs_base = P<const std::uint32_t>(out_signs_base);
+        p.expert_units = P<const float>(expert_units);
+        p.topk_w = P<const float>(topk_w);
+        p.rot_out = rot_out;
+        p.out = P<std::uint16_t>(out);
+        p.out_stride = out_stride;
+        p.N = N;
+        p.K = K;
+        fitq_moe_decode_a8(p, S(stream));
+      },
+      "RDNA 3.5 FITQ routed MoE dedup decode (sudot4, mixed per-expert codes, fused R_out^-1).",
+      pybind11::arg("a"), pybind11::arg("a_scale"), pybind11::arg("a_sum"), pybind11::arg("topk_ids"),
+      pybind11::arg("num_pairs"), pybind11::arg("a_div"), pybind11::arg("streams_base"),
+      pybind11::arg("expert_stream_off"), pybind11::arg("expert_codes"), pybind11::arg("s_row_base"),
+      pybind11::arg("out_signs_base"), pybind11::arg("expert_units"), pybind11::arg("topk_w"),
+      pybind11::arg("rot_out"), pybind11::arg("out"), pybind11::arg("out_stride"),
+      pybind11::arg("N"), pybind11::arg("K"), pybind11::arg("stream") = 0);
 }
 
 }  // namespace strix_kernels

@@ -441,6 +441,109 @@ def _patch_quant_and_experts() -> None:
     ink_moe.Inkling2Experts.forward = _rocm_experts_forward
 
 
+def _patch_dflash2() -> None:
+    """Align vLLM's generic DFlash2 speculator with Inkling-2 target semantics (per incoai/Inkling-2-Mini-DFlash2):
+      1. Inkling2 target_layer_ids ([5, 23, 41, 48]) are exact visit indices ending at num_layer_visits, NOT +1.
+      2. Share target embed_norm alongside embed_tokens (Inkling2 normalizes token embeddings via embed_norm).
+      3. Honor dflash_config.selector_softcap_mode == 'after_correction' (softcap after CandidateSelector).
+      4. Limit candidate_logits_processor.org_vocab_size to target's unpadded vocab_size (200058 vs 201024).
+    """
+    try:
+        from vllm.v1.worker.gpu.spec_decode.dflash import speculator as df_spec
+        from vllm.v1.worker.gpu.spec_decode.dflash import utils as df_utils
+        from vllm.v1.worker.gpu.spec_decode.eagle import eagle3_utils
+    except ImportError:
+        return
+
+    if not getattr(eagle3_utils.get_eagle3_aux_layers_from_config, "_strix_inkling2", False):
+        orig_get_aux = eagle3_utils.get_eagle3_aux_layers_from_config
+
+        def _inkling2_get_aux(spec_config):
+            res = orig_get_aux(spec_config)
+            if res is None or not (spec_config and spec_config.draft_model_config and spec_config.target_model_config):
+                return res
+            tcfg = spec_config.target_model_config.hf_text_config
+            if "inkling2" not in str(getattr(tcfg, "model_type", "")).lower():
+                return res
+            dcfg = getattr(spec_config.draft_model_config.hf_config, "dflash_config", None)
+            if isinstance(dcfg, dict) and dcfg.get("target_layer_ids"):
+                raw_ids = tuple(int(i) for i in dcfg["target_layer_ids"])
+                n_visits = int(getattr(tcfg, "num_layer_visits", 0) or 0)
+                if n_visits > 0 and raw_ids[-1] == n_visits:
+                    return raw_ids
+            return res
+
+        _inkling2_get_aux._strix_inkling2 = True
+        eagle3_utils.get_eagle3_aux_layers_from_config = _inkling2_get_aux
+        df_spec.get_eagle3_aux_layers_from_config = _inkling2_get_aux
+
+    class _InklingNormedEmbed(torch.nn.Module):
+        def __init__(self, embed_tokens: torch.nn.Module, embed_norm: torch.nn.Module) -> None:
+            super().__init__()
+            self.embed_tokens = embed_tokens
+            self.embed_norm = embed_norm
+
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            return self.embed_norm(self.embed_tokens(input_ids))
+
+    if not getattr(df_utils.load_dflash_model, "_strix_inkling2", False):
+        orig_load_dflash = df_utils.load_dflash_model
+
+        def _inkling2_load_dflash(target_model, vllm_config):
+            dflash_model = orig_load_dflash(target_model, vllm_config)
+            tlm = target_model.get_language_model() if hasattr(target_model, "get_language_model") else target_model
+            t_inner = getattr(tlm, "model", tlm)
+            t_cfg = getattr(tlm, "text_config", None) or getattr(t_inner, "config", None)
+            if "inkling2" not in type(tlm).__name__.lower():
+                return dflash_model
+
+            # 1. Apply target embed_norm on shared embed_tokens (matches Inkling2DSparkModel.attach_target)
+            if (
+                os.environ.get("VLLM_STRIX_INKLING_DFLASH_EMBED_NORM", "1") == "1"
+                and hasattr(t_inner, "embed_norm")
+                and getattr(dflash_model.model, "embed_tokens", None) is getattr(t_inner, "embed_tokens", None)
+            ):
+                dflash_model.model.embed_tokens = _InklingNormedEmbed(
+                    t_inner.embed_tokens, t_inner.embed_norm
+                )
+
+            # 2. Restrict candidate logits to target's unpadded vocab_size (200058, not padded 201024)
+            clp = getattr(dflash_model, "candidate_logits_processor", None)
+            if clp is not None and t_cfg is not None:
+                valid_v = int(getattr(t_cfg, "vocab_size", 0) or 0)
+                if valid_v > 0 and valid_v < clp.org_vocab_size:
+                    clp.org_vocab_size = valid_v
+
+            # 3. Honor selector_softcap_mode == "after_correction" (softcap after CandidateSelector)
+            dcfg = getattr(dflash_model.config, "dflash_config", None) or {}
+            cap = float(dcfg.get("final_logit_softcapping") or 0.0)
+            if cap > 0.0 and dcfg.get("selector_softcap_mode") == "after_correction":
+                if clp is not None:
+                    clp.soft_cap = None
+                sel = getattr(dflash_model.model, "candidate_selector", None)
+                if sel is not None and not getattr(sel, "_strix_post_softcap", False):
+                    orig_sel_fwd = sel.forward
+
+                    def _sel_post_softcap(*args, **kwargs):
+                        scores = orig_sel_fwd(*args, **kwargs)
+                        return cap * torch.tanh(scores / cap)
+
+                    sel.forward = _sel_post_softcap
+                    sel._strix_post_softcap = True
+
+            logger.info(
+                "vllm_strix: configured Inkling2 DFlash2 (embed_norm=%s, valid_vocab=%s, softcap_mode=%s)",
+                isinstance(getattr(dflash_model.model, "embed_tokens", None), _InklingNormedEmbed),
+                getattr(clp, "org_vocab_size", None),
+                dcfg.get("selector_softcap_mode", "before_correction"),
+            )
+            return dflash_model
+
+        _inkling2_load_dflash._strix_inkling2 = True
+        df_utils.load_dflash_model = _inkling2_load_dflash
+        df_spec.load_dflash_model = _inkling2_load_dflash
+
+
 def register() -> None:
     """Install ROCm/gfx1151 Inkling 2 patches if `vllm.models.inkling2` is present."""
     global _REGISTERED
@@ -455,5 +558,6 @@ def register() -> None:
     _patch_triton_rocm()
     _patch_ops()
     _patch_quant_and_experts()
+    _patch_dflash2()
     _REGISTERED = True
-    logger.info("vllm_strix: registered ROCm/gfx1151 Inkling 2 adapter (NVFP4 + MXFP8 + DSpark)")
+    logger.info("vllm_strix: registered ROCm/gfx1151 Inkling 2 adapter (NVFP4 + MXFP8 + DSpark + DFlash2)")

@@ -259,21 +259,109 @@ __device__ inline void widen(const uint4 rb, int z, std::uint32_t* v) {
   }
 }
 
+// NK3 affine (BFMT == 4, BF == true): bake w = q * s + b (q in 0..7) directly into 32 bf16 weights
+// via an 8-entry byte LUT + v_perm_b32, eliminating tacc and row-sum WMMAs (kDirectAcc = true).
+__device__ inline void widen_nk3_bf16_affine(const uint4 rb, std::uint32_t sb, std::uint32_t* v) {
+  const float sc = __uint_as_float((sb & 0xFFFFu) << 16);
+  const float bi = __uint_as_float(sb & 0xFFFF0000u);
+  std::uint32_t lut_l0 = 0, lut_l1 = 0, lut_h0 = 0, lut_h1 = 0;
+#pragma unroll
+  for (int m = 0; m < 8; ++m) {
+    const std::uint32_t sv = to16<true>(fmaf(static_cast<float>(m), sc, bi));
+    if (m < 4) {
+      lut_l0 |= (sv & 0xFFu) << (8 * m);
+      lut_h0 |= (sv >> 8) << (8 * m);
+    } else {
+      lut_l1 |= (sv & 0xFFu) << (8 * (m - 4));
+      lut_h1 |= (sv >> 8) << (8 * (m - 4));
+    }
+  }
+  auto pack4 = [](std::uint32_t lo8, std::uint32_t hi4) -> std::uint32_t {
+    const std::uint32_t e = (lo8 & 0x03u) | ((lo8 & 0x0Cu) << 6) | ((lo8 & 0x30u) << 12) | ((lo8 & 0xC0u) << 18);
+    return e | (((hi4 * 0x00204081u) & 0x01010101u) << 2);
+  };
+  const std::uint32_t w[2] = {rb.x, rb.y};
+#pragma unroll
+  for (int c = 0; c < 2; ++c) {
+    const std::uint32_t l = w[c], h = rb.z >> (8 * c);
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+      const std::uint32_t se = pack4((l >> (8 * hh)) & 0xFFu, (h >> (4 * hh)) & 0xFu);
+      const std::uint32_t so = pack4((l >> (16 + 8 * hh)) & 0xFFu, (h >> (16 + 4 * hh)) & 0xFu);
+      const std::uint32_t le = __builtin_amdgcn_perm(lut_l1, lut_l0, se);
+      const std::uint32_t he = __builtin_amdgcn_perm(lut_h1, lut_h0, se);
+      const std::uint32_t lo = __builtin_amdgcn_perm(lut_l1, lut_l0, so);
+      const std::uint32_t ho = __builtin_amdgcn_perm(lut_h1, lut_h0, so);
+      const std::uint32_t e01 = __builtin_amdgcn_perm(he, le, 0x05010400u);
+      const std::uint32_t e23 = __builtin_amdgcn_perm(he, le, 0x07030602u);
+      const std::uint32_t o01 = __builtin_amdgcn_perm(ho, lo, 0x05010400u);
+      const std::uint32_t o23 = __builtin_amdgcn_perm(ho, lo, 0x07030602u);
+      const int base = (c * 2 + hh) * 4;
+      v[base + 0] = __builtin_amdgcn_perm(o01, e01, 0x05040100u);
+      v[base + 1] = __builtin_amdgcn_perm(o01, e01, 0x07060302u);
+      v[base + 2] = __builtin_amdgcn_perm(o23, e23, 0x05040100u);
+      v[base + 3] = __builtin_amdgcn_perm(o23, e23, 0x07060302u);
+    }
+  }
+}
+
+// Symmetric INT4 (BFMT == 9, BF == true, zmode == 0): bake w = (q - 8) * s directly into 32 bf16
+// weights via dual 8-entry byte LUTs + v_perm_b32 + bitwise select, enabling kDirectAcc = true
+// (halves accumulator VGPRs so BM=128 tiles run with zero register spilling).
+__device__ inline void widen_int4_sym_bf16(const uint4 rb, std::uint16_t sr, std::uint32_t* v) {
+  const float sc = __uint_as_float(static_cast<std::uint32_t>(sr) << 16);
+  std::uint32_t pos[8];
+  pos[0] = 0u;
+  pos[1] = static_cast<std::uint32_t>(sr);
+#pragma unroll
+  for (int m = 2; m < 8; ++m) pos[m] = to16<true>(static_cast<float>(m) * sc);
+  const std::uint32_t neg0 = to16<true>(-8.f * sc);
+  const std::uint32_t pos_l0 = (pos[0] & 0xFFu) | ((pos[1] & 0xFFu) << 8) | ((pos[2] & 0xFFu) << 16) | ((pos[3] & 0xFFu) << 24);
+  const std::uint32_t pos_l1 = (pos[4] & 0xFFu) | ((pos[5] & 0xFFu) << 8) | ((pos[6] & 0xFFu) << 16) | ((pos[7] & 0xFFu) << 24);
+  const std::uint32_t pos_h0 = (pos[0] >> 8) | ((pos[1] >> 8) << 8) | ((pos[2] >> 8) << 16) | ((pos[3] >> 8) << 24);
+  const std::uint32_t pos_h1 = (pos[4] >> 8) | ((pos[5] >> 8) << 8) | ((pos[6] >> 8) << 16) | ((pos[7] >> 8) << 24);
+  const std::uint32_t neg_l0 = (neg0 & 0xFFu) | ((pos[7] & 0xFFu) << 8) | ((pos[6] & 0xFFu) << 16) | ((pos[5] & 0xFFu) << 24);
+  const std::uint32_t neg_l1 = (pos[4] & 0xFFu) | ((pos[3] & 0xFFu) << 8) | ((pos[2] & 0xFFu) << 16) | ((pos[1] & 0xFFu) << 24);
+  const std::uint32_t neg_h0 = (neg0 >> 8) | (((pos[7] >> 8) ^ 0x80u) << 8) | (((pos[6] >> 8) ^ 0x80u) << 16) | (((pos[5] >> 8) ^ 0x80u) << 24);
+  const std::uint32_t neg_h1 = ((pos[4] >> 8) ^ 0x80u) | (((pos[3] >> 8) ^ 0x80u) << 8) | (((pos[2] >> 8) ^ 0x80u) << 16) | (((pos[1] >> 8) ^ 0x80u) << 24);
+
+  const std::uint32_t w[4] = {rb.x, rb.y, rb.z, rb.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const std::uint32_t x = w[i];
+    const std::uint32_t se = x & 0x07070707u, so = (x >> 4) & 0x07070707u;
+    const std::uint32_t me = ((x & 0x08080808u) >> 3) * 0xFFu;
+    const std::uint32_t mo = ((x & 0x80808080u) >> 7) * 0xFFu;
+    const std::uint32_t le = (me & __builtin_amdgcn_perm(pos_l1, pos_l0, se)) | (~me & __builtin_amdgcn_perm(neg_l1, neg_l0, se));
+    const std::uint32_t he = (me & __builtin_amdgcn_perm(pos_h1, pos_h0, se)) | (~me & __builtin_amdgcn_perm(neg_h1, neg_h0, se));
+    const std::uint32_t lo = (mo & __builtin_amdgcn_perm(pos_l1, pos_l0, so)) | (~mo & __builtin_amdgcn_perm(neg_l1, neg_l0, so));
+    const std::uint32_t ho = (mo & __builtin_amdgcn_perm(pos_h1, pos_h0, so)) | (~mo & __builtin_amdgcn_perm(neg_h1, neg_h0, so));
+    const std::uint32_t e01 = __builtin_amdgcn_perm(he, le, 0x05010400u), e23 = __builtin_amdgcn_perm(he, le, 0x07030602u);
+    const std::uint32_t o01 = __builtin_amdgcn_perm(ho, lo, 0x05010400u), o23 = __builtin_amdgcn_perm(ho, lo, 0x07030602u);
+    v[i * 4 + 0] = __builtin_amdgcn_perm(o01, e01, 0x05040100u);
+    v[i * 4 + 1] = __builtin_amdgcn_perm(o01, e01, 0x07060302u);
+    v[i * 4 + 2] = __builtin_amdgcn_perm(o23, e23, 0x05040100u);
+    v[i * 4 + 3] = __builtin_amdgcn_perm(o23, e23, 0x07060302u);
+  }
+}
+
 template <class TL, int BFMT, bool BF>
 __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
   using Frag = std::conditional_t<BF, v16bf, v16hf>;
   constexpr int BM = TL::BM, BN = TL::BN, BK = TL::BK, LDS = TL::LDS, FM = TL::FM, FN = TL::FN;
   constexpr bool NK3 = BFMT == 3 || BFMT == 4;          // 3-bit planes (4: float bias instead of zero)
+  constexpr bool NK3_DIRECT = (BFMT == 4 && BF);        // bake q*s+b in widen LUT -> direct acc, no row sums
+  constexpr bool INT4_SYM_DIRECT = (BFMT == 9 && BF);   // bake (q-8)*s in widen LUT -> direct acc, no tacc
   constexpr bool MLX4 = BFMT == 7;                      // 4-bit NK4 + float bias (MLX affine)
   constexpr bool FP4 = BFMT == 5 || BFMT == 6;          // 5 = MXFP4 (E8M0/32), 6 = NVFP4 (FP8/16 + global scale)
   constexpr bool RAW16 = BFMT == 8;                     // 8 = unquantized native BF16/FP16 weights
-  constexpr int KPC = (BFMT == 0 || MLX4 || FP4 || NK3) ? 32 : (RAW16 ? 8 : 16);  // k per weight chunk (16 B; NK3: 8 + 4 B)
-  constexpr bool Q4 = BFMT == 0 || MLX4 || NK3;         // per-group scale formats (FP4 bakes its block scale in)
+  constexpr int KPC = (BFMT == 0 || MLX4 || FP4 || NK3 || INT4_SYM_DIRECT) ? 32 : (RAW16 ? 8 : 16);  // k per weight chunk (16 B; NK3: 8 + 4 B)
+  constexpr bool Q4 = BFMT == 0 || MLX4 || (NK3 && !NK3_DIRECT);  // per-group outer scale formats
   constexpr int AC = BM * BK / 8 / kThreads;           // A chunks per thread (16 B = 8 values)
   constexpr int BTOT = BN * BK / KPC;                   // B chunks per tile
   constexpr int BC = (BTOT + kThreads - 1) / kThreads;  // B chunks per thread
-  // bfmt 4 and 7 add b * sum(A over the group) per column: row sums of A via WMMA against ones
-  constexpr bool kRowSums = BFMT == 4 || BFMT == 7;
+  // bfmt 4 (!BF) and 7 add b * sum(A over the group) per column: row sums of A via WMMA against ones
+  constexpr bool kRowSums = (BFMT == 4 && !BF) || BFMT == 7;
   static_assert(AC * kThreads * 8 == BM * BK, "A tile must split evenly");
   __shared__ alignas(16) std::uint16_t sA[2][BM * LDS];
   __shared__ alignas(16) std::uint16_t sB[2][BN * LDS];
@@ -291,7 +379,7 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
   const int K = a.K, N = a.N;
   const std::int64_t row_bytes = RAW16
       ? ((a.w_stride > 0 ? a.w_stride : static_cast<std::int64_t>(K)) * 2)
-      : ((BFMT == 0 || MLX4 || FP4) ? K / 2 : (NK3 ? K / 4 : K));
+      : ((BFMT == 0 || MLX4 || FP4 || INT4_SYM_DIRECT) ? K / 2 : (NK3 ? K / 4 : K));
 
   const std::uint16_t* a_src[AC];
   bool a_ok[AC];
@@ -308,6 +396,8 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
   const std::uint8_t* b_src[BC];
   const std::uint8_t* b_hi[BC];
   const std::uint8_t* b_sc[BC];
+  const std::uint16_t* b_s16[BC];
+  const std::uint16_t* b_b16[BC];
   bool b_act[BC], b_ok[BC];
   int b_lds[BC], b_n[BC], b_kc[BC];
 #pragma unroll
@@ -319,11 +409,13 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
     b_kc[c] = kc;
     b_ok[c] = b_act[c] && b_n[c] < N && e >= 0;
     const std::int64_t brow = static_cast<std::int64_t>(e < 0 ? 0 : e) * N + (b_ok[c] ? b_n[c] : 0);
-    b_src[c] = a.W + brow * row_bytes + (RAW16 ? kc * 2 : ((BFMT == 0 || MLX4 || FP4) ? kc / 2 : (NK3 ? kc / 4 : kc)));
+    b_src[c] = a.W + brow * row_bytes + (RAW16 ? kc * 2 : ((BFMT == 0 || MLX4 || FP4 || INT4_SYM_DIRECT) ? kc / 2 : (NK3 ? kc / 4 : kc)));
     b_hi[c] = NK3 ? a.W_hi + brow * (K / 8) + kc / 8 : nullptr;
     b_sc[c] = (BFMT == 5) ? static_cast<const std::uint8_t*>(a.scales) + brow * (K / 32) + kc / 32
             : (BFMT == 6) ? static_cast<const std::uint8_t*>(a.scales) + brow * (K / 16) + kc / 16
                           : nullptr;
+    b_s16[c] = (NK3_DIRECT || INT4_SYM_DIRECT) ? static_cast<const std::uint16_t*>(a.scales) + brow * (K / a.G) : nullptr;
+    b_b16[c] = NK3_DIRECT ? static_cast<const std::uint16_t*>(a.bias) + brow * (K / a.G) : nullptr;
     b_lds[c] = r * LDS + kc;
   }
 
@@ -344,6 +436,7 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
   constexpr int PD = TL::PD;
   uint4 ra[PD][AC], rb[PD][BC];
   std::uint16_t rsc[PD][BC];
+  std::uint32_t rsb[NK3_DIRECT ? PD : 1][NK3_DIRECT ? BC : 1];
   auto g_load = [&](int slot, int k0) {
 #pragma unroll
     for (int c = 0; c < AC; ++c) ra[slot][c] = a_ok[c] ? *reinterpret_cast<const uint4*>(a_src[c] + k0) : uint4{0, 0, 0, 0};
@@ -353,13 +446,20 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
         if (b_ok[c]) {
           const uint2 l = *reinterpret_cast<const uint2*>(b_src[c] + k0 / 4);
           rb[slot][c] = uint4{l.x, l.y, *reinterpret_cast<const std::uint32_t*>(b_hi[c] + k0 / 8), 0u};
+          if constexpr (NK3_DIRECT) {
+            const int g = (k0 + b_kc[c]) / a.G;
+            rsb[slot][c] = static_cast<std::uint32_t>(b_s16[c][g]) |
+                           (static_cast<std::uint32_t>(b_b16[c][g]) << 16);
+          }
         } else {
           rb[slot][c] = uint4{0, 0, 0, 0};
+          if constexpr (NK3_DIRECT) rsb[slot][c] = 0u;
         }
       } else {
         rb[slot][c] = b_ok[c]
-            ? *reinterpret_cast<const uint4*>(b_src[c] + (RAW16 ? k0 * 2 : ((BFMT == 0 || MLX4 || FP4) ? k0 / 2 : k0)))
+            ? *reinterpret_cast<const uint4*>(b_src[c] + (RAW16 ? k0 * 2 : ((BFMT == 0 || MLX4 || FP4 || INT4_SYM_DIRECT) ? k0 / 2 : k0)))
             : uint4{0, 0, 0, 0};
+        if constexpr (INT4_SYM_DIRECT) rsc[slot][c] = b_ok[c] ? b_s16[c][(k0 + b_kc[c]) / a.G] : 0u;
         if constexpr (BFMT == 5) rsc[slot][c] = b_ok[c] ? static_cast<std::uint16_t>(b_sc[c][k0 / 32]) : 127u;
         if constexpr (BFMT == 6) {
           if (b_ok[c]) {
@@ -398,7 +498,13 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
         }
       }
       std::uint32_t v[16];
-      widen<(BFMT == 4 ? 3 : (BFMT == 7 ? 0 : BFMT)), BF>(rb[slot][c], z, v);
+      if constexpr (NK3_DIRECT) {
+        widen_nk3_bf16_affine(rb[slot][c], rsb[slot][c], v);
+      } else if constexpr (INT4_SYM_DIRECT) {
+        widen_int4_sym_bf16(rb[slot][c], rsc[slot][c], v);
+      } else {
+        widen<(BFMT == 4 ? 3 : (BFMT == 7 ? 0 : BFMT)), BF>(rb[slot][c], z, v);
+      }
       uint4* dst = reinterpret_cast<uint4*>(&sB[buf][b_lds[c]]);
       dst[0] = uint4{v[0], v[1], v[2], v[3]};
       dst[1] = uint4{v[4], v[5], v[6], v[7]};
@@ -424,7 +530,7 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
         const std::uint16_t br = static_cast<const std::uint16_t*>(a.bias)[gi];
         zb = BF ? __uint_as_float(static_cast<std::uint32_t>(br) << 16) : static_cast<float>(__builtin_bit_cast(_Float16, br));
       }
-    } else if constexpr (BFMT == 5 || BFMT == 8) {
+    } else if constexpr (BFMT == 5 || BFMT == 8 || INT4_SYM_DIRECT) {
       f = 1.f;  // scale already in the weights (or raw 16-bit)
     } else if constexpr (BFMT == 6) {
       f = a.bias ? static_cast<const float*>(a.bias)[e] : 1.f;  // per-expert outer scale (NVFP4)
@@ -444,9 +550,10 @@ __global__ __launch_bounds__(kThreads) void moe_wmma_kernel(Args a) {
     }
   };
 
-  // BFMT 5/6 (MXFP4/NVFP4: block scale baked into weights), BFMT 2 (per-channel scale applied once in epilogue),
-  // and BFMT 8 (unquantized 16-bit weights) accumulate straight into acc[], halving accumulator VGPR usage.
-  constexpr bool kDirectAcc = (BFMT == 5 || BFMT == 6 || BFMT == 2 || BFMT == 8);
+  // BFMT 5/6 (MXFP4/NVFP4: block scale baked into weights), BFMT 4+BF (NK3 affine LUT baked in),
+  // BFMT 2 (per-channel scale applied once in epilogue), and BFMT 8 (unquantized 16-bit weights)
+  // accumulate straight into acc[], halving accumulator VGPR usage.
+  constexpr bool kDirectAcc = (BFMT == 5 || BFMT == 6 || BFMT == 2 || BFMT == 8 || NK3_DIRECT || INT4_SYM_DIRECT);
   v8f acc[FM][FN];
   v8f tacc[kDirectAcc ? 1 : FM][kDirectAcc ? 1 : FN];
   v8f rs[kRowSums ? FM : 1];
@@ -635,7 +742,10 @@ void launch_cfg(const MoeWmma& m, const Args& a, hipStream_t s) {
 #define L(F, B) hipLaunchKernelGGL((moe_wmma_kernel<TL, F, B>), grid, dim3(kThreads), 0, s, a)
   switch (m.bfmt * 2 + (m.bf16 ? 1 : 0)) {
     case 0: L(0, false); break;
-    case 1: L(0, true); break;
+    case 1:
+      if (m.zmode == 0) L(9, true);
+      else L(0, true);
+      break;
     case 2: L(1, false); break;
     case 3: L(1, true); break;
     case 4: L(2, false); break;

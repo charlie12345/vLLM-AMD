@@ -16,7 +16,7 @@ import sys
 import time
 import urllib.request
 
-MODEL = "deepseek-v4.1-flash-strix"
+MODEL = os.environ.get("GPTQ_MODEL", "deepseek-v4.1-flash-strix")
 CHARS = 6000
 FILES = ["/usr/lib/python3.14/argparse.py", "/usr/lib/python3.14/asyncio/base_events.py",
          "/usr/lib/python3.14/email/message.py", "/usr/lib/python3.14/http/client.py", "/usr/lib/python3.14/inspect.py",

@@ -109,7 +109,7 @@ class StrixFp8BlockKernel(Fp8BlockScaledMMLinearKernel):
         w = p.weight.data
         prefix = getattr(layer, "prefix", "")
         pad = os.environ.get("VLLM_STRIX_W8_PAD", "0") == "1"
-        if w.dim() == 2 and dense4.wanted(prefix, w.shape[1]):
+        if w.dim() == 2 and (dense4.wanted(prefix, w.shape[1]) or (getattr(layer, "_strix_force_int4", False) and w.shape[1] % 128 == 0)):
             N, K = w.shape
             saved = dense4.load_gptq(prefix)
             if saved is not None and saved["w4"].shape[0] == N and saved["w4"].shape[1] * 2 == K:
@@ -127,9 +127,9 @@ class StrixFp8BlockKernel(Fp8BlockScaledMMLinearKernel):
             layer.strix_s = None
             logger.info("strix block-fp8 dense4: %s %s -> INT4 g128 (%s)", prefix, (N, K), kind)
             return
-        if pad and w.dim() == 2 and w.shape[1] % 4096 == 0 and w.is_contiguous():
-            # Rows that are a multiple of 4 KiB alias the same DRAM/MALL channels in decode GEMV
-            # (1.3-1.5x faster on K=4096/8192); both w8_gemv and w8_dequant honour w.stride(0).
+        if pad and w.dim() == 2 and w.shape[1] % 1024 == 0 and w.is_contiguous():
+            # Rows that are a multiple of 1 KiB (1024/2048/4096/8192) alias the same DRAM/MALL
+            # channels in decode GEMV (1.35-1.5x faster); both w8_gemv and w8_dequant honour w.stride(0).
             N, K = w.shape
             padded = torch.empty((N, K + 128), dtype=w.dtype, device=w.device)
             padded[:, :K].copy_(w)
@@ -277,20 +277,33 @@ class StrixInt8LMHeadMethod(UnquantizedEmbeddingMethod):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         super().process_weights_after_loading(layer)
         w = layer.weight.data
-        s = w.float().abs().amax(dim=1).clamp(min=1e-12) / 127.0
-        q = torch.round(w.float() / s[:, None]).clamp(-127, 127).to(torch.int8)
-        if q.ndim == 2 and q.shape[1] % 2048 == 0:
-            # +128 B row stride breaks 2/4 KiB DRAM/MALL channel aliasing (+10-15% GEMV BW).
-            N, K = q.shape
-            padded = torch.empty((N, K + 128), dtype=torch.int8, device=q.device)
-            padded[:, :K].copy_(q)
-            layer.strix_w = padded[:, :K]
+        N, K = w.shape[0], w.shape[1]
+        pad = (w.ndim == 2 and K % 2048 == 0)
+        # Chunk along rows to avoid multi-GiB peak FP32 spikes on large vocabularies (e.g. GLM-5.4 155K).
+        if pad:
+            padded = torch.empty((N, K + 128), dtype=torch.int8, device=w.device)
+            q_dst = padded[:, :K]
         else:
-            layer.strix_w = q.contiguous()
-        layer.strix_s = s.contiguous()
-        # Free the original 16-bit lm_head (~662 MiB/rank on DSv4.1) while keeping a 0-element
+            q_dst = torch.empty((N, K), dtype=torch.int8, device=w.device)
+        s_dst = torch.empty((N,), dtype=torch.float32, device=w.device)
+        chunk = 8192
+        for r0 in range(0, N, chunk):
+            r1 = min(N, r0 + chunk)
+            wf = w[r0:r1].float()
+            sc = wf.abs().amax(dim=1).clamp_(min=1e-12).div_(127.0)
+            s_dst[r0:r1].copy_(sc)
+            wf.div_(sc[:, None]).round_().clamp_(-127.0, 127.0)
+            q_dst[r0:r1].copy_(wf.to(torch.int8))
+            del wf, sc
+        layer.strix_w = q_dst
+        layer.strix_s = s_dst
+        # Free the original 16-bit lm_head (~662-900 MiB/rank) while keeping a 0-element
         # parameter of the same dtype/device so metadata checks (e.g. DFly2 head.weight.dtype) pass.
-        layer.weight = torch.nn.Parameter(torch.empty((0,), dtype=w.dtype, device=w.device), requires_grad=False)
+        w_dtype, w_dev = w.dtype, w.device
+        del w
+        layer.weight = torch.nn.Parameter(torch.empty((0,), dtype=w_dtype, device=w_dev), requires_grad=False)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def apply(self, layer, x, bias=None):
         if not hasattr(layer, "strix_w"):
@@ -313,7 +326,7 @@ class StrixOnlineInt8LinearMethod(UnquantizedLinearMethod):
             return
         s = w.float().abs().amax(dim=1).clamp(min=1e-12) / 127.0
         q = torch.round(w.float() / s[:, None]).clamp(-127, 127).to(torch.int8)
-        if q.shape[1] % 2048 == 0:
+        if q.shape[1] % 1024 == 0:
             N, K = q.shape
             padded = torch.empty((N, K + 128), dtype=torch.int8, device=q.device)
             padded[:, :K].copy_(q)

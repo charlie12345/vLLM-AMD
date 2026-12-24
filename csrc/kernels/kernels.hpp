@@ -50,6 +50,7 @@ struct MoeW4 {
   int I = 0, H = 0, G = 128;
   int act = 0;                        // 0 silu, 1 gelu(tanh)
   bool bf16 = false;
+  float swiglu_limit = 0.f;           // hard SwiGLU clamp (HY4.1-Flash: 10.0; 0 = off)
   // Optional fused routing (softmax top-k from router logits inside the gate_up kernel). When
   // logits is set, topk_ids / topk_w are ignored and ids_out / w_out receive the routing.
   const void* logits = nullptr;       // [T][E], f32 or the activation dtype
@@ -296,6 +297,9 @@ void indexer_logits(const std::uint8_t* q, const std::uint8_t* cache, const floa
 void gemv_skinny(const void* x, std::int64_t x_stride, bool x_bf16, const void* w, bool w_bf16, int M, int N, int K,
                  int splits, float* partial, void* out, std::int64_t out_stride, bool out_bf16, hipStream_t s,
                  std::int64_t ldw = 0);
+void sigmoid_bias_topk(const void* logits, std::int64_t logits_stride, bool logits_bf16, const void* bias,
+                       bool bias_bf16, const std::uint8_t* is_padding, float* topk_weights, std::int32_t* topk_ids,
+                       int T, int E, int top_k, bool renormalize, float scale, hipStream_t s);
 void mx_set_config(const MxConfig& c);
 void mx_dequant(const std::uint8_t* w, const std::uint8_t* sc, std::int64_t N, int K, std::uint16_t* out, bool bf16,
                 hipStream_t s);
@@ -429,6 +433,11 @@ struct MoeW3 {
   // MLX-style float bias per group (w = s*q + b) instead of the u8 zero points (z13/z2 unused)
   const std::uint16_t* b13 = nullptr;   // [E][2I][H/G]
   const std::uint16_t* b2 = nullptr;    // [E][H][I/G]
+  // Optional dedup scratch [T*top_k][H] f32 for 2 <= T <= 12 (unique-expert weight reuse).
+  float* down_part = nullptr;
+  // Optional precomputed per-group activation sums: x_gsum [T][H/G], inter_gsum [T*top_k][I/G] f32.
+  float* x_gsum = nullptr;
+  float* inter_gsum = nullptr;
 };
 void moe_w3(const MoeW3& a, hipStream_t s);
 
@@ -456,15 +465,106 @@ void moe_w4a4_quantise_bf16(const std::uint16_t* x, std::int64_t x_stride,
                             int rows, int K_real, hipStream_t s);
 void moe_w4a4_mxfp4(const MoeW4A4& m, hipStream_t s);
 
-// Single-pass RDNA 3.5 WMMA dense W8A16 (INT8 per-channel) and W4A16 (INT4 g128) for M = 1..32.
+// Single-pass RDNA 3.5 WMMA dense W8A16 (INT8 per-channel, FP8 tensor/channel/block, MXFP8 1x32) and W4A16 (INT4 g128) for M = 1..32.
 void w8_i8_wmma_bf16(const std::uint16_t* x, std::int64_t x_stride, const std::uint8_t* w, std::int64_t ldw,
                      const float* scale, const std::uint16_t* bias, std::uint16_t* out, std::int64_t out_stride,
                      int M, int N, int K, int cfg, hipStream_t s);
+void w8_fp8_wmma_bf16(const std::uint16_t* x, std::int64_t x_stride, const std::uint8_t* w, std::int64_t ldw,
+                      const float* scale, int smode, int bn, int bk, const std::uint16_t* bias, std::uint16_t* out,
+                      std::int64_t out_stride, int M, int N, int K, int cfg, hipStream_t s);
+void w8_mxfp8_wmma_bf16(const std::uint16_t* x, std::int64_t x_stride, const std::uint8_t* w, std::int64_t ldw,
+                        const std::uint8_t* scale_e8m0, const std::uint16_t* bias, std::uint16_t* out,
+                        std::int64_t out_stride, int M, int N, int K, int cfg, hipStream_t s);
 void w4_g128_wmma_bf16(const std::uint16_t* x, std::int64_t x_stride, float* x_gsum,
                        const std::uint8_t* w, std::int64_t ldw, const std::uint16_t* scales,
                        const std::uint8_t* zeros, int zmode, const std::uint16_t* bias,
                        std::uint16_t* out, std::int64_t out_stride, int M, int N, int K,
                        int cfg, hipStream_t s);
+
+// Native RDNA 3.5 (gfx1151) FITQ (Fewest-Instruction Trellis Quantization, FORMAT.md v1.0) kernels.
+enum FitqCode : int {
+  FITQ_T2     = 0,
+  FITQ_T2P5   = 1,
+  FITQ_T3     = 2,
+  FITQ_T3P5   = 3,
+  FITQ_T4     = 4,
+  FITQ_T5     = 5,
+  FITQ_T6     = 6,
+  FITQ_PLAIN8 = 7,
+};
+
+struct FitqLinear {
+  const std::int8_t* a = nullptr;         // [M, K] rotated INT8 activations
+  const float* a_scale = nullptr;         // [M] amax / 127.0f
+  const std::int32_t* a_sum = nullptr;    // [M] sum_k a[m, k]
+  const std::uint32_t* streams = nullptr; // [(N/16)*(K/16)*W] u32 tile streams
+  const std::uint16_t* s_row = nullptr;   // [N] fp16 row scales
+  const std::uint32_t* out_signs = nullptr; // [(N+31)/32] u32 or null
+  const std::uint16_t* bias = nullptr;    // [N] bf16 or null
+  float unit = 1.0f;
+  int code_id = 0;
+  int rot_out = 1;
+  std::uint16_t* out = nullptr;           // [M, N] bf16
+  std::int64_t out_stride = 0;
+  int M = 0, N = 0, K = 0;
+};
+
+struct FitqMoeWmma {
+  const std::int8_t* a = nullptr;
+  const float* a_scale = nullptr;
+  const std::int32_t* a_sum = nullptr;
+  const std::uint32_t* streams_base = nullptr;
+  const std::int64_t* expert_stream_off = nullptr;  // [E] in u32 words
+  const std::int32_t* expert_codes = nullptr;       // [E] FitqCode
+  const std::uint16_t* s_row_base = nullptr;        // [E, N] fp16
+  const std::uint32_t* out_signs_base = nullptr;    // [E, (N+31)/32] u32 or null
+  const float* expert_units = nullptr;              // [E] fp32
+  const std::int32_t* sorted_ids = nullptr;
+  const std::int32_t* expert_ids = nullptr;
+  const std::int32_t* ntp = nullptr;
+  int em_blocks = 0, num_valid = 0, a_div = 1;
+  const float* topk_w = nullptr;
+  int homog_code = -1;                              // >=0 if all experts share one code_id, else -1
+  int rot_out = 1;
+  std::uint16_t* out = nullptr;
+  std::int64_t out_stride = 0;
+  int N = 0, K = 0, bm = 64;
+};
+
+struct FitqMoeDecode {
+  const std::int8_t* a = nullptr;
+  const float* a_scale = nullptr;
+  const std::int32_t* a_sum = nullptr;
+  const std::int32_t* topk_ids = nullptr;           // [num_pairs] flat expert ids
+  int num_pairs = 0, a_div = 1;
+  const std::uint32_t* streams_base = nullptr;
+  const std::int64_t* expert_stream_off = nullptr;
+  const std::int32_t* expert_codes = nullptr;
+  const std::uint16_t* s_row_base = nullptr;
+  const std::uint32_t* out_signs_base = nullptr;
+  const float* expert_units = nullptr;
+  const float* topk_w = nullptr;
+  int rot_out = 1;
+  std::uint16_t* out = nullptr;
+  std::int64_t out_stride = 0;
+  int N = 0, K = 0;
+};
+
+void fitq_decode_rings(const std::uint32_t* streams, int n_rings, int nvals, int nw, int code_id,
+                       std::uint8_t* out, hipStream_t s);
+void fitq_decode_tiles(const std::uint32_t* streams, int n_tiles, int code_id,
+                       std::uint8_t* out, hipStream_t s);
+void fitq_rot_quant_a8(const std::uint16_t* x, std::int64_t x_stride,
+                       const std::uint32_t* sign_in, std::int64_t sign_stride,
+                       const std::int32_t* row_expert_ids, int row_div,
+                       std::int8_t* a_out, float* a_scale, std::int32_t* a_sum,
+                       int M, int K, int rot_in, hipStream_t s);
+void fitq_unrot_out_bf16(std::uint16_t* y, std::int64_t y_stride,
+                         const std::uint32_t* out_signs, const std::uint16_t* bias,
+                         int M, int N, int rot_out, hipStream_t s);
+void fitq_linear_a8(const FitqLinear& p, hipStream_t s);
+void fitq_moe_wmma_a8(const FitqMoeWmma& p, hipStream_t s);
+void fitq_moe_decode_a8(const FitqMoeDecode& p, hipStream_t s);
 
 void bind(pybind11::module_& m);
 

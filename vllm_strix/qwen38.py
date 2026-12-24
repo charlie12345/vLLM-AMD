@@ -837,7 +837,7 @@ def _patch_qwen4_dense_w8() -> None:
             if is_dflash and "qkv_proj" in low:
                 # DFlash2 stacks k/v slices directly from layer.self_attn.qkv_proj.weight.
                 continue
-            if low.endswith(".gate") or ".mlp.gate" in low or "shared_expert_gate" in low:
+            if low.endswith(".gate") or low.endswith(".mlp.gate") or "shared_expert_gate" in low:
                 continue
             w = getattr(mod, "weight", None)
             if w is None or w.ndim != 2 or w.shape[1] % 16 != 0 or w.numel() < min_elems:

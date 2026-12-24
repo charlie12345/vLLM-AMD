@@ -435,6 +435,378 @@ __global__ __launch_bounds__(kThreads) void w4_g128_wmma_bf16_kernel(
   }
 }
 
+// Exact FP8 E4M3FN -> 16 bf16 WMMA fragment (value * 2^-8, folded into E8M0 scale * 256.f).
+__device__ __forceinline__ v16bf deq16_fp8_bf16(const uint4 wv) {
+  union {
+    std::uint32_t u[8];
+    v16bf f;
+  } q;
+  const std::uint32_t ws[4] = {wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const std::uint32_t w = ws[i];
+    const std::uint32_t t01 = ((w & 0x7Fu) << 4) | ((w & 0x7F00u) << 12);
+    const std::uint32_t t23 = ((w >> 12) & 0x07F0u) | ((w & 0x7F000000u) >> 4);
+    const std::uint32_t f01 = (t01 + 0x07F007F0u) & 0x08000800u;
+    const std::uint32_t f23 = (t23 + 0x07F007F0u) & 0x08000800u;
+    q.u[i * 2 + 0] = t01 | f01 | (f01 << 1) | (f01 << 2) | ((w & 0x80u) << 8) | ((w & 0x8000u) << 16);
+    q.u[i * 2 + 1] = t23 | f23 | (f23 << 1) | (f23 << 2) | ((w >> 8) & 0x8000u) | (w & 0x80000000u);
+  }
+  return q.f;
+}
+
+__device__ __forceinline__ float e8m0_folded(std::uint8_t e) {
+  return e == 0u ? 0.f : __uint_as_float(static_cast<std::uint32_t>(e) << 23) * 256.f;
+}
+
+// ------------------------------------------------------------------------------------------------
+// W8A16 FP8 E4M3FN (per-tensor smode=0, per-channel smode=1, or block smode=2 with bk % 64 == 0)
+// coalesced WMMA kernel for M <= 16*MT_TILES (MT_TILES in {1, 2}), bf16 activations.
+// ------------------------------------------------------------------------------------------------
+template <int MT_TILES, int WN, int WK, bool BLK>
+__global__ __launch_bounds__(kThreads) void w8_fp8_wmma_bf16_kernel(
+    const std::uint16_t* __restrict__ x, std::int64_t x_stride,
+    const std::uint8_t* __restrict__ w, std::int64_t ldw,
+    const float* __restrict__ scale, int smode, int bn, int bk,
+    const std::uint16_t* __restrict__ bias,
+    std::uint16_t* __restrict__ out, std::int64_t out_stride,
+    int M, int N, int K) {
+  static_assert(WN * WK == kWaves, "WN * WK must equal 8 waves");
+  constexpr int BM = MT_TILES * 16;
+  constexpr int A_STRIDE = 72;
+
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int wn = wave % WN;
+  const int wk = wave / WN;
+  const int col = lane & 15;
+  const int half = lane >> 4;
+
+  const int r_lo = lane >> 2;
+  const int r_hi = r_lo + 8;
+  const int c4 = lane & 3;
+  const int c_off = c4 * 16;
+
+  const int n_base = (blockIdx.x * WN + wn) * 16;
+  const int n = n_base + col;
+  const int n_safe = (n < N) ? n : (N - 1);
+  const int n_lo = (n_base + r_lo < N) ? (n_base + r_lo) : (N - 1);
+  const int n_hi = (n_base + r_hi < N) ? (n_base + r_hi) : (N - 1);
+  const std::uint8_t* wr_lo = w + static_cast<std::int64_t>(n_lo) * ldw;
+  const std::uint8_t* wr_hi = w + static_cast<std::int64_t>(n_hi) * ldw;
+  const int kblocks = BLK ? ((K + bk - 1) / bk) : 1;
+  const float* srow = BLK ? (scale + static_cast<std::int64_t>(n_safe / bn) * kblocks) : nullptr;
+
+  union Smem {
+    struct {
+      uint4 w[kWaves][16][5];
+      std::uint16_t a[WK][BM][A_STRIDE];
+    } kloop;
+    float red[WN][WK][BM][16];
+  };
+  __shared__ Smem smem;
+
+  v8f acc[MT_TILES];
+#pragma unroll
+  for (int t = 0; t < MT_TILES; ++t) acc[t] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+  const int tid_in_wk = wn * 32 + lane;
+  constexpr int threads_per_wk = WN * 32;
+  constexpr int a_u4_total = BM * 8;
+
+  const int num_steps = (K + WK * 64 - 1) / (WK * 64);
+  uint4 wlo_cur = {0, 0, 0, 0}, whi_cur = {0, 0, 0, 0};
+  float sc_cur = 0.f;
+  if (num_steps > 0) {
+    const int k0 = wk * 64;
+    if (k0 + c_off < K) {
+      wlo_cur = load_nt_u4(wr_lo + k0 + c_off);
+      whi_cur = load_nt_u4(wr_hi + k0 + c_off);
+    }
+    if constexpr (BLK) {
+      if (k0 < K) sc_cur = srow[(bk == 128) ? (k0 >> 7) : (k0 / bk)] * 256.f;
+    }
+  }
+  for (int step = 0; step < num_steps; ++step) {
+    const int k = (step * WK + wk) * 64;
+    const bool valid_k = (k < K);
+    const int kn = ((step + 1) * WK + wk) * 64;
+
+#pragma unroll
+    for (int idx = tid_in_wk; idx < a_u4_total; idx += threads_per_wk) {
+      const int am = idx >> 3;
+      const int ak = (idx & 7) << 3;
+      uint4 av = {0, 0, 0, 0};
+      if (valid_k && am < M && (k + ak) < K) {
+        av = *reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(am) * x_stride + k + ak);
+      }
+      *reinterpret_cast<uint4*>(&smem.kloop.a[wk][am][ak]) = av;
+    }
+
+    smem.kloop.w[wave][r_lo][c4] = wlo_cur;
+    smem.kloop.w[wave][r_hi][c4] = whi_cur;
+    __syncthreads();
+
+    uint4 wlo_nxt = {0, 0, 0, 0}, whi_nxt = {0, 0, 0, 0};
+    float sc_nxt = 0.f;
+    if (step + 1 < num_steps && kn < K) {
+      if (kn + c_off < K) {
+        wlo_nxt = load_nt_u4(wr_lo + kn + c_off);
+        whi_nxt = load_nt_u4(wr_hi + kn + c_off);
+      }
+      if constexpr (BLK) {
+        sc_nxt = srow[(bk == 128) ? (kn >> 7) : (kn / bk)] * 256.f;
+      }
+    }
+
+    if (valid_k) {
+      if constexpr (BLK) {
+        v8f p[MT_TILES];
+#pragma unroll
+        for (int t = 0; t < MT_TILES; ++t) p[t] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const v16bf bj = deq16_fp8_bf16(smem.kloop.w[wave][col][j]);
+          const int ko = j * 16;
+#pragma unroll
+          for (int t = 0; t < MT_TILES; ++t) {
+            p[t] = halo::mma(halo::mk_ldg<v16bf>(&smem.kloop.a[wk][t * 16 + col][ko]), bj, p[t]);
+          }
+        }
+#pragma unroll
+        for (int t = 0; t < MT_TILES; ++t) acc[t] += p[t] * sc_cur;
+      } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const v16bf bj = deq16_fp8_bf16(smem.kloop.w[wave][col][j]);
+          const int ko = j * 16;
+#pragma unroll
+          for (int t = 0; t < MT_TILES; ++t) {
+            acc[t] = halo::mma(halo::mk_ldg<v16bf>(&smem.kloop.a[wk][t * 16 + col][ko]), bj, acc[t]);
+          }
+        }
+      }
+    }
+    wlo_cur = wlo_nxt;
+    whi_cur = whi_nxt;
+    sc_cur = sc_nxt;
+    __syncthreads();
+  }
+
+  if constexpr (WK == 1) {
+    if (n < N) {
+      const float s = BLK ? 1.f : ((smode == 0 ? scale[0] : scale[n]) * 256.f);
+      const float b = bias ? from_bf16(bias[n]) : 0.f;
+#pragma unroll
+      for (int t = 0; t < MT_TILES; ++t) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const int m = t * 16 + 2 * e + half;
+          if (m < M) {
+            out[static_cast<std::int64_t>(m) * out_stride + n] =
+                BLK ? to_bf16(acc[t][e] + b) : to_bf16(fmaf(acc[t][e], s, b));
+          }
+        }
+      }
+    }
+  } else {
+#pragma unroll
+    for (int t = 0; t < MT_TILES; ++t) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        smem.red[wn][wk][t * 16 + 2 * e + half][col] = acc[t][e];
+      }
+    }
+    __syncthreads();
+    if (wk == 0 && n < N) {
+      const float s = BLK ? 1.f : ((smode == 0 ? scale[0] : scale[n]) * 256.f);
+      const float b = bias ? from_bf16(bias[n]) : 0.f;
+#pragma unroll
+      for (int t = 0; t < MT_TILES; ++t) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const int mr = t * 16 + 2 * e + half;
+          if (mr < M) {
+            float v = smem.red[wn][0][mr][col];
+#pragma unroll
+            for (int r = 1; r < WK; ++r) v += smem.red[wn][r][mr][col];
+            out[static_cast<std::int64_t>(mr) * out_stride + n] =
+                BLK ? to_bf16(v + b) : to_bf16(fmaf(v, s, b));
+          }
+        }
+      }
+    }
+  }
+}
+
+// ------------------------------------------------------------------------------------------------
+// W8A16 MXFP8 (FP8 E4M3FN + uint8 E8M0 1x32 scales) coalesced WMMA kernel for M <= 16*MT_TILES.
+// ------------------------------------------------------------------------------------------------
+template <int MT_TILES, int WN, int WK>
+__global__ __launch_bounds__(kThreads) void w8_mxfp8_wmma_bf16_kernel(
+    const std::uint16_t* __restrict__ x, std::int64_t x_stride,
+    const std::uint8_t* __restrict__ w, std::int64_t ldw,
+    const std::uint8_t* __restrict__ scale_e8m0, const std::uint16_t* __restrict__ bias,
+    std::uint16_t* __restrict__ out, std::int64_t out_stride,
+    int M, int N, int K) {
+  static_assert(WN * WK == kWaves, "WN * WK must equal 8 waves");
+  constexpr int BM = MT_TILES * 16;
+  constexpr int A_STRIDE = 72;
+
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int wn = wave % WN;
+  const int wk = wave / WN;
+  const int col = lane & 15;
+  const int half = lane >> 4;
+
+  const int r_lo = lane >> 2;
+  const int r_hi = r_lo + 8;
+  const int c4 = lane & 3;
+  const int c_off = c4 * 16;
+
+  const int n_base = (blockIdx.x * WN + wn) * 16;
+  const int n = n_base + col;
+  const int n_lo = (n_base + r_lo < N) ? (n_base + r_lo) : (N - 1);
+  const int n_hi = (n_base + r_hi < N) ? (n_base + r_hi) : (N - 1);
+  const std::uint8_t* wr_lo = w + static_cast<std::int64_t>(n_lo) * ldw;
+  const std::uint8_t* wr_hi = w + static_cast<std::int64_t>(n_hi) * ldw;
+  const int kblocks = K >> 5;
+  const std::uint8_t* sr_col = scale_e8m0 + static_cast<std::int64_t>(n < N ? n : (N - 1)) * kblocks;
+
+  union Smem {
+    struct {
+      uint4 w[kWaves][16][5];
+      std::uint16_t a[WK][BM][A_STRIDE];
+    } kloop;
+    float red[WN][WK][BM][16];
+  };
+  __shared__ Smem smem;
+
+  v8f acc[MT_TILES];
+#pragma unroll
+  for (int t = 0; t < MT_TILES; ++t) acc[t] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+  const int tid_in_wk = wn * 32 + lane;
+  constexpr int threads_per_wk = WN * 32;
+  constexpr int a_u4_total = BM * 8;
+
+  const int num_steps = (K + WK * 64 - 1) / (WK * 64);
+  uint4 wlo_cur = {0, 0, 0, 0}, whi_cur = {0, 0, 0, 0};
+  std::uint8_t sc0_cur = 0, sc1_cur = 0;
+  if (num_steps > 0) {
+    const int k0 = wk * 64;
+    if (k0 + c_off < K) {
+      wlo_cur = load_nt_u4(wr_lo + k0 + c_off);
+      whi_cur = load_nt_u4(wr_hi + k0 + c_off);
+    }
+    if (k0 < K) {
+      sc0_cur = sr_col[k0 >> 5];
+      sc1_cur = (k0 + 32 < K) ? sr_col[(k0 >> 5) + 1] : 0;
+    }
+  }
+  for (int step = 0; step < num_steps; ++step) {
+    const int k = (step * WK + wk) * 64;
+    const bool valid_k = (k < K);
+    const int kn = ((step + 1) * WK + wk) * 64;
+
+#pragma unroll
+    for (int idx = tid_in_wk; idx < a_u4_total; idx += threads_per_wk) {
+      const int am = idx >> 3;
+      const int ak = (idx & 7) << 3;
+      uint4 av = {0, 0, 0, 0};
+      if (valid_k && am < M && (k + ak) < K) {
+        av = *reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(am) * x_stride + k + ak);
+      }
+      *reinterpret_cast<uint4*>(&smem.kloop.a[wk][am][ak]) = av;
+    }
+
+    smem.kloop.w[wave][r_lo][c4] = wlo_cur;
+    smem.kloop.w[wave][r_hi][c4] = whi_cur;
+    __syncthreads();
+
+    uint4 wlo_nxt = {0, 0, 0, 0}, whi_nxt = {0, 0, 0, 0};
+    std::uint8_t sc0_nxt = 0, sc1_nxt = 0;
+    if (step + 1 < num_steps && kn < K) {
+      if (kn + c_off < K) {
+        wlo_nxt = load_nt_u4(wr_lo + kn + c_off);
+        whi_nxt = load_nt_u4(wr_hi + kn + c_off);
+      }
+      sc0_nxt = sr_col[kn >> 5];
+      sc1_nxt = (kn + 32 < K) ? sr_col[(kn >> 5) + 1] : 0;
+    }
+
+    if (valid_k) {
+      const float s0 = e8m0_folded(sc0_cur);
+      const float s1 = e8m0_folded(sc1_cur);
+      // First 32 weights (j = 0, 1) sharing E8M0 scale s0
+      const v16bf b0 = deq16_fp8_bf16(smem.kloop.w[wave][col][0]);
+      const v16bf b1 = deq16_fp8_bf16(smem.kloop.w[wave][col][1]);
+#pragma unroll
+      for (int t = 0; t < MT_TILES; ++t) {
+        v8f p = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        p = halo::mma(halo::mk_ldg<v16bf>(&smem.kloop.a[wk][t * 16 + col][0]), b0, p);
+        p = halo::mma(halo::mk_ldg<v16bf>(&smem.kloop.a[wk][t * 16 + col][16]), b1, p);
+        acc[t] += p * s0;
+      }
+      // Second 32 weights (j = 2, 3) sharing E8M0 scale s1
+      const v16bf b2 = deq16_fp8_bf16(smem.kloop.w[wave][col][2]);
+      const v16bf b3 = deq16_fp8_bf16(smem.kloop.w[wave][col][3]);
+#pragma unroll
+      for (int t = 0; t < MT_TILES; ++t) {
+        v8f p = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        p = halo::mma(halo::mk_ldg<v16bf>(&smem.kloop.a[wk][t * 16 + col][32]), b2, p);
+        p = halo::mma(halo::mk_ldg<v16bf>(&smem.kloop.a[wk][t * 16 + col][48]), b3, p);
+        acc[t] += p * s1;
+      }
+    }
+    wlo_cur = wlo_nxt;
+    whi_cur = whi_nxt;
+    sc0_cur = sc0_nxt;
+    sc1_cur = sc1_nxt;
+    __syncthreads();
+  }
+
+  if constexpr (WK == 1) {
+    if (n < N) {
+      const float b = bias ? from_bf16(bias[n]) : 0.f;
+#pragma unroll
+      for (int t = 0; t < MT_TILES; ++t) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const int m = t * 16 + 2 * e + half;
+          if (m < M) out[static_cast<std::int64_t>(m) * out_stride + n] = to_bf16(acc[t][e] + b);
+        }
+      }
+    }
+  } else {
+#pragma unroll
+    for (int t = 0; t < MT_TILES; ++t) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        smem.red[wn][wk][t * 16 + 2 * e + half][col] = acc[t][e];
+      }
+    }
+    __syncthreads();
+    if (wk == 0 && n < N) {
+      const float b = bias ? from_bf16(bias[n]) : 0.f;
+#pragma unroll
+      for (int t = 0; t < MT_TILES; ++t) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const int mr = t * 16 + 2 * e + half;
+          if (mr < M) {
+            float v = smem.red[wn][0][mr][col];
+#pragma unroll
+            for (int r = 1; r < WK; ++r) v += smem.red[wn][r][mr][col];
+            out[static_cast<std::int64_t>(mr) * out_stride + n] = to_bf16(v + b);
+          }
+        }
+      }
+    }
+  }
+}
+
 void check_hip(const char* what) {
   const hipError_t e = hipGetLastError();
   if (e != hipSuccess) throw std::runtime_error(std::string("strix_kernels ") + what + ": " + hipGetErrorString(e));
@@ -467,6 +839,67 @@ void w8_i8_wmma_bf16(const std::uint16_t* x, std::int64_t x_stride, const std::u
   if (M <= 16) launch.template operator()<1>();
   else launch.template operator()<2>();
   check_hip("w8_i8_wmma_bf16");
+}
+
+void w8_fp8_wmma_bf16(const std::uint16_t* x, std::int64_t x_stride, const std::uint8_t* w, std::int64_t ldw,
+                      const float* scale, int smode, int bn, int bk, const std::uint16_t* bias, std::uint16_t* out,
+                      std::int64_t out_stride, int M, int N, int K, int cfg, hipStream_t s) {
+  if (M <= 0 || N <= 0) return;
+  if (M > 32 || (K % 32) != 0)
+    throw std::invalid_argument("strix_kernels: w8_fp8_wmma_bf16 requires 1 <= M <= 32 and K % 32 == 0");
+  if (smode == 2 && (bn <= 0 || bk <= 0 || (bk % 64) != 0))
+    throw std::invalid_argument("strix_kernels: w8_fp8_wmma_bf16 block mode requires bk % 64 == 0");
+  if (ldw <= 0) ldw = K;
+  auto launch = [&]<int MT_TILES, bool BLK>() {
+    if (cfg == 1) {
+      dim3 grid((N + 63) / 64);
+      hipLaunchKernelGGL((w8_fp8_wmma_bf16_kernel<MT_TILES, 4, 2, BLK>), grid, dim3(kThreads), 0, s,
+                         x, x_stride, w, ldw, scale, smode, bn, bk, bias, out, out_stride, M, N, K);
+    } else if (cfg == 2) {
+      dim3 grid((N + 127) / 128);
+      hipLaunchKernelGGL((w8_fp8_wmma_bf16_kernel<MT_TILES, 8, 1, BLK>), grid, dim3(kThreads), 0, s,
+                         x, x_stride, w, ldw, scale, smode, bn, bk, bias, out, out_stride, M, N, K);
+    } else {
+      dim3 grid((N + 31) / 32);
+      hipLaunchKernelGGL((w8_fp8_wmma_bf16_kernel<MT_TILES, 2, 4, BLK>), grid, dim3(kThreads), 0, s,
+                         x, x_stride, w, ldw, scale, smode, bn, bk, bias, out, out_stride, M, N, K);
+    }
+  };
+  if (smode == 2) {
+    if (M <= 16) launch.template operator()<1, true>();
+    else launch.template operator()<2, true>();
+  } else {
+    if (M <= 16) launch.template operator()<1, false>();
+    else launch.template operator()<2, false>();
+  }
+  check_hip("w8_fp8_wmma_bf16");
+}
+
+void w8_mxfp8_wmma_bf16(const std::uint16_t* x, std::int64_t x_stride, const std::uint8_t* w, std::int64_t ldw,
+                        const std::uint8_t* scale_e8m0, const std::uint16_t* bias, std::uint16_t* out,
+                        std::int64_t out_stride, int M, int N, int K, int cfg, hipStream_t s) {
+  if (M <= 0 || N <= 0) return;
+  if (M > 32 || (K % 32) != 0)
+    throw std::invalid_argument("strix_kernels: w8_mxfp8_wmma_bf16 requires 1 <= M <= 32 and K % 32 == 0");
+  if (ldw <= 0) ldw = K;
+  auto launch = [&]<int MT_TILES>() {
+    if (cfg == 1) {
+      dim3 grid((N + 63) / 64);
+      hipLaunchKernelGGL((w8_mxfp8_wmma_bf16_kernel<MT_TILES, 4, 2>), grid, dim3(kThreads), 0, s,
+                         x, x_stride, w, ldw, scale_e8m0, bias, out, out_stride, M, N, K);
+    } else if (cfg == 2) {
+      dim3 grid((N + 127) / 128);
+      hipLaunchKernelGGL((w8_mxfp8_wmma_bf16_kernel<MT_TILES, 8, 1>), grid, dim3(kThreads), 0, s,
+                         x, x_stride, w, ldw, scale_e8m0, bias, out, out_stride, M, N, K);
+    } else {
+      dim3 grid((N + 31) / 32);
+      hipLaunchKernelGGL((w8_mxfp8_wmma_bf16_kernel<MT_TILES, 2, 4>), grid, dim3(kThreads), 0, s,
+                         x, x_stride, w, ldw, scale_e8m0, bias, out, out_stride, M, N, K);
+    }
+  };
+  if (M <= 16) launch.template operator()<1>();
+  else launch.template operator()<2>();
+  check_hip("w8_mxfp8_wmma_bf16");
 }
 
 void w4_g128_wmma_bf16(const std::uint16_t* x, std::int64_t x_stride, float* x_gsum,

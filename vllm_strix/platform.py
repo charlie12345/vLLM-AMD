@@ -53,6 +53,19 @@ class StrixRocmPlatform(RocmPlatform):
                 cc.custom_ops.append("+strix_ar_rms_v1")
 
     @classmethod
+    def get_default_ir_op_priority(cls, vllm_config):
+        cfg = super().get_default_ir_op_priority(vllm_config)
+        # On gfx1151 (AITER=0), RocmPlatform defaults to ["native"] when Inductor is active,
+        # which runs unfused 6-kernel PyTorch x.float().pow(2).mean() on every RMSNorm (9x slower
+        # than torch.ops._C.rms_norm on both prefill and decode!). Prioritize vllm_c ahead of native.
+        if os.environ.get("VLLM_STRIX_VLLM_C_RMSNORM", "1") != "0":
+            if "vllm_c" not in cfg.rms_norm:
+                cfg.rms_norm = ["vllm_c", *cfg.rms_norm]
+            if "vllm_c" not in cfg.fused_add_rms_norm:
+                cfg.fused_add_rms_norm = ["vllm_c", *cfg.fused_add_rms_norm]
+        return cfg
+
+    @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads=None):
         # Default attention backend when none is selected: ROCM_SEGMENTED_ATTN measured fastest on
         # gfx1151 (prefill 7K 593 -> 707 tok/s vs ROCM_ATTN, decode after 7K +6%).

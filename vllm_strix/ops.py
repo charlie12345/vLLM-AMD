@@ -46,9 +46,10 @@ def _w4_linear(
         x2 = x2.contiguous()
     M = x2.shape[0]
     bf16 = x.dtype == torch.bfloat16
+    w4_wmma_min_m = 9 if (N <= 3072 or K == 2048) else (6 if K < 2048 else 4)
     if (
         bf16
-        and 4 <= M <= 32
+        and w4_wmma_min_m <= M <= 32
         and group == 128
         and K % 128 == 0
         and zmode in (0, 1, 2)
@@ -58,7 +59,7 @@ def _w4_linear(
         if x2.stride(0) % 8 != 0:
             x2 = x2.contiguous()
         x_gsum = torch.empty((M, K // 128), dtype=torch.float32, device=x.device)
-        cfg = 0 if (N <= 3072 or K <= 2048) else 1
+        cfg = 0 if (N <= 2048 or K == 2048) else 1
         _C.w4_g128_wmma_bf16(
             x2.data_ptr(), x2.stride(0), x_gsum.data_ptr(),
             w.data_ptr(), w.stride(0), scales.data_ptr(), _ptr(zeros), zmode,
@@ -140,6 +141,7 @@ def _moe_w4(
     zmode: int,
     group: int,
     act: int,
+    swiglu_limit: float = 0.0,
 ) -> torch.Tensor:
     T, H = x.shape
     top_k = topk_ids.shape[1]
@@ -156,7 +158,7 @@ def _moe_w4(
     pairs = T * top_k
     down_part = (
         torch.empty((pairs, H), dtype=torch.float32, device=x.device)
-        if (2 <= T <= 12 and pairs <= 96)
+        if (2 <= T <= 12 and pairs <= 128)
         else None
     )
     out = torch.empty((T, H), dtype=x.dtype, device=x.device)
@@ -165,11 +167,12 @@ def _moe_w4(
     _C.moe_w4(x.data_ptr(), x.stride(0), ids.data_ptr(), tw.data_ptr(), _ptr(emap), T, top_k, w13.data_ptr(),
               s13.data_ptr(), _ptr(z13), w2.data_ptr(), s2.data_ptr(), _ptr(z2), zmode, inter.data_ptr(),
               out.data_ptr(), H, I, H, group, act, x.dtype == torch.bfloat16, _stream(),
-              down_part=_ptr(down_part))
+              down_part=_ptr(down_part), swiglu_limit=float(swiglu_limit))
     return out
 
 
-def _moe_w4_fake(x, topk_weights, topk_ids, w13, s13, z13, w2, s2, z2, expert_map, zmode, group, act):
+def _moe_w4_fake(x, topk_weights, topk_ids, w13, s13, z13, w2, s2, z2, expert_map, zmode, group, act,
+                 swiglu_limit=0.0):
     return torch.empty_like(x)
 
 
@@ -267,12 +270,40 @@ def _w8_linear(
         and fmt == 1
         and smode == 1
         and K % 32 == 0
-        and ((9 <= M <= 32) if N > 3072 else (5 <= M <= 32))
+        and ((5 <= M <= 32) if (2560 <= N <= 3072 and K <= 2048) else (9 <= M <= 32))
         and os.environ.get("VLLM_STRIX_DENSE_WMMA", "1") != "0"
     ):
         out = torch.empty((M, N), dtype=x.dtype, device=x.device)
         cfg = 1 if (N <= 3072 or M > 16) else 0
         _C.w8_i8_wmma_bf16(
+            x2.data_ptr(), x2.stride(0), w.data_ptr(), w.stride(0),
+            scale.data_ptr(), _ptr(bias), out.data_ptr(), N, M, N, K, cfg, _stream(),
+        )
+    elif (
+        bf16
+        and fmt == 0
+        and (smode in (0, 1) or (smode == 2 and bk % 64 == 0))
+        and K % 32 == 0
+        and ((4 <= M <= 32) if (K == 1024 and N >= 4096 and w.stride(0) % 1024 != 0) else (9 <= M <= 32))
+        and os.environ.get("VLLM_STRIX_DENSE_WMMA", "1") != "0"
+    ):
+        out = torch.empty((M, N), dtype=x.dtype, device=x.device)
+        cfg = 1 if (K <= 3072 or M > 16) else 0
+        _C.w8_fp8_wmma_bf16(
+            x2.data_ptr(), x2.stride(0), w.data_ptr(), w.stride(0),
+            scale.data_ptr(), smode, bn, bk, _ptr(bias), out.data_ptr(), N, M, N, K, cfg, _stream(),
+        )
+    elif (
+        bf16
+        and fmt == 0
+        and smode == 3
+        and K % 32 == 0
+        and int(os.environ.get("VLLM_STRIX_MXFP8_WMMA_MIN_M", "99")) <= M <= 32
+        and os.environ.get("VLLM_STRIX_DENSE_WMMA", "1") != "0"
+    ):
+        out = torch.empty((M, N), dtype=x.dtype, device=x.device)
+        cfg = 1 if (N <= 3072 or M > 16) else 0
+        _C.w8_mxfp8_wmma_bf16(
             x2.data_ptr(), x2.stride(0), w.data_ptr(), w.stride(0),
             scale.data_ptr(), _ptr(bias), out.data_ptr(), N, M, N, K, cfg, _stream(),
         )
@@ -643,7 +674,12 @@ def _moe_wmma(
                  (s_tail, e_tail, ntps.data_ptr() + 4, cap_tail // 32, tail_cfg))
     else:
         if cfg < 0:
-            cfg = moe_wmma_cfg(T, top_k, num_align, kgran)
+            if bfmt == 0 and zmode == 0 and bf16 and MOE_WMMA_CFG < 0:
+                # INT4_SYM_DIRECT (BFMT=9, kDirectAcc=true): BM=128 (cfg=2) wins from 2K..8K with zero spill.
+                tpe = T * top_k / max(1, num_align)
+                cfg = 5 if tpe < 24 else 2
+            else:
+                cfg = moe_wmma_cfg(T, top_k, num_align, kgran)
         bm = _C.moe_wmma_bm(cfg)
         sorted_ids, expert_ids, ntp = moe_align_block_size(topk_ids, bm, num_align, expert_map)
         sorted_ids = sorted_ids.to(torch.int32) if sorted_ids.dtype != torch.int32 else sorted_ids
@@ -714,7 +750,12 @@ direct_register_custom_op("moe_wmma", _moe_wmma, fake_impl=_moe_wmma_fake, targe
 
 
 # ------------------------------------------------------------------------------------------
-# 3-bit (NK3) MoE decode (csrc/kernels/w3.hip).
+# 3-bit (NK3) MoE decode (csrc/kernels/w3.hip, with W3_DEDUP for 2 <= T <= 12) + prefill (moe_wmma bfmt 3/4).
+W3_MAX_T = int(os.environ.get("VLLM_STRIX_W3_MAX_T", "12"))
+W3_DEDUP = os.environ.get("VLLM_STRIX_W3_DEDUP", "1") == "1"
+W3_WMMA = os.environ.get("VLLM_STRIX_W3_WMMA", "1") == "1"
+
+
 def _moe_w3(
     x: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -722,7 +763,7 @@ def _moe_w3(
     lo13: torch.Tensor,
     hi13: torch.Tensor,
     s13: torch.Tensor,
-    z13: torch.Tensor,
+    z13: torch.Tensor | None,
     lo2: torch.Tensor,
     hi2: torch.Tensor,
     s2: torch.Tensor,
@@ -736,18 +777,31 @@ def _moe_w3(
     T, H = x.shape
     top_k = topk_ids.shape[1]
     I = lo2.shape[2] * 4
+    if T == 0:
+        return torch.empty((0, H), dtype=x.dtype, device=x.device)
+    if T > W3_MAX_T and W3_WMMA:
+        bfmt = 4 if (b13 is not None and b2 is not None) else 3
+        global_e = lo13.shape[0] if expert_map is None else int(expert_map.numel())
+        return torch.ops.strix.moe_wmma(
+            x, topk_weights, topk_ids, lo13, s13, z13, lo2, s2, z2, expert_map,
+            global_e, bfmt, 0, group, 0, 0, -1, hi13, hi2, b13, b2,
+        )
     x = x.contiguous()
     ids = (topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)).contiguous()
     tw = (topk_weights if topk_weights.dtype == torch.float32 else topk_weights.float()).contiguous()
     emap = None if expert_map is None else (expert_map if expert_map.dtype == torch.int32 else expert_map.to(torch.int32))
     inter = torch.empty((T * top_k, I), dtype=x.dtype, device=x.device)
     out = torch.empty((T, H), dtype=x.dtype, device=x.device)
-    if T == 0:
-        return out
+    dp = (torch.empty((T * top_k, H), dtype=torch.float32, device=x.device)
+          if (W3_DEDUP and 2 <= T <= 12 and T * top_k <= 96) else None)
+    xg = (torch.empty((T, H // group), dtype=torch.float32, device=x.device)
+          if (dp is not None and b13 is not None) else None)
+    ig = (torch.empty((T * top_k, I // group), dtype=torch.float32, device=x.device)
+          if (dp is not None and b2 is not None) else None)
     _C.moe_w3(x.data_ptr(), x.stride(0), ids.data_ptr(), tw.data_ptr(), _ptr(emap), T, top_k, lo13.data_ptr(),
               hi13.data_ptr(), s13.data_ptr(), _ptr(z13), lo2.data_ptr(), hi2.data_ptr(), s2.data_ptr(),
               _ptr(z2), inter.data_ptr(), out.data_ptr(), H, I, H, group, x.dtype == torch.bfloat16, _stream(),
-              b13=_ptr(b13), b2=_ptr(b2))
+              b13=_ptr(b13), b2=_ptr(b2), down_part=_ptr(dp), x_gsum=_ptr(xg), inter_gsum=_ptr(ig))
     return out
 
 
@@ -1205,6 +1259,56 @@ def _gate_linear_fake(x, w, out_bf16):
 
 
 direct_register_custom_op("gate_linear", _gate_linear, fake_impl=_gate_linear_fake, target_lib=strix_lib)
+
+
+def _sigmoid_bias_topk(
+    logits: torch.Tensor,
+    bias: torch.Tensor | None,
+    is_padding: torch.Tensor | None,
+    top_k: int,
+    renormalize: bool,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    T, E = logits.shape
+    l = logits if logits.stride(-1) == 1 else logits.contiguous()
+    b = None if bias is None else (bias if bias.is_contiguous() else bias.contiguous())
+    pad = None if is_padding is None else (is_padding if is_padding.is_contiguous() else is_padding.contiguous())
+    out_w = torch.empty((T, top_k), dtype=torch.float32, device=l.device)
+    out_ids = torch.empty((T, top_k), dtype=torch.int32, device=l.device)
+    if T > 0:
+        _C.sigmoid_bias_topk(
+            l.data_ptr(),
+            l.stride(0),
+            l.dtype == torch.bfloat16,
+            0 if b is None else b.data_ptr(),
+            False if b is None else (b.dtype == torch.bfloat16),
+            0 if pad is None else pad.data_ptr(),
+            out_w.data_ptr(),
+            out_ids.data_ptr(),
+            T,
+            E,
+            int(top_k),
+            bool(renormalize),
+            float(scale),
+            _stream(),
+        )
+    return out_w, out_ids
+
+
+def _sigmoid_bias_topk_fake(logits, bias, is_padding, top_k, renormalize, scale):
+    T = logits.shape[0]
+    return (
+        torch.empty((T, top_k), dtype=torch.float32, device=logits.device),
+        torch.empty((T, top_k), dtype=torch.int32, device=logits.device),
+    )
+
+
+direct_register_custom_op(
+    "sigmoid_bias_topk",
+    _sigmoid_bias_topk,
+    fake_impl=_sigmoid_bias_topk_fake,
+    target_lib=strix_lib,
+)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1688,3 +1792,325 @@ def sparse_mqa_bf16_fwd(
         _stream(),
     )
     return out, max_logits, lse
+
+
+# ---------------------------------------------------------------------------------------------
+# Native RDNA 3.5 (gfx1151) FITQ custom ops (csrc/kernels/fitq.hip).
+# ---------------------------------------------------------------------------------------------
+FITQ_MOE_DECODE_MAX_T = int(os.environ.get("VLLM_STRIX_FITQ_MOE_DECODE_MAX_T", "12"))
+
+
+def _fitq_rot_quant_a8(
+    x: torch.Tensor,
+    sign_in: torch.Tensor | None,
+    rot_in: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    K = x.shape[-1]
+    x2 = x.reshape(-1, K)
+    if x2.dtype != torch.bfloat16:
+        x2 = x2.to(torch.bfloat16)
+    if x2.stride(-1) != 1:
+        x2 = x2.contiguous()
+    M = x2.shape[0]
+    a = torch.empty((M, K), dtype=torch.int8, device=x.device)
+    a_scale = torch.empty((M,), dtype=torch.float32, device=x.device)
+    a_sum = torch.empty((M,), dtype=torch.int32, device=x.device)
+    if M > 0:
+        _C.fitq_rot_quant_a8(
+            x2.data_ptr(), x2.stride(0), _ptr(sign_in), 0, 0, 1,
+            a.data_ptr(), a_scale.data_ptr(), a_sum.data_ptr(),
+            M, K, int(rot_in), _stream(),
+        )
+    return a, a_scale, a_sum
+
+
+def _fitq_rot_quant_a8_fake(x, sign_in, rot_in):
+    K = x.shape[-1]
+    M = x.numel() // K
+    return (
+        torch.empty((M, K), dtype=torch.int8, device=x.device),
+        torch.empty((M,), dtype=torch.float32, device=x.device),
+        torch.empty((M,), dtype=torch.int32, device=x.device),
+    )
+
+
+direct_register_custom_op(
+    "fitq_rot_quant_a8", _fitq_rot_quant_a8, fake_impl=_fitq_rot_quant_a8_fake, target_lib=strix_lib
+)
+
+
+def _fitq_linear_prequant(
+    a: torch.Tensor,
+    a_scale: torch.Tensor,
+    a_sum: torch.Tensor,
+    streams: torch.Tensor,
+    s_row: torch.Tensor,
+    out_signs: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    unit: float,
+    code_id: int,
+    rot_out: int,
+) -> torch.Tensor:
+    M, K = a.shape
+    N = s_row.shape[0]
+    out = torch.empty((M, N), dtype=torch.bfloat16, device=a.device)
+    if M > 0:
+        b_bf16 = None if bias is None else (bias if bias.dtype == torch.bfloat16 else bias.to(torch.bfloat16))
+        _C.fitq_linear_a8(
+            a.data_ptr(), a_scale.data_ptr(), a_sum.data_ptr(),
+            streams.data_ptr(), s_row.data_ptr(), _ptr(out_signs), _ptr(b_bf16),
+            float(unit), int(code_id), int(rot_out),
+            out.data_ptr(), out.stride(0), M, N, K, _stream(),
+        )
+    return out
+
+
+def _fitq_linear_prequant_fake(a, a_scale, a_sum, streams, s_row, out_signs, bias, unit, code_id, rot_out):
+    return torch.empty((a.shape[0], s_row.shape[0]), dtype=torch.bfloat16, device=a.device)
+
+
+direct_register_custom_op(
+    "fitq_linear_prequant", _fitq_linear_prequant, fake_impl=_fitq_linear_prequant_fake, target_lib=strix_lib
+)
+
+
+def _fitq_linear(
+    x: torch.Tensor,
+    streams: torch.Tensor,
+    s_row: torch.Tensor,
+    sign_in: torch.Tensor | None,
+    out_signs: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    unit: float,
+    code_id: int,
+    rot_in: int,
+    rot_out: int,
+) -> torch.Tensor:
+    orig_shape = x.shape[:-1]
+    N = s_row.shape[0]
+    a, a_scale, a_sum = _fitq_rot_quant_a8(x, sign_in, rot_in)
+    out = _fitq_linear_prequant(a, a_scale, a_sum, streams, s_row, out_signs, bias, unit, code_id, rot_out)
+    return out.reshape(*orig_shape, N)
+
+
+def _fitq_linear_fake(x, streams, s_row, sign_in, out_signs, bias, unit, code_id, rot_in, rot_out):
+    return torch.empty((*x.shape[:-1], s_row.shape[0]), dtype=torch.bfloat16, device=x.device)
+
+
+direct_register_custom_op("fitq_linear", _fitq_linear, fake_impl=_fitq_linear_fake, target_lib=strix_lib)
+
+
+def _fitq_plain8_linear(
+    x: torch.Tensor,
+    w_i8: torch.Tensor,
+    s_row_f32: torch.Tensor,
+    sign_in: torch.Tensor | None,
+    out_signs: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    rot_in: int,
+    rot_out: int,
+) -> torch.Tensor:
+    """FITQ plain8 matrix (FORMAT.md §5.2): w_i8 = (u8 ^ 0x80).view(int8) eliminates centre term!"""
+    orig_shape = x.shape[:-1]
+    K = x.shape[-1]
+    N = w_i8.shape[0]
+    x2 = x.reshape(-1, K)
+    if x2.dtype != torch.bfloat16:
+        x2 = x2.to(torch.bfloat16)
+    M = x2.shape[0]
+    if M == 0:
+        return torch.empty((*orig_shape, N), dtype=torch.bfloat16, device=x.device)
+    if rot_in > 1:
+        a, a_scale, _ = _fitq_rot_quant_a8(x2, sign_in, rot_in)
+        xin = (a.to(torch.bfloat16) * a_scale.unsqueeze(-1).to(torch.bfloat16)).contiguous()
+    else:
+        xin = x2.contiguous()
+    b_apply = None if rot_out > 1 else bias
+    out = _w8_linear(xin, w_i8, 1, s_row_f32, 1, 0, 0, b_apply)
+    if rot_out > 1:
+        b_bf16 = None if bias is None else (bias if bias.dtype == torch.bfloat16 else bias.to(torch.bfloat16))
+        _C.fitq_unrot_out_bf16(
+            out.data_ptr(), out.stride(0), _ptr(out_signs), _ptr(b_bf16),
+            M, N, int(rot_out), _stream(),
+        )
+    return out.reshape(*orig_shape, N)
+
+
+def _fitq_plain8_linear_fake(x, w_i8, s_row_f32, sign_in, out_signs, bias, rot_in, rot_out):
+    return torch.empty((*x.shape[:-1], w_i8.shape[0]), dtype=torch.bfloat16, device=x.device)
+
+
+direct_register_custom_op(
+    "fitq_plain8_linear", _fitq_plain8_linear, fake_impl=_fitq_plain8_linear_fake, target_lib=strix_lib
+)
+
+
+def _fitq_int8row_embedding(
+    input_ids: torch.Tensor,
+    w_i8: torch.Tensor,
+    scale_f16: torch.Tensor,
+) -> torch.Tensor:
+    """FITQ int8row embedding gather (FORMAT.md §5.3): w_i8 = (u8 ^ 0x80).view(int8), val = w_i8 * scale."""
+    rows = torch.nn.functional.embedding(input_ids, w_i8)
+    sc = torch.nn.functional.embedding(input_ids, scale_f16.unsqueeze(-1))
+    return (rows.to(torch.float32) * sc.to(torch.float32)).to(torch.bfloat16)
+
+
+def _fitq_int8row_embedding_fake(input_ids, w_i8, scale_f16):
+    return torch.empty((*input_ids.shape, w_i8.shape[1]), dtype=torch.bfloat16, device=w_i8.device)
+
+
+direct_register_custom_op(
+    "fitq_int8row_embedding", _fitq_int8row_embedding, fake_impl=_fitq_int8row_embedding_fake, target_lib=strix_lib
+)
+
+
+def _fitq_moe(
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    gu_streams: torch.Tensor,
+    gu_offs: torch.Tensor,
+    gu_codes: torch.Tensor,
+    gu_srow: torch.Tensor,
+    gu_out_signs: torch.Tensor | None,
+    gu_units: torch.Tensor,
+    gu_sign_in: torch.Tensor | None,
+    gu_rot_in: int,
+    gu_rot_out: int,
+    gu_homog: int,
+    dn_streams: torch.Tensor,
+    dn_offs: torch.Tensor,
+    dn_codes: torch.Tensor,
+    dn_srow: torch.Tensor,
+    dn_out_signs: torch.Tensor | None,
+    dn_units: torch.Tensor,
+    dn_sign_in: torch.Tensor | None,
+    dn_rot_in: int,
+    dn_rot_out: int,
+    dn_homog: int,
+    num_experts: int,
+    act_mode: int = 0,
+    gate_cap: float = 0.0,
+    up_cap: float = 0.0,
+    reduce_out: bool = True,
+) -> torch.Tensor:
+    """Native gfx1151 FITQ routed MoE (decode sudot4 + prefill iu8 WMMA, mixed-precision per expert).
+
+    act_mode: 0 = silu_and_mul([gate; up]), 1 = softcapped SiTU ([gate; up]), 2 = softcapped SiTU (interleaved).
+    """
+    from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_block_size
+
+    T, H = x.shape
+    top_k = topk_ids.shape[1]
+    N13 = gu_srow.shape[1]
+    I = N13 // 2
+    nv = T * top_k
+    if T == 0:
+        return torch.empty((0, H), dtype=torch.bfloat16, device=x.device)
+
+    x2 = x if (x.dtype == torch.bfloat16 and x.is_contiguous()) else x.to(torch.bfloat16).contiguous()
+    ids32 = (topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)).contiguous()
+    tw = (topk_weights if topk_weights.dtype == torch.float32 else topk_weights.float()).contiguous()
+    s = _stream()
+
+    # 1. Input rotation + INT8 quantize (shared across all routed experts!)
+    a1 = torch.empty((T, H), dtype=torch.int8, device=x.device)
+    sc1 = torch.empty((T,), dtype=torch.float32, device=x.device)
+    sm1 = torch.empty((T,), dtype=torch.int32, device=x.device)
+    _C.fitq_rot_quant_a8(
+        x2.data_ptr(), x2.stride(0), _ptr(gu_sign_in), 0, 0, 1,
+        a1.data_ptr(), sc1.data_ptr(), sm1.data_ptr(), T, H, int(gu_rot_in), s,
+    )
+
+    c1 = torch.empty((nv, N13), dtype=torch.bfloat16, device=x.device)
+    use_decode = T <= FITQ_MOE_DECODE_MAX_T and nv <= 96
+
+    if use_decode:
+        _C.fitq_moe_decode_a8(
+            a1.data_ptr(), sc1.data_ptr(), sm1.data_ptr(), ids32.data_ptr(),
+            nv, top_k, gu_streams.data_ptr(), gu_offs.data_ptr(), gu_codes.data_ptr(),
+            gu_srow.data_ptr(), _ptr(gu_out_signs), gu_units.data_ptr(), 0,
+            int(gu_rot_out), c1.data_ptr(), c1.stride(0), N13, H, s,
+        )
+    else:
+        tpe = nv / max(1, int(num_experts))
+        bm = 128 if tpe >= 24 else (64 if tpe >= 12 else 32)
+        sids, eids, ntp = moe_align_block_size(ids32, bm, int(num_experts), ignore_invalid_experts=True)[:3]
+        sids = sids.to(torch.int32) if sids.dtype != torch.int32 else sids
+        eids = eids.to(torch.int32) if eids.dtype != torch.int32 else eids
+        ntp = ntp.to(torch.int32) if ntp.dtype != torch.int32 else ntp
+        em_blocks = sids.numel() // bm
+        _C.fitq_moe_wmma_a8(
+            a1.data_ptr(), sc1.data_ptr(), sm1.data_ptr(),
+            gu_streams.data_ptr(), gu_offs.data_ptr(), gu_codes.data_ptr(),
+            gu_srow.data_ptr(), _ptr(gu_out_signs), gu_units.data_ptr(),
+            sids.data_ptr(), eids.data_ptr(), ntp.data_ptr(),
+            em_blocks, nv, top_k, 0, int(gu_homog), int(gu_rot_out),
+            c1.data_ptr(), c1.stride(0), N13, H, bm, s,
+        )
+
+    # 2. Activation
+    if act_mode == 0:
+        inter = torch.empty((nv, I), dtype=torch.bfloat16, device=x.device)
+        torch.ops._C.silu_and_mul(inter, c1)
+    else:
+        if act_mode == 1:
+            g, u = c1[:, :I].float(), c1[:, I:].float()
+        else:
+            g, u = c1[:, 0::2].float(), c1[:, 1::2].float()
+        sig = torch.sigmoid(g)
+        if gate_cap > 0.0:
+            g = gate_cap * torch.tanh(g / gate_cap)
+        if up_cap > 0.0:
+            u = up_cap * torch.tanh(u / up_cap)
+        inter = (g * sig * u).to(torch.bfloat16).contiguous()
+
+    # 3. Per-expert down_proj input rotation + INT8 quantize
+    a2 = torch.empty((nv, I), dtype=torch.int8, device=x.device)
+    sc2 = torch.empty((nv,), dtype=torch.float32, device=x.device)
+    sm2 = torch.empty((nv,), dtype=torch.int32, device=x.device)
+    dn_sign_stride = 0 if dn_sign_in is None else (dn_sign_in.stride(0) if dn_sign_in.ndim == 2 else 0)
+    dn_eid_ptr = ids32.data_ptr() if (dn_sign_in is not None and dn_sign_in.ndim == 2) else 0
+    _C.fitq_rot_quant_a8(
+        inter.data_ptr(), inter.stride(0), _ptr(dn_sign_in), dn_sign_stride, dn_eid_ptr, 1,
+        a2.data_ptr(), sc2.data_ptr(), sm2.data_ptr(), nv, I, int(dn_rot_in), s,
+    )
+
+    c3 = torch.empty((nv, H), dtype=torch.bfloat16, device=x.device)
+    if use_decode:
+        _C.fitq_moe_decode_a8(
+            a2.data_ptr(), sc2.data_ptr(), sm2.data_ptr(), ids32.data_ptr(),
+            nv, 1, dn_streams.data_ptr(), dn_offs.data_ptr(), dn_codes.data_ptr(),
+            dn_srow.data_ptr(), _ptr(dn_out_signs), dn_units.data_ptr(), tw.data_ptr(),
+            int(dn_rot_out), c3.data_ptr(), c3.stride(0), H, I, s,
+        )
+    else:
+        _C.fitq_moe_wmma_a8(
+            a2.data_ptr(), sc2.data_ptr(), sm2.data_ptr(),
+            dn_streams.data_ptr(), dn_offs.data_ptr(), dn_codes.data_ptr(),
+            dn_srow.data_ptr(), _ptr(dn_out_signs), dn_units.data_ptr(),
+            sids.data_ptr(), eids.data_ptr(), ntp.data_ptr(),
+            em_blocks, nv, 1, tw.data_ptr(), int(dn_homog), int(dn_rot_out),
+            c3.data_ptr(), c3.stride(0), H, I, bm, s,
+        )
+
+    if not reduce_out:
+        return c3
+    out = torch.empty((T, H), dtype=torch.bfloat16, device=x.device)
+    _C.moe_combine_bf16(c3.data_ptr(), out.data_ptr(), T, top_k, H, s)
+    return out
+
+
+def _fitq_moe_fake(
+    x, topk_weights, topk_ids,
+    gu_streams, gu_offs, gu_codes, gu_srow, gu_out_signs, gu_units, gu_sign_in, gu_rot_in, gu_rot_out, gu_homog,
+    dn_streams, dn_offs, dn_codes, dn_srow, dn_out_signs, dn_units, dn_sign_in, dn_rot_in, dn_rot_out, dn_homog,
+    num_experts, act_mode=0, gate_cap=0.0, up_cap=0.0, reduce_out=True,
+):
+    if not reduce_out:
+        return torch.empty((x.shape[0] * topk_ids.shape[1], x.shape[1]), dtype=torch.bfloat16, device=x.device)
+    return torch.empty_like(x, dtype=torch.bfloat16)
+
+
+direct_register_custom_op("fitq_moe", _fitq_moe, fake_impl=_fitq_moe_fake, target_lib=strix_lib)

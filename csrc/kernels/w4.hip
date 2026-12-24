@@ -549,7 +549,7 @@ __global__ __launch_bounds__(kThreads) void moe_w4_gate_up_kernel(
     const std::uint16_t* __restrict__ x, std::int64_t x_stride, const std::int32_t* __restrict__ topk_ids,
     const std::int32_t* __restrict__ expert_map, int top_k, const std::uint8_t* __restrict__ w13,
     const std::uint16_t* __restrict__ s13, const std::uint8_t* __restrict__ z13, int zmode,
-    std::uint16_t* __restrict__ inter, int I, int H, int G, int act, RouteArgs ra) {
+    std::uint16_t* __restrict__ inter, int I, int H, int G, int act, float swiglu_limit, RouteArgs ra) {
   const int pair = blockIdx.y;
   int e;
   if constexpr (ROUTE) {
@@ -603,8 +603,12 @@ __global__ __launch_bounds__(kThreads) void moe_w4_gate_up_kernel(
   const float us = reduce_lanes<LPR>(gu_acc[1]);
   if (i < I && lane == 0) {
     // Round the projections to the activation dtype first, as the unfused path does.
-    const float gv = Fmt<BF>::to_f(Fmt<BF>::from_f(gs));
-    const float uv = Fmt<BF>::to_f(Fmt<BF>::from_f(us));
+    float gv = Fmt<BF>::to_f(Fmt<BF>::from_f(gs));
+    float uv = Fmt<BF>::to_f(Fmt<BF>::from_f(us));
+    if (swiglu_limit > 0.f) {
+      gv = fminf(gv, swiglu_limit);
+      uv = fminf(fmaxf(uv, -swiglu_limit), swiglu_limit);
+    }
     float a;
     if (act == 0) {
       a = gv / (1.f + __expf(-gv));
@@ -754,10 +758,10 @@ __global__ __launch_bounds__(kThreads) void moe_w4_gate_up_dedup_kernel(
     const std::uint16_t* __restrict__ xf16, std::int64_t x_stride, const std::int32_t* __restrict__ topk_ids,
     const std::int32_t* __restrict__ expert_map, int top_k, int pairs, const std::uint8_t* __restrict__ w13,
     const std::uint16_t* __restrict__ s13, const std::uint8_t* __restrict__ z13, int zmode,
-    std::uint16_t* __restrict__ inter, int I, int H, int G, int act) {
+    std::uint16_t* __restrict__ inter, int I, int H, int G, int act, float swiglu_limit) {
   const int pair = blockIdx.y;
   const int lane32 = threadIdx.x & 31;
-  int e0 = -2, e1 = -2, e2 = -2;
+  int e0 = -2, e1 = -2, e2 = -2, e3 = -2;
   if (lane32 < pairs) {
     const int t = topk_ids[lane32];
     e0 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
@@ -771,10 +775,16 @@ __global__ __launch_bounds__(kThreads) void moe_w4_gate_up_dedup_kernel(
       const int t = topk_ids[lane32 + 64];
       e2 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
     }
+    if (pairs > 96 && lane32 + 96 < pairs) {
+      const int t = topk_ids[lane32 + 96];
+      e3 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
+    }
   }
   int e;
   if constexpr (HI) {
-    e = (pair < 32) ? __shfl(e0, pair, 32) : ((pair < 64) ? __shfl(e1, pair - 32, 32) : __shfl(e2, pair - 64, 32));
+    e = (pair < 32) ? __shfl(e0, pair, 32)
+                    : ((pair < 64) ? __shfl(e1, pair - 32, 32)
+                                   : ((pair < 96) ? __shfl(e2, pair - 64, 32) : __shfl(e3, pair - 96, 32)));
   } else {
     e = (pair < 32) ? __shfl(e0, pair, 32) : __shfl(e1, pair - 32, 32);
   }
@@ -787,12 +797,13 @@ __global__ __launch_bounds__(kThreads) void moe_w4_gate_up_dedup_kernel(
   }
   std::uint64_t mask = static_cast<std::uint64_t>(__ballot(e0 == e)) & 0xFFFFFFFFull;
   if (pairs > 32) mask |= (static_cast<std::uint64_t>(__ballot(e1 == e)) & 0xFFFFFFFFull) << 32;
-  std::uint32_t mask2 = 0u;
+  std::uint64_t mask2 = 0ull;
   if constexpr (HI) {
-    if (pairs > 64) mask2 = static_cast<std::uint32_t>(__ballot(e2 == e));
+    if (pairs > 64) mask2 = static_cast<std::uint64_t>(__ballot(e2 == e)) & 0xFFFFFFFFull;
+    if (pairs > 96) mask2 |= (static_cast<std::uint64_t>(__ballot(e3 == e)) & 0xFFFFFFFFull) << 32;
     const bool earlier =
         (pair < 64) ? ((mask & ((1ull << pair) - 1ull)) != 0ull)
-                    : (mask != 0ull || (mask2 & ((1u << (pair - 64)) - 1u)) != 0u);
+                    : (mask != 0ull || (mask2 & ((1ull << (pair - 64)) - 1ull)) != 0ull);
     if (earlier || i >= I) return;
   } else {
     if ((mask & ((1ull << pair) - 1ull)) != 0ull || i >= I) return;
@@ -821,9 +832,9 @@ __global__ __launch_bounds__(kThreads) void moe_w4_gate_up_dedup_kernel(
     }
     if constexpr (HI) {
       while (mask2 && chunk < kDedupChunk) {
-        const int p = 64 + (__ffs(static_cast<int>(mask2)) - 1);
+        const int p = 64 + (__ffsll(static_cast<long long>(mask2)) - 1);
         occ[chunk++] = p;
-        mask2 &= mask2 - 1u;
+        mask2 &= mask2 - 1ull;
       }
     }
     const std::uint16_t* xp[kDedupChunk];
@@ -873,8 +884,12 @@ __global__ __launch_bounds__(kThreads) void moe_w4_gate_up_dedup_kernel(
       const float gs = reduce_lanes<LPR>(ag[c]);
       const float us = reduce_lanes<LPR>(au[c]);
       if (lane == 0) {
-        const float gv = Fmt<BF>::to_f(Fmt<BF>::from_f(gs));
-        const float uv = Fmt<BF>::to_f(Fmt<BF>::from_f(us));
+        float gv = Fmt<BF>::to_f(Fmt<BF>::from_f(gs));
+        float uv = Fmt<BF>::to_f(Fmt<BF>::from_f(us));
+        if (swiglu_limit > 0.f) {
+          gv = fminf(gv, swiglu_limit);
+          uv = fminf(fmaxf(uv, -swiglu_limit), swiglu_limit);
+        }
         float a;
         if (act == 0) {
           a = gv / (1.f + __expf(-gv));
@@ -897,7 +912,7 @@ __global__ __launch_bounds__(kThreads) void moe_w4_down_dedup_kernel(
     float* __restrict__ down_part, int I, int H, int G) {
   const int pair = blockIdx.y;
   const int lane32 = threadIdx.x & 31;
-  int e0 = -2, e1 = -2, e2 = -2;
+  int e0 = -2, e1 = -2, e2 = -2, e3 = -2;
   if (lane32 < pairs) {
     const int t = topk_ids[lane32];
     e0 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
@@ -911,10 +926,16 @@ __global__ __launch_bounds__(kThreads) void moe_w4_down_dedup_kernel(
       const int t = topk_ids[lane32 + 64];
       e2 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
     }
+    if (pairs > 96 && lane32 + 96 < pairs) {
+      const int t = topk_ids[lane32 + 96];
+      e3 = expert_map ? (t < 0 ? -1 : expert_map[t]) : t;
+    }
   }
   int e;
   if constexpr (HI) {
-    e = (pair < 32) ? __shfl(e0, pair, 32) : ((pair < 64) ? __shfl(e1, pair - 32, 32) : __shfl(e2, pair - 64, 32));
+    e = (pair < 32) ? __shfl(e0, pair, 32)
+                    : ((pair < 64) ? __shfl(e1, pair - 32, 32)
+                                   : ((pair < 96) ? __shfl(e2, pair - 64, 32) : __shfl(e3, pair - 96, 32)));
   } else {
     e = (pair < 32) ? __shfl(e0, pair, 32) : __shfl(e1, pair - 32, 32);
   }
@@ -927,12 +948,13 @@ __global__ __launch_bounds__(kThreads) void moe_w4_down_dedup_kernel(
   }
   std::uint64_t mask = static_cast<std::uint64_t>(__ballot(e0 == e)) & 0xFFFFFFFFull;
   if (pairs > 32) mask |= (static_cast<std::uint64_t>(__ballot(e1 == e)) & 0xFFFFFFFFull) << 32;
-  std::uint32_t mask2 = 0u;
+  std::uint64_t mask2 = 0ull;
   if constexpr (HI) {
-    if (pairs > 64) mask2 = static_cast<std::uint32_t>(__ballot(e2 == e));
+    if (pairs > 64) mask2 = static_cast<std::uint64_t>(__ballot(e2 == e)) & 0xFFFFFFFFull;
+    if (pairs > 96) mask2 |= (static_cast<std::uint64_t>(__ballot(e3 == e)) & 0xFFFFFFFFull) << 32;
     const bool earlier =
         (pair < 64) ? ((mask & ((1ull << pair) - 1ull)) != 0ull)
-                    : (mask != 0ull || (mask2 & ((1u << (pair - 64)) - 1u)) != 0u);
+                    : (mask != 0ull || (mask2 & ((1ull << (pair - 64)) - 1ull)) != 0ull);
     if (earlier || h >= H) return;
   } else {
     if ((mask & ((1ull << pair) - 1ull)) != 0ull || h >= H) return;
@@ -956,9 +978,9 @@ __global__ __launch_bounds__(kThreads) void moe_w4_down_dedup_kernel(
     }
     if constexpr (HI) {
       while (mask2 && chunk < kDedupChunk) {
-        const int p = 64 + (__ffs(static_cast<int>(mask2)) - 1);
+        const int p = 64 + (__ffsll(static_cast<long long>(mask2)) - 1);
         occ[chunk++] = p;
-        mask2 &= mask2 - 1u;
+        mask2 &= mask2 - 1ull;
       }
     }
     const std::uint16_t* ip[kDedupChunk];
@@ -1151,15 +1173,15 @@ void launch_gate_up(const MoeW4& a, hipStream_t s) {
   if (a.logits)
     hipLaunchKernelGGL((moe_w4_gate_up_kernel<BF, LPR, false, true>), g, dim3(kThreads), 0, s, a.x, a.x_stride,
                        a.topk_ids, a.expert_map, a.top_k, a.w13, a.s13, a.z13, a.zmode, a.inter, a.I, a.H, a.G, a.act,
-                       RouteArgs{a.logits, a.logits_f32, a.E, a.renorm, a.ids_out, a.w_out});
+                       a.swiglu_limit, RouteArgs{a.logits, a.logits_f32, a.E, a.renorm, a.ids_out, a.w_out});
   else if (xlds_enabled() && a.H <= 16384)
     hipLaunchKernelGGL((moe_w4_gate_up_kernel<BF, LPR, true>), g, dim3(kThreads), a.H * 2, s, a.x, a.x_stride,
                        a.topk_ids, a.expert_map, a.top_k, a.w13, a.s13, a.z13, a.zmode, a.inter, a.I, a.H, a.G, a.act,
-                       RouteArgs{a.logits, a.logits_f32, a.E, a.renorm, a.ids_out, a.w_out});
+                       a.swiglu_limit, RouteArgs{a.logits, a.logits_f32, a.E, a.renorm, a.ids_out, a.w_out});
   else
     hipLaunchKernelGGL((moe_w4_gate_up_kernel<BF, LPR>), g, dim3(kThreads), 0, s, a.x, a.x_stride, a.topk_ids,
                        a.expert_map, a.top_k, a.w13, a.s13, a.z13, a.zmode, a.inter, a.I, a.H, a.G, a.act,
-                       RouteArgs{a.logits, a.logits_f32, a.E, a.renorm, a.ids_out, a.w_out});
+                       a.swiglu_limit, RouteArgs{a.logits, a.logits_f32, a.E, a.renorm, a.ids_out, a.w_out});
 }
 
 template <bool BF, int LPR>
@@ -1182,11 +1204,11 @@ void launch_gate_up_dedup(const MoeW4& a, const std::uint16_t* xf16, std::int64_
   if (pairs <= 64) {
     hipLaunchKernelGGL((moe_w4_gate_up_dedup_kernel<BF, LPR, false>), g, dim3(kThreads), 0, s, xf16, x_stride,
                        a.topk_ids, a.expert_map, a.top_k, pairs, a.w13, a.s13, a.z13, a.zmode, a.inter, a.I, a.H, a.G,
-                       a.act);
+                       a.act, a.swiglu_limit);
   } else {
     hipLaunchKernelGGL((moe_w4_gate_up_dedup_kernel<BF, LPR, true>), g, dim3(kThreads), 0, s, xf16, x_stride,
                        a.topk_ids, a.expert_map, a.top_k, pairs, a.w13, a.s13, a.z13, a.zmode, a.inter, a.I, a.H, a.G,
-                       a.act);
+                       a.act, a.swiglu_limit);
   }
 }
 
@@ -1223,7 +1245,7 @@ void launch_moe(const MoeW4& a_in, hipStream_t s) {
   const int phase = env_int("VLLM_STRIX_MOE_PHASE", 0);
   const int pairs = a.T * a.top_k;
   const bool use_dedup =
-      (phase == 0) && !a.logits && a.down_part != nullptr && a.T >= 2 && a.T <= 12 && pairs <= 96 &&
+      (phase == 0) && !a.logits && a.down_part != nullptr && a.T >= 2 && a.T <= 12 && pairs <= 128 &&
       env_int("VLLM_STRIX_W4_DEDUP", 1) != 0;
   if (use_dedup) {
     const std::uint16_t* xf16 = a.x;
